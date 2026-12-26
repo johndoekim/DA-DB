@@ -1,4 +1,4 @@
-//! 측정용: 테이블 1만 개 DB의 관계 목록 조회 시간.
+//! 측정용: 테이블 1만 개 DB의 관계 목록 조회 시간, 테이블 1,000개 DB에서 참조하는 외래 키를 찾는 시간(#158).
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
@@ -47,5 +47,47 @@ async fn ten_thousand_relations_time() {
              {created:?}",
             times[2]
         );
+    }
+}
+
+/// 테이블 1,000개가 `parent`를 참조할 때와 아무도 참조하지 않는 테이블을 물을 때. 처음 한 번은 테이블 정의가 서버의 캐시에
+/// 없을 때(`FLUSH TABLES` 뒤)다.
+#[tokio::test]
+#[ignore = "측정용(#158): cargo test --release -p dadb-driver-mysql --test catalog_timing -- --ignored referencing --nocapture"]
+async fn referencing_keys_time() {
+    const CHILDREN: usize = 1_000;
+    for server in [Server::MySql(MYSQL_LATEST), Server::MariaDb(MARIADB_LATEST)] {
+        let running = start(server).await;
+        let mut conn = connect(&running.root_config().await).await;
+        let conn: &mut dyn Connection = conn.as_mut();
+        for sql in [
+            "SET GLOBAL innodb_flush_log_at_trx_commit = 0",
+            "SET GLOBAL sync_binlog = 0",
+            "CREATE TABLE parent (id INT PRIMARY KEY)",
+        ] {
+            let _ = conn.execute(sql).await;
+        }
+        for index in 0..CHILDREN {
+            let sql = format!(
+                "CREATE TABLE c{index:04} (id INT PRIMARY KEY, parent_id INT, \
+                 FOREIGN KEY (parent_id) REFERENCES parent (id))"
+            );
+            let _ = conn.execute(&sql).await.expect("만들어야 한다");
+        }
+        for (relation, found) in [("parent", CHILDREN), ("c0500", 0)] {
+            let _ = conn.execute("FLUSH TABLES").await;
+            let mut times = Vec::new();
+            for _ in 0..6 {
+                let started = Instant::now();
+                let keys = conn.referencing_keys("test", relation).await;
+                times.push(started.elapsed());
+                assert_eq!(keys.expect("읽어야 한다").len(), found);
+            }
+            println!(
+                "{server:?} {relation}({found}개): 처음 {:?}, 그 뒤 {:?}",
+                times[0],
+                &times[1..]
+            );
+        }
     }
 }

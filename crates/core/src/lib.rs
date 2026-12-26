@@ -16,6 +16,7 @@ mod export;
 mod filter;
 mod ident;
 mod lang;
+mod links;
 mod message;
 mod paste;
 mod result;
@@ -72,6 +73,10 @@ pub use ident::{
 #[cfg(any(test, feature = "test-support"))]
 pub use lang::with_language;
 pub use lang::{Language, Text, language, plural, set_language};
+pub use links::{
+    Link, LinkColumn, LinkDirection, LinkGap, LinkedRelation, ReferencingKey, linked_relation,
+    relation_links,
+};
 pub use message::{
     MAX_MESSAGE_BYTES, MAX_MESSAGES, MAX_ONE_MESSAGE_BYTES, MessageLog, MessageTail, ServerMessage,
 };

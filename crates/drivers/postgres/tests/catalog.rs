@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use common::{backend_pid, connect, observer, start_postgres, wait_until};
 use dadb_core::{
     AccessMode, ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, IndexKey,
-    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, RelationKind,
-    RoutineKind, SqlDialect, TriggerEvent, TriggerTiming, TypeSlot, builtin_functions,
-    builtin_types, completion_keywords, quote_identifier,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError, ReferencingKey,
+    RelationKind, RoutineKind, SqlDialect, TriggerEvent, TriggerTiming, TypeSlot,
+    builtin_functions, builtin_types, completion_keywords, quote_identifier,
 };
 
 /// 취소한 조회가 멈추기를 기다리는 시간. 로드맵 합격 기준(1초)과 같다.
@@ -114,6 +114,47 @@ async fn columns_follow_definition_order() {
             ),
         ]
     );
+}
+
+fn referencing(schema: &str, relation: &str, columns: &[&str], targets: &[&str]) -> ReferencingKey {
+    let names = |names: &[&str]| names.iter().map(|&name| name.into()).collect();
+    ReferencingKey {
+        schema: schema.into(),
+        relation: relation.into(),
+        columns: names(columns),
+        targets: names(targets),
+    }
+}
+
+/// 참조하는 외래 키(#158): 다른 스키마, 차례가 다른 여러 열, 자기 참조. 파티션의 외래 키는 부모 하나로 보인다.
+#[tokio::test(flavor = "multi_thread")]
+async fn referencing_keys_are_found() {
+    let (_pg, config) = start_postgres().await;
+    observer(&config)
+        .await
+        .batch_execute(
+            "CREATE SCHEMA app;
+             CREATE TABLE parent (b int, a int, boss int REFERENCES parent (a), PRIMARY KEY (a, b), UNIQUE (a));
+             CREATE TABLE app.child (y int, x int, FOREIGN KEY (x, y) REFERENCES parent (a, b));
+             CREATE TABLE app.events (at int, p int REFERENCES parent (a)) PARTITION BY RANGE (at);
+             CREATE TABLE app.events_1 PARTITION OF app.events FOR VALUES FROM (0) TO (10);
+             CREATE TABLE app.events_2 PARTITION OF app.events FOR VALUES FROM (10) TO (20);
+             CREATE TABLE lone (id int PRIMARY KEY);",
+        )
+        .await
+        .unwrap();
+    let mut conn = connect(&config).await;
+
+    assert_eq!(
+        conn.referencing_keys("public", "parent").await.unwrap(),
+        [
+            referencing("app", "child", &["x", "y"], &["a", "b"]),
+            referencing("app", "events", &["p"], &["a"]),
+            referencing("public", "parent", &["boss"], &["a"]),
+        ]
+    );
+    assert_eq!(conn.referencing_keys("public", "lone").await.unwrap(), []);
+    assert_eq!(conn.referencing_keys("public", "nope").await.unwrap(), []);
 }
 
 /// 서버가 값을 정하는 열(#157)은 자동 번호와 생성 열이다. 기본값 식이 있는 열(`serial`도)은 값을 줄 수 있다.

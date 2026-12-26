@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use dadb_core::{
     ChunkLimit, ColumnFill, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution,
     ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, ObjectScope, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
-    TriggerEvent, TriggerTiming, Value, sort_objects, tr,
+    ObjectInfo, ObjectScope, QueryError, ReferencingKey, RelationInfo, RelationKind, RoutineKind,
+    SchemaInfo, TriggerEvent, TriggerTiming, Value, sort_objects, tr,
 };
 
 use crate::connection::MySqlConnection;
@@ -317,6 +317,18 @@ fn constraints_sql(expressions: IndexExpressions, schema: &str, relation: &str) 
     )
 }
 
+/// 관계를 참조하는 외래 키의 열(#158). 외래 키의 이름은 스키마 안에서 하나다.
+fn referencing_sql(schema: &str, relation: &str) -> String {
+    format!(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_COLUMN_NAME \
+         FROM information_schema.KEY_COLUMN_USAGE \
+         WHERE REFERENCED_TABLE_SCHEMA = {} AND REFERENCED_TABLE_NAME = {} \
+         ORDER BY TABLE_SCHEMA, TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+        name_literal(schema),
+        name_literal(relation)
+    )
+}
+
 fn triggers_sql(schema: &str, relation: &str) -> String {
     format!(
         "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION FROM information_schema.TRIGGERS \
@@ -369,6 +381,34 @@ pub(crate) async fn objects(
     // `information_schema`의 이름 정렬은 대소문자를 무시한다. 바이트 순으로 다시 놓는다.
     sort_objects(&mut found);
     Ok(found)
+}
+
+pub(crate) async fn referencing_keys(
+    conn: &mut MySqlConnection,
+    schema: &str,
+    relation: &str,
+) -> Result<Vec<ReferencingKey>, QueryError> {
+    let rows = text_rows(conn, &referencing_sql(schema, relation)).await?;
+    Ok(runs(&rows, |row| {
+        Some((cell(row, 0)?, cell(row, 1)?, cell(row, 2)?))
+    })
+    .into_iter()
+    .map(|((schema, relation, _), members)| {
+        let columns = |index: usize| {
+            members
+                .iter()
+                .filter_map(|row| cell(row, index))
+                .map(Into::into)
+                .collect()
+        };
+        ReferencingKey {
+            schema: schema.into(),
+            relation: relation.into(),
+            columns: columns(3),
+            targets: columns(4),
+        }
+    })
+    .collect())
 }
 
 pub(crate) type TextRow = Vec<Option<Box<str>>>;

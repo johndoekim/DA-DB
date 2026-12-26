@@ -5,8 +5,9 @@
 
 use dadb_core::{
     ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
-    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, RelationInfo, RelationKind,
-    SchemaInfo, SqlDialect, TriggerTiming, create_index_terms, create_trigger_shape, sort_objects,
+    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ReferencingKey, RelationInfo,
+    RelationKind, SchemaInfo, SqlDialect, TriggerTiming, create_index_terms, create_trigger_shape,
+    sort_objects,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _, Row};
@@ -137,6 +138,13 @@ const PRIMARY_KEY_SQL: &str = "SELECT name FROM pragma_table_info(?2, ?1) WHERE 
 const FOREIGN_KEYS_SQL: &str = "SELECT id, \"table\", \"from\", \"to\" \
      FROM pragma_foreign_key_list(?2, ?1) ORDER BY id DESC, seq";
 
+/// 관계를 참조하는 외래 키의 열(#158). SQLite 엔진의 외래 키는 같은 DB 안에서만 가리키고, 대상 이름은 ASCII 대소문자를
+/// 가리지 않는다.
+const REFERENCING_SQL: &str = "SELECT t.name, f.id, f.\"from\", f.\"to\" \
+     FROM pragma_table_list t JOIN pragma_foreign_key_list(t.name, t.schema) f \
+     WHERE t.schema = ?1 COLLATE NOCASE AND t.type = 'table' AND f.\"table\" = ?2 COLLATE NOCASE \
+     ORDER BY t.name COLLATE NOCASE, t.name, f.id DESC, f.seq";
+
 pub(crate) fn objects(
     conn: &Connection,
     schema: &str,
@@ -247,7 +255,54 @@ fn indexes(conn: &Connection, schema: &str, relation: &str) -> rusqlite::Result<
         .collect()
 }
 
-/// 외래 키 하나: `pragma_foreign_key_list`의 번호, 대상 테이블, 열, 대상 열.
+/// 관계를 참조하는 외래 키. 대상 열을 적지 않은 외래 키는 대상의 기본 키를 가리킨다.
+pub(crate) fn referencing_keys(
+    conn: &Connection,
+    schema: &str,
+    relation: &str,
+) -> rusqlite::Result<Vec<ReferencingKey>> {
+    let mut keys: Vec<ForeignKeyRow> = Vec::new();
+    let mut statement = conn.prepare(REFERENCING_SQL)?;
+    let mut rows = statement.query([schema, relation])?;
+    while let Some(row) = rows.next()? {
+        let (table, id) = (name(row, 0)?, row.get(1)?);
+        let (from, to) = (name(row, 2)?, text(row, 3)?);
+        match keys.last_mut() {
+            Some((last, from_table, columns, targets)) if *last == id && *from_table == table => {
+                columns.push(from);
+                targets.extend(to);
+            }
+            _ => keys.push((id, table, vec![from], to.into_iter().collect())),
+        }
+    }
+    let primary = primary_key(conn, schema, relation)?;
+    Ok(keys
+        .into_iter()
+        .map(|(_, table, columns, targets)| ReferencingKey {
+            schema: schema.into(),
+            relation: table,
+            columns: columns.into(),
+            targets: if targets.is_empty() {
+                primary.clone()
+            } else {
+                targets.into()
+            },
+        })
+        .collect())
+}
+
+/// 기본 키의 열. 키의 차례다.
+fn primary_key(
+    conn: &Connection,
+    schema: &str,
+    relation: &str,
+) -> rusqlite::Result<Box<[Box<str>]>> {
+    conn.prepare(PRIMARY_KEY_SQL)?
+        .query_map([schema, relation], |row| name(row, 0))?
+        .collect()
+}
+
+/// 외래 키 하나: `pragma_foreign_key_list`의 번호, 테이블(가리키는 쪽이나 가진 쪽), 열, 대상 열.
 type ForeignKeyRow = (i64, Box<str>, Vec<Box<str>>, Vec<Box<str>>);
 
 fn unnamed(kind: ConstraintKind, columns: Box<[Box<str>]>) -> ObjectInfo {
@@ -265,10 +320,7 @@ fn constraints(
     relation: &str,
 ) -> rusqlite::Result<Vec<ObjectInfo>> {
     let mut found = Vec::new();
-    let primary: Box<[Box<str>]> = conn
-        .prepare(PRIMARY_KEY_SQL)?
-        .query_map([schema, relation], |row| name(row, 0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let primary = primary_key(conn, schema, relation)?;
     if !primary.is_empty() {
         found.push(unnamed(ConstraintKind::PrimaryKey, primary));
     }

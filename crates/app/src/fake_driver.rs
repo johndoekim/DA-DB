@@ -12,7 +12,7 @@
 //! | `fake results A \| B \| …` | 문장 하나가 결과를 여럿 낸다(#76). 조각은 `rows N`(`fake rows N`과 같다, `lazy`도 된다), `done`(열 없는 문장, 건너뛴다), `wait`(`FakeState.release`나 그 연결의 취소까지 기다린다), `endless`(앞 결과를 그 연결이 취소될 때까지 쉬지 않고 되풀이한다), `error`(서버 에러 22012)다. 첫 조각은 `rows N`이다 |
 //! | `select * from fake_items limit N` | `fake rows N`과 같다. 관계 하나(`fake_items`)를 읽는 꼴이라 내보내기가 테이블 이름을 추정한다(#83). 열마다 출처 `public.fake_items.<열>`이 있다(#71, 이름을 바꾼 열 설정이면 없다) |
 //! | `select * from fake_items calc limit N` | 위와 같고 마지막 열(`note_ko`)만 출처가 없다(식 열, #104) |
-//! | `select * from 스키마.이름` | 트리의 데이터 보기(#154)가 보내는 꼴. `fake rows N`과 같고 `N`은 `FakeState.table_rows`다 |
+//! | `select * from 스키마.이름` | 트리의 데이터 보기(#154)가 보내는 꼴. `fake rows N`과 같고 `N`은 `FakeState.table_rows`다. 뒤에 `where …`가 붙어도 같다(연결된 행 열기, #158) |
 //! | `fake sleep` | 취소될 때까지 `execute`에서 기다린 뒤 `Cancelled` |
 //! | `update fake sleep where true` | `fake sleep`과 같다. 실행 전 판별에서 쓰기 문장으로 분류된다 |
 //! | `fake update` | 열 없는 결과, 영향받은 행 3 |
@@ -74,10 +74,10 @@ use dadb_core::{
     ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
     CreateFileError, Date, Ddl, DdlTarget, Driver, Execution, GroupLevel, GroupParent, MessageLog,
     NameScope, NetworkDefaults, Nullability, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
-    ServerError, ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz,
-    TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value,
-    begins_implicitly,
+    ReferencingKey, RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route,
+    SchemaInfo, ServerError, ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time,
+    TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS,
+    Value, begins_implicitly,
 };
 use tokio::sync::Notify;
 
@@ -99,6 +99,8 @@ pub struct FakeCatalog {
     pub ddl: HashMap<String, Ddl>,
     /// (스키마, 관계) → 관계 정보. 없는 관계는 `None`이다.
     pub details: HashMap<(String, String), RelationDetails>,
+    /// (스키마, 관계) → 그 관계를 참조하는 외래 키들(#158).
+    pub referencing: HashMap<(String, String), Vec<ReferencingKey>>,
     /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
     pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
@@ -122,6 +124,7 @@ impl FakeCatalog {
             objects: HashMap::new(),
             ddl: HashMap::new(),
             details: HashMap::new(),
+            referencing: HashMap::new(),
             name_scopes: HashMap::new(),
         }
     }
@@ -881,6 +884,21 @@ impl Connection for FakeConnection {
         }
     }
 
+    async fn referencing_keys(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ReferencingKey>, QueryError> {
+        self.catalog_call(format!("referencing:{schema}.{relation}"))
+            .await?;
+        Ok(self
+            .catalog()
+            .referencing
+            .get(&(schema.to_owned(), relation.to_owned()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
     fn name_scope(&self, group: ObjectGroup) -> NameScope {
         self.catalog()
             .name_scopes
@@ -1218,7 +1236,7 @@ impl FakeConnection {
                 parts,
             })));
         }
-        if reads_whole_table(sql) {
+        if reads_table(sql) {
             let rows = self.state.table_rows.load(Ordering::SeqCst).to_string();
             let stream = self.fake_stream(&rows, self.fake_rows_columns(sql))?;
             return Ok(Execution::Rows(Box::new(stream)));
@@ -1428,9 +1446,10 @@ pub fn reads_current_item(sql: &str, dialect: SqlDialect) -> bool {
     }
 }
 
-/// `* FROM 스키마.이름` 꼴인지(앞의 `select `는 뗀 뒤다). 뒤에 다른 절이 없을 때만이다.
-fn reads_whole_table(sql: &str) -> bool {
+/// `* FROM 스키마.이름` 꼴인지(앞의 `select `는 뗀 뒤다). 뒤에는 연결된 행 열기(#158)의 `WHERE` 절만 올 수 있다.
+fn reads_table(sql: &str) -> bool {
     sql.strip_prefix("* FROM ")
+        .map(|rest| rest.split_once(" WHERE ").map_or(rest, |(table, _)| table))
         .is_some_and(|table| table.contains('.') && !table.contains([' ', '\n']))
 }
 

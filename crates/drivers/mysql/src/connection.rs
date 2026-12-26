@@ -13,9 +13,9 @@ use std::sync::Arc;
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
     Connection, Ddl, DdlTarget, Execution, GroupParent, MessageLog, NameScope, ObjectGroup,
-    ObjectInfo, ObjectScope, QueryError, RelationDetails, RelationInfo, ResultChunk, ResultStream,
-    SchemaInfo, ServerError, ServerMessage, TransactionStatus, TransactionWatch, Transport, Value,
-    tr,
+    ObjectInfo, ObjectScope, QueryError, ReferencingKey, RelationDetails, RelationInfo,
+    ResultChunk, ResultStream, SchemaInfo, ServerError, ServerMessage, TransactionStatus,
+    TransactionWatch, Transport, Value, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -534,6 +534,14 @@ impl Connection for MySqlConnection {
     ) -> Result<Vec<ObjectInfo>, QueryError> {
         let expressions = self.index_expressions;
         catalog::objects(self, expressions, scope, group).await
+    }
+
+    async fn referencing_keys(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ReferencingKey>, QueryError> {
+        catalog::referencing_keys(self, schema, relation).await
     }
 
     fn name_scope(&self, group: ObjectGroup) -> NameScope {

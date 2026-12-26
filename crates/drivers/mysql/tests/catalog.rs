@@ -9,8 +9,8 @@ use common::NetConfig as _;
 use dadb_core::{
     ColumnFill, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
     GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    QueryError, RelationInfo, RelationKind, RoutineKind, SqlDialect, TriggerEvent, TriggerTiming,
-    statements_to_run,
+    QueryError, ReferencingKey, RelationInfo, RelationKind, RoutineKind, SqlDialect, TriggerEvent,
+    TriggerTiming, statements_to_run,
 };
 
 use common::{MARIADB_LATEST, MYSQL_LATEST, Running, Server, all_rows, connect, start};
@@ -121,10 +121,53 @@ async fn checks(server: Server) {
     assert_eq!(conn.columns("test", "nope").await.expect("읽어야 한다"), []);
 
     server_filled_columns_are_told_apart(conn).await;
+    referencing_keys_are_found(conn).await;
     names_survive_quoting(conn).await;
     search_path_follows_database(&running, conn).await;
     stored_program_is_created_through_split(conn).await;
     objects_are_listed(server, conn).await;
+}
+
+fn referencing(schema: &str, relation: &str, columns: &[&str], targets: &[&str]) -> ReferencingKey {
+    let names = |names: &[&str]| names.iter().map(|&name| name.into()).collect();
+    ReferencingKey {
+        schema: schema.into(),
+        relation: relation.into(),
+        columns: names(columns),
+        targets: names(targets),
+    }
+}
+
+/// 참조하는 외래 키(#158): 다른 DB, 여러 열, 자기 참조. 만든 것은 다시 지운다.
+async fn referencing_keys_are_found(conn: &mut dyn Connection) {
+    setup(
+        conn,
+        &[
+            "CREATE TABLE `부모` (a INT UNIQUE, b INT, boss INT, PRIMARY KEY (a, b), \
+               FOREIGN KEY (boss) REFERENCES `부모` (a))",
+            "CREATE DATABASE links",
+            "CREATE TABLE links.child (y INT, x INT, \
+               FOREIGN KEY (x, y) REFERENCES test.`부모` (a, b))",
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        conn.referencing_keys("test", "부모")
+            .await
+            .expect("외래 키를 읽어야 한다"),
+        [
+            referencing("links", "child", &["x", "y"], &["a", "b"]),
+            referencing("test", "부모", &["boss"], &["a"]),
+        ]
+    );
+    assert_eq!(
+        conn.referencing_keys("links", "child")
+            .await
+            .expect("외래 키를 읽어야 한다"),
+        []
+    );
+    setup(conn, &["DROP DATABASE links", "DROP TABLE `부모`"]).await;
 }
 
 /// 서버가 값을 정하는 열(#157)은 자동 번호와 생성 열이다. 식으로 된 기본값(`DEFAULT_GENERATED`)이 있는 열은 값을 줄 수

@@ -227,7 +227,7 @@ impl EditTarget {
             .map(|&(name, value)| Some((name, value?)))
             .collect::<Option<Vec<_>>>()
         {
-            write_key(&mut out, &pairs, dialect, zone);
+            write_key(&mut out, &pairs, dialect, zone, KeyMatch::Bytes);
             return Reread::Select(out);
         }
         match (self.auto_key, given.as_slice()) {
@@ -385,22 +385,32 @@ impl EditTarget {
                 Ok((name, value))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        write_key(out, &pairs, dialect, zone);
+        write_key(out, &pairs, dialect, zone, KeyMatch::Bytes);
         Ok(())
     }
 }
 
-/// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값에는 `COLLATE BINARY`를 붙인다([`EditTarget`]의 `write_where`).
+/// `SQLite` 방언에서 글자 값을 견주는 방법.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyMatch {
+    /// 바이트로 견준다(`COLLATE BINARY`). 행 하나를 가리킬 때 쓴다([`EditTarget`]의 `write_where`).
+    Bytes,
+    /// 열의 정렬로 견준다. 외래 키가 그렇게 견준다(#158).
+    Column,
+}
+
+/// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값은 `matching`대로 견준다.
 ///
 /// T-SQL의 키 값은 열의 타입으로 바뀌게 쓴다.
 /// - 실수는 글자로 쓴다. `3.4e+38`은 `float` 값이라 `real` 열의 값과 다르다.
 /// - ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
 ///   쓰지 못하고 테이블을 다 읽는다.
-fn write_key(
+pub(crate) fn write_key(
     out: &mut String,
     pairs: &[(&str, &Value)],
     dialect: SqlDialect,
     zone: &dyn UtcOffsetSource,
+    matching: KeyMatch,
 ) {
     for (index, &(name, value)) in pairs.iter().enumerate() {
         out.push_str(if index == 0 { " WHERE " } else { " AND " });
@@ -409,7 +419,9 @@ fn write_key(
         let start = out.len();
         write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
         match (dialect, value) {
-            (SqlDialect::Sqlite, Value::Text(_)) => out.push_str(" COLLATE BINARY"),
+            (SqlDialect::Sqlite, Value::Text(_)) if matching == KeyMatch::Bytes => {
+                out.push_str(" COLLATE BINARY");
+            }
             (SqlDialect::SqlServer, Value::Float(_)) => {
                 out.insert(start, '\'');
                 out.push('\'');

@@ -11,8 +11,8 @@
 use dadb_core::{
     BoxError, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind,
     ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, ObjectScope, OriginName, QueryError, RelationInfo, RelationKind, RoutineKind,
-    SchemaInfo, TriggerEvent, TriggerTiming, tr_format,
+    ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey, RelationInfo, RelationKind,
+    RoutineKind, SchemaInfo, TriggerEvent, TriggerTiming, tr_format,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -274,6 +274,26 @@ const CONSTRAINTS_SQL: &str = "SELECT con.conname::text, con.contype, \
        AND con.conparentid = 0 \
      ORDER BY con.conname";
 
+/// 관계를 참조하는 외래 키(#158). 파티션의 외래 키는 부모의 것 하나로 본다([`CONSTRAINTS_SQL`]의 `conparentid`).
+const REFERENCING_SQL: &str = "SELECT n.nspname::text, c.relname::text, \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = con.conrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord), \
+            ARRAY(SELECT a.attname::text \
+                  FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_catalog.pg_attribute a \
+                    ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
+                  ORDER BY k.ord) \
+     FROM pg_catalog.pg_constraint con \
+     JOIN pg_catalog.pg_class fc ON fc.oid = con.confrelid \
+     JOIN pg_catalog.pg_namespace fn ON fn.oid = fc.relnamespace \
+     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE fn.nspname = $1 AND fc.relname = $2 AND con.contype = 'f' AND con.conparentid = 0 \
+     ORDER BY n.nspname, c.relname, con.conname";
+
 /// 관계의 인덱스. 열은 키 열(`indnkeyatts`, `INCLUDE` 열은 뺀다)이고, 식 인덱스는 그 자리에 식 글자가 온다.
 /// 열은 따옴표 없는 원래 이름(`attname`)이다. `pg_get_indexdef`는 열 이름에도 따옴표를 붙여 식에만 쓴다
 /// (`indkey`의 그 자리가 0).
@@ -374,6 +394,31 @@ fn routine(row: &tokio_postgres::Row) -> Result<ObjectInfo, QueryError> {
             arguments: text(row, 2)?.into(),
         },
     })
+}
+
+pub(crate) async fn referencing_keys(
+    client: &Client,
+    cancel: &PgCancelHandle,
+    schema: &str,
+    relation: &str,
+) -> Result<Vec<ReferencingKey>, QueryError> {
+    query(
+        client,
+        cancel,
+        REFERENCING_SQL,
+        &relation_params(&schema, &relation),
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(ReferencingKey {
+            schema: text(row, 0)?.into(),
+            relation: text(row, 1)?.into(),
+            columns: texts(row, 2)?,
+            targets: texts(row, 3)?,
+        })
+    })
+    .collect()
 }
 
 fn constraint(row: &tokio_postgres::Row) -> Result<ObjectInfo, QueryError> {

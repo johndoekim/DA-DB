@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use dadb_core::{
     AccessMode, ColumnFill, ColumnKey, ColumnMeta, Connection, ConnectionPurpose, ConstraintKind,
     ForeignTarget, GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-    ObjectScope, Password, RelationInfo, RelationKind, RoutineKind, TriggerEvent, TriggerTiming,
+    ObjectScope, Password, ReferencingKey, RelationInfo, RelationKind, RoutineKind, TriggerEvent,
+    TriggerTiming,
 };
 
 use common::{MAIN, NetConfig as _, Running, command, connect, start};
@@ -145,6 +146,7 @@ async fn checks(tag: &str) {
 
     schemas_and_relations(editor, tree).await;
     server_filled_columns(editor, tree).await;
+    referencing_keys_are_found(editor, tree).await;
     column_types(editor, tree, tag).await;
     names_are_exact(editor, tree).await;
     create_objects(editor).await;
@@ -210,6 +212,49 @@ async fn schemas_and_relations(editor: &mut dyn Connection, tree: &mut dyn Conne
     );
     assert_eq!(relation_names(tree, "nope").await, [""; 0]);
     assert_eq!(column_names(tree, "app", "nope").await, [""; 0]);
+}
+
+fn referencing(schema: &str, relation: &str, columns: &[&str], targets: &[&str]) -> ReferencingKey {
+    let names = |names: &[&str]| names.iter().map(|&name| name.into()).collect();
+    ReferencingKey {
+        schema: schema.into(),
+        relation: relation.into(),
+        columns: names(columns),
+        targets: names(targets),
+    }
+}
+
+/// 참조하는 외래 키(#158): 다른 스키마, 여러 열, 자기 참조, 같은 테이블의 두 외래 키. 테이블은 다시 지운다.
+async fn referencing_keys_are_found(editor: &mut dyn Connection, tree: &mut dyn Connection) {
+    setup(
+        editor,
+        &[
+            "CREATE TABLE app.parent (b int, a int UNIQUE, boss int REFERENCES app.parent (a), PRIMARY KEY (a, b))",
+            "CREATE TABLE dbo.child (y int, x int, FOREIGN KEY (x, y) REFERENCES app.parent (a, b))",
+            "CREATE TABLE app.twice (p int CONSTRAINT fk_1 REFERENCES app.parent (a), \
+               q int CONSTRAINT fk_2 REFERENCES app.parent (a))",
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        tree.referencing_keys("app", "parent")
+            .await
+            .expect("외래 키를 읽어야 한다"),
+        [
+            referencing("app", "parent", &["boss"], &["a"]),
+            referencing("app", "twice", &["p"], &["a"]),
+            referencing("app", "twice", &["q"], &["a"]),
+            referencing("dbo", "child", &["x", "y"], &["a", "b"]),
+        ]
+    );
+    assert_eq!(
+        tree.referencing_keys("app", "nope")
+            .await
+            .expect("외래 키를 읽어야 한다"),
+        []
+    );
+    command(editor, "DROP TABLE dbo.child, app.twice, app.parent").await;
 }
 
 /// 서버가 값을 정하는 열(#157)은 `IDENTITY`, 계산 열, `rowversion`, 기간 열이다. 기본값이 있는 열은 값을 줄 수 있다.
@@ -645,6 +690,9 @@ async fn uncommitted_tables_do_not_block(editor: &mut dyn Connection, tree: &mut
         let found = objects(tree, scope, group).await;
         assert_eq!(found.len(), count, "{relation} {group:?}: {found:?}");
     }
+    tree.referencing_keys("app", "b_table")
+        .await
+        .expect("외래 키를 읽어야 한다");
     for group in [
         ObjectGroup::Functions,
         ObjectGroup::Procedures,

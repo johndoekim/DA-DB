@@ -6,8 +6,8 @@ use std::sync::mpsc::Sender;
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
     DdlTarget, Execution, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect,
-    TransactionWatch, Transport, begins_implicitly,
+    ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    SqlDialect, TransactionWatch, Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
@@ -166,6 +166,16 @@ impl Connection for SqliteConnection {
         };
         let (schema, relation) = (schema.to_owned(), relation.to_owned());
         self.lookup(move |conn| catalog::objects(conn, &schema, &relation, group))
+            .await
+    }
+
+    async fn referencing_keys(
+        &mut self,
+        schema: &str,
+        relation: &str,
+    ) -> Result<Vec<ReferencingKey>, QueryError> {
+        let (schema, relation) = (schema.to_owned(), relation.to_owned());
+        self.lookup(move |conn| catalog::referencing_keys(conn, &schema, &relation))
             .await
     }
 

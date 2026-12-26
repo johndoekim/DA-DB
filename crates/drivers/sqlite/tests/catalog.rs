@@ -6,7 +6,7 @@ mod common;
 use dadb_core::{
     ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
     NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationInfo, RelationKind, SchemaInfo, TriggerEvent, TriggerTiming,
+    ReferencingKey, RelationInfo, RelationKind, SchemaInfo, TriggerEvent, TriggerTiming,
 };
 
 use common::{Db, command, connect};
@@ -26,6 +26,40 @@ fn column(name: &str, type_name: &str, nullability: Nullability, key: ColumnKey)
         key,
         fill: ColumnFill::Client,
     }
+}
+
+fn referencing(schema: &str, relation: &str, columns: &[&str], targets: &[&str]) -> ReferencingKey {
+    let names = |names: &[&str]| names.iter().map(|&name| name.into()).collect();
+    ReferencingKey {
+        schema: schema.into(),
+        relation: relation.into(),
+        columns: names(columns),
+        targets: names(targets),
+    }
+}
+
+/// 참조하는 외래 키(#158): 여러 열, 자기 참조, 대상 열을 적지 않은 것(기본 키), 대소문자가 다른 이름.
+#[tokio::test]
+async fn referencing_keys_are_found() {
+    let db = Db::new(
+        "CREATE TABLE parent(b INT, a INT, boss INT REFERENCES parent(a), PRIMARY KEY (a, b), UNIQUE (a));
+         CREATE TABLE child(x INT, y INT, FOREIGN KEY (x, y) REFERENCES Parent);
+         CREATE TABLE \"두 번\"(p INT REFERENCES parent(a), q INT REFERENCES parent(a));
+         CREATE TABLE other(z INT REFERENCES child);",
+    );
+    let mut conn = connect(&db.config()).await;
+
+    assert_eq!(
+        conn.referencing_keys("main", "parent").await.unwrap(),
+        [
+            referencing("main", "child", &["x", "y"], &["a", "b"]),
+            referencing("main", "parent", &["boss"], &["a"]),
+            referencing("main", "두 번", &["p"], &["a"]),
+            referencing("main", "두 번", &["q"], &["a"]),
+        ]
+    );
+    assert_eq!(conn.referencing_keys("main", "other").await.unwrap(), []);
+    assert_eq!(conn.referencing_keys("main", "nope").await.unwrap(), []);
 }
 
 #[tokio::test]
