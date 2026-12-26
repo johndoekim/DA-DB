@@ -3153,6 +3153,7 @@ impl ResultPanel {
                 | SessionEvent::Saved { .. }
                 | SessionEvent::Importing { .. }
                 | SessionEvent::Imported { .. }
+                | SessionEvent::Altered { .. }
                 | SessionEvent::ReadOut { .. }
                 | SessionEvent::CancelNotice { .. }
                 | SessionEvent::Messages { .. } => {}

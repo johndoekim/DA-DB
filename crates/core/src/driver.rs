@@ -21,6 +21,7 @@ use crate::message::MessageLog;
 use crate::plan::PlanMode;
 use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::sql_check::SqlDialect;
+use crate::table_design::TableShape;
 use crate::transaction::{CommitMode, TransactionWatch};
 
 /// DB 종류 하나의 드라이버.
@@ -350,6 +351,19 @@ pub trait Connection: Send {
         schema: &str,
         relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError>;
+
+    /// 화면에서 고칠 테이블의 지금 구조(#172). 테이블이 아니거나 없으면 `None`이다.
+    ///
+    /// 타입은 다시 적어도 같은 열이 되는 글이다. DB의 기본과 다른 정렬 규칙과 문자 집합을 붙인다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn table_shape(
+        &mut self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableShape>, QueryError>;
 
     /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은
     /// `None`이다. 이름이 아닌 출처([`ColumnOrigin::Numbered`], [`ColumnOrigin::Described`])를 주는 드라이버가 구현한다. 기본

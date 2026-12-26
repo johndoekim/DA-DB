@@ -14,7 +14,7 @@ use dadb_core::{
     CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, DescribedStatement,
     Execution, FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo,
     ObjectScope, OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TransactionStatus,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, TableShape, TransactionStatus,
     TransactionWatch, Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
@@ -699,6 +699,14 @@ impl Connection for SqlServerConnection {
         relation: &str,
     ) -> Result<Option<RelationDetails>, QueryError> {
         ddl::relation_details(self, schema, relation).await
+    }
+
+    async fn table_shape(
+        &mut self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableShape>, QueryError> {
+        ddl::table_shape(self, schema, table).await
     }
 
     async fn column_origins(

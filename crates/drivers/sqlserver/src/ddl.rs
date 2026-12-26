@@ -13,9 +13,10 @@
 //!   번호를 붙인 프로시저(`p;2`)의 둘째부터
 
 use dadb_core::{
-    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget,
-    IdentityKind, Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails,
-    RelationSizes, SqlDialect, Text, rename_module, tr, tr_format,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnShape, ColumnSource, Ddl, DdlGap,
+    DdlTarget, DefaultConstraint, EditScope, IdentityKind, NamedBy, Nullability, ObjectGroup,
+    ObjectScope, QueryError, RelationDetails, RelationSizes, ShapeValue, SqlDialect, TableShape,
+    Text, rename_module, tr, tr_format,
 };
 
 use crate::catalog::{
@@ -452,6 +453,8 @@ struct ColumnRow {
     column: Column,
     primary: bool,
     comment: Option<Box<str>>,
+    /// 기본값 제약의 이름. 서버가 지은 것도 있다.
+    default_constraint: Option<DefaultConstraint>,
     /// 글에 넣지 않는 성질.
     left_out: Vec<&'static str>,
 }
@@ -543,7 +546,7 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
                 c.is_sparse, c.is_rowguidcol, \
                 CONVERT(nvarchar(40), i.seed_value), CONVERT(nvarchar(40), i.increment_value), \
                 i.is_not_for_replication, cc.definition, cc.is_persisted, \
-                CASE df.is_system_named WHEN 0 THEN df.name END, df.definition, {COMMENT}, \
+                df.name, df.is_system_named, df.definition, {COMMENT}, \
                 CONCAT({marks}, '') \
          FROM sys.columns c {} {} \
          LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id \
@@ -595,7 +598,15 @@ fn column_row(row: &TextRow, traits: &[(String, &'static str)]) -> ColumnRow {
     let identity = cells.text().zip(cells.text());
     let skips_replication = cells.flag();
     let (expression, persisted) = (cells.text(), cells.flag());
-    let (default_name, default) = (cells.text(), cells.text());
+    let (default_name, server_named, default) = (cells.text(), cells.flag(), cells.text());
+    let default_constraint = default_name.map(|name| DefaultConstraint {
+        name,
+        named_by: if server_named {
+            NamedBy::Server
+        } else {
+            NamedBy::User
+        },
+    });
     let value = match (expression, identity) {
         (Some(expression), _) => ColumnValue::Computed {
             expression,
@@ -619,18 +630,64 @@ fn column_row(row: &TextRow, traits: &[(String, &'static str)]) -> ColumnRow {
             nullable,
             mask: None,
             default: default.map(|definition| DefaultValue {
-                name: default_name,
+                name: default_constraint
+                    .as_ref()
+                    .filter(|constraint| constraint.named_by == NamedBy::User)
+                    .map(|constraint| constraint.name.clone()),
                 definition,
             }),
         },
         primary,
         comment: cells.text(),
+        default_constraint,
         left_out: cells
             .required()
             .split_terminator(';')
             .filter_map(|at| Some(traits.get(at.parse::<usize>().ok()?)?.1))
             .collect(),
     }
+}
+
+/// 고칠 테이블의 구조(#172).
+pub(crate) async fn table_shape(
+    conn: &mut SqlServerConnection,
+    schema: &str,
+    table: &str,
+) -> Result<Option<TableShape>, QueryError> {
+    let Some(relation) = relation(conn, schema, table).await? else {
+        return Ok(None);
+    };
+    if relation.is_view {
+        return Ok(None);
+    }
+    let columns = columns(conn, &relation.id).await?;
+    Ok(Some(TableShape {
+        comment: relation.comment,
+        columns: columns.into_iter().map(column_shape).collect(),
+    }))
+}
+
+/// `ALTER COLUMN`은 적지 않은 성질(희소, 가림, `ROWGUIDCOL` 등)을 지우거나 거절한다. 그런 열은 이름만 바꾸게 한다.
+fn column_shape(mut row: ColumnRow) -> ColumnShape {
+    let column = &row.column;
+    let whole =
+        !(column.sparse || column.row_guid || column.mask.is_some()) && row.left_out.is_empty();
+    let collation = column
+        .collation
+        .as_ref()
+        .map(|name| format!(" COLLATE {name}"));
+    let constraint = row.default_constraint.take();
+    let mut shape = ColumnShape::from(column_detail(row));
+    if let Some(collation) = collation {
+        shape.type_text = (shape.type_text.into_string() + &collation).into();
+    }
+    if let ShapeValue::Given(Some(default)) = &mut shape.value {
+        default.constraint = constraint;
+    }
+    if !whole {
+        shape.scope = EditScope::NameOnly;
+    }
+    shape
 }
 
 fn column_detail(row: ColumnRow) -> ColumnDetail {

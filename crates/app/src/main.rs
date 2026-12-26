@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alter_dialog;
 mod backup;
 mod backup_dialog;
 mod build_info;
@@ -50,6 +51,7 @@ mod live;
 mod local_zone;
 mod main_view;
 mod note;
+mod object_dialog;
 mod object_panel;
 mod panel_layout;
 mod panel_rows;
@@ -68,6 +70,7 @@ mod run_text;
 mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;
+mod server_names;
 mod server_search;
 mod session;
 mod settings;
@@ -80,6 +83,7 @@ mod sql_tab;
 mod sql_workspace;
 mod startup_probe;
 mod tab_item;
+mod table_dialog;
 #[cfg(test)]
 mod test_window;
 mod theme;

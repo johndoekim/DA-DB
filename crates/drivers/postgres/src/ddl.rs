@@ -15,9 +15,9 @@
 use std::borrow::Cow;
 
 use dadb_core::{
-    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget,
-    IdentityKind, Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails,
-    RelationSizes, SqlDialect, qualified_name, quote_identifier,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnShape, ColumnSource, Ddl, DdlGap,
+    DdlTarget, IdentityKind, Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails,
+    RelationSizes, SqlDialect, TableShape, qualified_name, quote_identifier,
 };
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, Row};
@@ -214,6 +214,12 @@ const DETAILS_SQL: &str = "SELECT c.oid, c.relkind, c.reltuples::float8, \
          WHERE c.relkind = 'p') tree \
      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')";
 
+/// 고칠 테이블(#172). 외부 테이블은 문장이 달라 뺀다.
+const TABLE_SQL: &str = "SELECT c.oid, pg_catalog.obj_description(c.oid, 'pg_class') \
+     FROM pg_catalog.pg_class c \
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')";
+
 pub(crate) async fn ddl(
     client: &Client,
     cancel: &PgCancelHandle,
@@ -295,11 +301,7 @@ pub(crate) async fn relation_details(
     let columns = columns(client, cancel, oid)
         .await?
         .into_iter()
-        .map(|column| ColumnDetail {
-            meta: column.meta,
-            source: column.source,
-            comment: column.comment.map(String::into_boxed_str),
-        })
+        .map(column_detail)
         .collect();
     Ok(Some(RelationDetails {
         columns,
@@ -308,6 +310,50 @@ pub(crate) async fn relation_details(
         storage: get::<Option<String>>(row, 10)?.map(String::into_boxed_str),
         comment: get::<Option<String>>(row, 11)?.map(String::into_boxed_str),
     }))
+}
+
+/// 고칠 테이블의 구조(#172).
+pub(crate) async fn table_shape(
+    client: &Client,
+    cancel: &PgCancelHandle,
+    schema: &str,
+    table: &str,
+) -> Result<Option<TableShape>, QueryError> {
+    let rows = query(
+        client,
+        cancel,
+        TABLE_SQL,
+        &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let columns = columns(client, cancel, get(row, 0)?).await?;
+    Ok(Some(TableShape {
+        comment: get::<Option<String>>(row, 1)?.map(String::into_boxed_str),
+        columns: columns.into_iter().map(column_shape).collect(),
+    }))
+}
+
+fn column_shape(column: ColumnRow) -> ColumnShape {
+    let collation = column
+        .collation
+        .as_ref()
+        .map(|name| format!(" COLLATE {name}"));
+    let mut shape = ColumnShape::from(column_detail(column));
+    if let Some(collation) = collation {
+        shape.type_text = (shape.type_text.into_string() + &collation).into();
+    }
+    shape
+}
+
+fn column_detail(column: ColumnRow) -> ColumnDetail {
+    ColumnDetail {
+        meta: column.meta,
+        source: column.source,
+        comment: column.comment.map(String::into_boxed_str),
+    }
 }
 
 /// 어림 행 수를 정수로. 서버 값은 0 이상이고 u64 범위 안이다([`DETAILS_SQL`]이 음수를 거른다).

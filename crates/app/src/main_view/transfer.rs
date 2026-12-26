@@ -158,13 +158,13 @@ impl MainView {
         self.transfer_ended(key, lost, cx);
     }
 
-    fn take_transfer(&mut self, key: LiveKey, run: RunId) -> Option<TransferCommand> {
+    pub(super) fn take_transfer(&mut self, key: LiveKey, run: RunId) -> Option<TransferCommand> {
         self.live_mut(key)?
             .transfer
             .take_if(|transfer| transfer.run == run)
     }
 
-    fn transfer_ended(&mut self, key: LiveKey, lost: bool, cx: &mut Context<Self>) {
+    pub(super) fn transfer_ended(&mut self, key: LiveKey, lost: bool, cx: &mut Context<Self>) {
         self.sync_session(key, cx);
         if lost {
             self.lose_session(key, ConnectionStatus::Disconnected, cx);

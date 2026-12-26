@@ -51,6 +51,28 @@ pub enum CommitMode {
     Manual,
 }
 
+/// 앱이 값을 넣거나 타입을 바꾸는 동안만 세션을 엄격하게 두는 문장(#169, #172). 엄격하지 않은 `MySQL` 서버는 열보다 긴 글을
+/// 잘라 넣고 경고만 한다. 다른 DB는 늘 거절한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrictMode {
+    /// 지금 설정을 적어 두고 켠다.
+    pub on: &'static str,
+    /// 적어 둔 설정으로 되돌린다.
+    pub restore: &'static str,
+}
+
+impl StrictMode {
+    /// `dialect`의 문장. 켤 것이 없으면 `None`이다.
+    #[must_use]
+    pub fn new(dialect: SqlDialect) -> Option<Self> {
+        (dialect == SqlDialect::MySql).then_some(Self {
+            on: "SET @dadb_sql_mode = @@SESSION.sql_mode, SESSION sql_mode = \
+                 CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')",
+            restore: "SET SESSION sql_mode = @dadb_sql_mode",
+        })
+    }
+}
+
 /// 셀 편집의 저장을 감싸는 문장들(#71, #77). 문장마다 따로 보낸다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditTransaction {

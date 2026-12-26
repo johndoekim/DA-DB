@@ -68,7 +68,7 @@ use crate::io_worker::{FILES_THREAD, IoWorker};
 use crate::live::{
     ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExport, RerunExportRequested,
     RunOrigin, SaveCommand, ServerRun, ServerRunRequested, SessionSettings, TransactionCommand,
-    TransferRole, connect_plan, tab_counts,
+    TransferRole, TreeState, connect_plan, tab_counts,
 };
 use crate::note::{note, push_note};
 use crate::object_panel::{
@@ -112,6 +112,7 @@ use crate::value_panel::{PanelTab, ValuePanelState};
 use crate::view_reuse::reuse_unchanged;
 use crate::window_place::saved_place;
 
+mod alter;
 mod backup;
 mod copy;
 mod crash_note;
@@ -769,6 +770,8 @@ impl MainView {
             PanelEvent::ImportCsv(request) => Self::ask_csv(request, window, cx),
             PanelEvent::CopyTo(request) => self.copy_table(request, window, cx),
             PanelEvent::Backup(request) => self.ask_backup(request, window, cx),
+            PanelEvent::AlterObject(request) => self.ask_object(request, window, cx),
+            PanelEvent::DesignTable(request) => self.ask_table(request, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), None, window, cx),
             PanelEvent::FindData { live, start } => {
@@ -2212,7 +2215,8 @@ impl MainView {
     /// `key` 연결의 트랜잭션 표시와 지금 DB의 이름(#161)을 드라이버가 본 값에 맞춘다. 세션 이벤트를 받을 때마다 부른다.
     /// 드라이버는 응답을 받으며 칸을 바꾸므로 이벤트가 올 때는 그 문장까지의 상태다. 탭의 연결 선택 상자는 그릴 때마다
     /// 이름을 읽는다.
-    fn sync_session(&self, key: LiveKey, cx: &mut Context<Self>) {
+    /// 구조를 바꾼 트랜잭션이 끝났으면 트리도 새로 읽는다(#172).
+    fn sync_session(&mut self, key: LiveKey, cx: &mut Context<Self>) {
         let Some(live) = self.live(key) else {
             return;
         };
@@ -2222,6 +2226,7 @@ impl MainView {
         let (status, name) = (session.transaction(), live.shown_name());
         self.panel
             .update(cx, |panel, cx| panel.set_session(key, &name, status, cx));
+        self.catch_up_tree(key, cx);
     }
 
     /// `tab`에서 `source` 안의 `ranges` 문장들을 순서대로 실행한다. 탭이 쓰는 연결로 보내고 결과는 그 탭의 결과
@@ -3401,6 +3406,10 @@ impl MainView {
             self.answer_save(key, *run, result, window, cx);
             return true;
         }
+        if let SessionEvent::Altered { run, result } = event {
+            self.alter_ended(key, *run, result, window, cx);
+            return true;
+        }
         if self.answer_transfer(key, event, cx) {
             return true;
         }
@@ -3960,10 +3969,12 @@ impl MainView {
         live.catalog = None;
         live.transaction_command = None;
         live.saving = None;
+        live.tree = TreeState::Current;
         // 넣던 연결이면 답이 오지 않는다. 창에 그렇게 보인다. 읽던 연결이면 넣는 연결이 결과를 알린다.
-        if let Some(TransferRole::Into(shown)) = live.transfer.take().map(|transfer| transfer.role)
-        {
-            shown.lose(cx);
+        match live.transfer.take().map(|transfer| transfer.role) {
+            Some(TransferRole::Into(shown)) => shown.lose(cx),
+            Some(TransferRole::Alter(shown)) => shown.lose(cx),
+            Some(TransferRole::From) | None => {}
         }
         self.workspace
             .update(cx, |workspace, cx| workspace.clear_catalog(key, cx));
@@ -5140,6 +5151,7 @@ mod tests {
 
     mod add_row;
     mod add_row_save;
+    mod alter;
     mod backup;
     mod commit;
     mod confirm_keys;
@@ -5197,6 +5209,7 @@ mod tests {
     mod ssh;
     mod ssh_form;
     mod switch;
+    mod table_design;
     mod tabs;
     mod toolbar;
     mod total_rows;

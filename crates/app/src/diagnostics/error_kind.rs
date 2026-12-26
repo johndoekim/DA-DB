@@ -12,7 +12,7 @@ use dadb_core::{
 
 use crate::csv_file::FileError;
 use crate::import_feed::{FeedError, SourceError};
-use crate::session::{ImportFailure, SaveFailure};
+use crate::session::{AlterFailure, ImportFailure, SaveFailure};
 
 /// 에러 하나에서 남기는 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +172,19 @@ impl ErrorKind {
             SaveFailure::RowsAffected { .. } => Self::named("rows-affected"),
             SaveFailure::NotReturned { .. } => Self::named("not-returned"),
             SaveFailure::CommitRolledBack => Self::named("commit-rolled-back"),
+        }
+    }
+
+    /// 구조를 바꾸지 못한 까닭(#172).
+    pub fn of_alter(failure: &AlterFailure) -> Self {
+        match failure {
+            AlterFailure::Cancelled => Self::named("cancelled"),
+            AlterFailure::OpenTransaction => Self::named("open-transaction"),
+            AlterFailure::Changed => Self::named("structure-changed"),
+            AlterFailure::Transaction(failure) => Self::of_edit_save(failure),
+            AlterFailure::Read(error) | AlterFailure::Statement { error, .. } => {
+                Self::of_query(error)
+            }
         }
     }
 

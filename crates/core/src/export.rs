@@ -14,7 +14,7 @@ mod xlsx;
 pub(crate) use json::is_json_number;
 pub use json::{json_keys, write_json_string, write_json_value};
 pub use markdown::{write_markdown_cell, write_markdown_text};
-pub(crate) use sql::{Escapes, write_literal};
+pub(crate) use sql::{Escapes, write_literal, write_text_literal};
 pub use sql::{insert_prefix, write_sql_literal};
 pub use xlsx::{
     XLSX_CONTENT_TYPES, XLSX_MAX_CELL_CHARS, XLSX_MAX_COLUMNS, XLSX_MAX_ROWS, XLSX_ROOT_RELS,

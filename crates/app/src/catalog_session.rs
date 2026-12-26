@@ -16,9 +16,9 @@ use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
     EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation, NameQuery,
     NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError,
-    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect, Tunnel, Value,
-    ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation, relation_links,
-    row_keys, tr,
+    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect, TableDesign, Tunnel,
+    Value, ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation,
+    relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -92,6 +92,11 @@ pub enum LoadTarget {
         schema: Arc<str>,
         relation: Arc<str>,
         dialect: SqlDialect,
+    },
+    /// 화면에서 고칠 테이블의 지금 구조(#172).
+    TableDesign {
+        schema: Arc<str>,
+        relation: Arc<str>,
     },
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns {
@@ -178,6 +183,8 @@ pub enum Loaded {
     RowCount(u64),
     /// 행을 넣을 테이블의 열(#169, #170). 테이블이 없으면 `None`이다.
     ImportTarget(Option<Box<ImportTarget>>),
+    /// 화면에서 고칠 테이블의 지금 구조(#172). 테이블이 없으면 `None`이다.
+    TableDesign(Option<Box<TableDesign>>),
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns(Arc<[ColumnInfo]>),
 }
@@ -468,6 +475,10 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
         } => fetch_import_target(connection, (schema, relation), *dialect)
             .await
             .map(Loaded::ImportTarget),
+        LoadTarget::TableDesign { schema, relation } => {
+            let design = read_design(connection, (schema, relation)).await?;
+            Ok(Loaded::TableDesign(design.map(Box::new)))
+        }
         LoadTarget::ReadColumns {
             schema,
             relation,
@@ -476,6 +487,28 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             .await
             .map(Loaded::ReadColumns),
     }
+}
+
+/// 화면에서 고칠 테이블의 지금 구조를 읽는다(#172). 테이블이 아니거나 없으면 `None`이다.
+pub async fn read_design(
+    connection: &mut dyn Connection,
+    (schema, table): (&str, &str),
+) -> Result<Option<TableDesign>, QueryError> {
+    let Some(shape) = connection.table_shape(schema, table).await? else {
+        return Ok(None);
+    };
+    let scope = ObjectScope::Relation {
+        schema,
+        relation: table,
+    };
+    let constraints = connection.objects(scope, ObjectGroup::Constraints).await?;
+    let indexes = connection.objects(scope, ObjectGroup::Indexes).await?;
+    Ok(Some(TableDesign::new(
+        (schema, table),
+        shape,
+        constraints,
+        indexes,
+    )))
 }
 
 /// 행을 넣을 테이블의 열을 읽는다. 값 종류는 행 없는 결과의 열에서 얻는다.

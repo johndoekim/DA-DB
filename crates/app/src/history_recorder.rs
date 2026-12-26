@@ -23,14 +23,15 @@
 use dadb_config::{ConnectionId, HistoryEntry, HistoryResult};
 use dadb_core::{CommandOutcome, QueryError, SqlDialect, Text, mask_secrets, tr_format};
 
+use crate::alter_dialog::failed_text;
 use crate::cell_edit::SaveSql;
 use crate::cell_edit::save_script;
 use crate::live::LiveKey;
 use crate::query_state::{query_error_text, save_text};
 use crate::run_text::RunText;
 use crate::session::{
-    EarlierResult, ImportError, ImportFailure, Imported, ReadOutError, RunId, SaveError,
-    SaveFailure, Saved, SessionEvent,
+    AlterError, AlterFailure, EarlierResult, ImportError, ImportFailure, Imported, ReadOutError,
+    RunId, SaveError, SaveFailure, SaveOutcome, Saved, SessionEvent,
 };
 
 /// 실행 하나에서 글을 남기는 문장 수.
@@ -196,8 +197,8 @@ impl HistoryRecorder {
         )
     }
 
-    /// 파일 가져오기(#169)나 DB 간 복사(#170)의 한쪽을 시작한다. `sql`은 넣는 쪽이면 값을 뺀 글이고, 읽는 쪽이면 읽는 문장이다.
-    /// 결과는 `Imported`나 `ReadOut`으로 온다.
+    /// 파일 가져오기(#169)나 DB 간 복사(#170)의 한쪽, 구조 바꾸기(#172)를 시작한다. `sql`은 넣는 쪽이면 값을 뺀 글이고, 나머지는
+    /// 실행하는 문장이다. 결과는 `Imported`, `ReadOut`, `Altered`로 온다.
     pub fn start_transfer(
         &mut self,
         key: LiveKey,
@@ -346,6 +347,7 @@ impl RunState {
                 self.finish(|_, text| saved(result, count, text))
             }
             SessionEvent::Imported { result, .. } => self.finish(|_, _| imported(result)),
+            SessionEvent::Altered { result, .. } => self.finish(|_, text| altered(result, text)),
             SessionEvent::ReadOut { result, .. } => self.finish(|_, text| match result {
                 Ok(rows) => HistoryResult::Rows {
                     rows: *rows,
@@ -516,6 +518,27 @@ fn imported(result: &Result<Imported, Box<ImportError>>) -> HistoryResult {
         ImportFailure::Transaction(_) | ImportFailure::Feed(_) => HistoryResult::Failed {
             message: HIDDEN_ERROR.get().to_owned(),
         },
+    }
+}
+
+/// 구조 바꾸기의 결과(#172).
+fn altered(result: &Result<SaveOutcome, Box<AlterError>>, text: ErrorText) -> HistoryResult {
+    let Err(error) = result else {
+        return HistoryResult::Command { rows: None };
+    };
+    match &error.failure {
+        AlterFailure::Cancelled => HistoryResult::Cancelled { rows: 0 },
+        AlterFailure::Read(error)
+        | AlterFailure::Statement { error, .. }
+        | AlterFailure::Transaction(SaveFailure::Wrap(error) | SaveFailure::Commit(error)) => {
+            failure(error, 0, text)
+        }
+        AlterFailure::Transaction(SaveFailure::CommitRolledBack) => HistoryResult::CommitRolledBack,
+        AlterFailure::Transaction(_) | AlterFailure::OpenTransaction | AlterFailure::Changed => {
+            HistoryResult::Failed {
+                message: failed_text(error),
+            }
+        }
     }
 }
 

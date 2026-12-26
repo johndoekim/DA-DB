@@ -4,20 +4,20 @@
 //! [`footer_gap`]으로 왼쪽 끝에 떨어뜨린다.
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::dialog::{Dialog, DialogAction};
+use gpui_kit::component::dialog::{Dialog, DialogAction, DialogId};
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::{App, Div, IntoElement, ParentElement as _, Styled as _, Window, div};
 
 /// 대화상자를 연다. 앱의 대화상자는 모두 이 함수로 연다. 대화상자는 앱 화면 바깥(창의 뿌리)에 그려져 앱 화면에 정한
-/// 글자 크기를 물려받지 않으므로, 여기서 같은 크기로 정한다.
+/// 글자 크기를 물려받지 않으므로, 여기서 같은 크기로 정한다. 돌려준 번호로 그 창만 닫을 수 있다.
 pub fn open_dialog(
     window: &mut Window,
     cx: &mut App,
     build: impl Fn(Dialog, &mut Window, &mut App) -> Dialog + 'static,
-) {
+) -> DialogId {
     window.open_dialog(cx, move |dialog, window, cx| {
         build(dialog.text_sm(), window, cx)
-    });
+    })
 }
 
 /// 대화상자의 본문. 덩어리 사이를 띄운다. 대화상자에 자식을 바로 여럿 더하면 서로 붙는다.

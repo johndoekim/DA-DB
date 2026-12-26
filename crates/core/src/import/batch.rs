@@ -16,6 +16,7 @@ use crate::export::{Escapes, insert_prefix, write_literal};
 use crate::ident::qualified_name;
 use crate::result::ColumnKind;
 use crate::sql_check::SqlDialect;
+use crate::transaction::StrictMode;
 use crate::value::{UtcOffsetSource, Value};
 use crate::{plural, tr_format};
 
@@ -108,23 +109,19 @@ impl ImportPlan {
     /// - `MySQL`은 넣는 동안만 엄격 모드로 둔다. 엄격하지 않은 서버는 열보다 긴 글을 잘라 넣고 경고만 한다.
     #[must_use]
     pub fn before(&self) -> Option<String> {
-        if self.dialect == SqlDialect::MySql {
-            return Some(
-                "SET @dadb_sql_mode = @@SESSION.sql_mode, SESSION sql_mode = \
-                 CONCAT_WS(',', NULLIF(@@SESSION.sql_mode, ''), 'STRICT_ALL_TABLES')"
-                    .to_owned(),
-            );
-        }
-        self.identity_insert("ON")
+        StrictMode::new(self.dialect).map_or_else(
+            || self.identity_insert("ON"),
+            |strict| Some(strict.on.to_owned()),
+        )
     }
 
     /// 다 넣거나 되돌린 뒤에 보낼 문장. [`Self::before`]가 바꾼 세션의 설정을 되돌린다.
     #[must_use]
     pub fn after(&self) -> Option<String> {
-        if self.dialect == SqlDialect::MySql {
-            return Some("SET SESSION sql_mode = @dadb_sql_mode".to_owned());
-        }
-        self.identity_insert("OFF")
+        StrictMode::new(self.dialect).map_or_else(
+            || self.identity_insert("OFF"),
+            |strict| Some(strict.restore.to_owned()),
+        )
     }
 
     fn identity_insert(&self, state: &str) -> Option<String> {

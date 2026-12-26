@@ -5,6 +5,7 @@
 //! 받기를 기다리는 중에도 보낼 수 있어야 하기 때문이다. 다음 문장은 그 취소 요청이 서버에 닿은 뒤에
 //! 시작한다.
 
+mod alter;
 mod import;
 mod messages;
 mod read_out;
@@ -33,6 +34,7 @@ use crate::run_guard::{CloseHow, close_rule};
 use crate::runtime::{self, DbTask};
 use crate::tunnel::{TunnelRequest, explain_lost, route_through};
 
+pub use self::alter::{AlterError, AlterFailure, AlterJob, AlterLeft};
 pub use self::import::{ImportError, ImportFailure, ImportJob, Imported};
 use self::messages::MessageRelay;
 pub use self::read_out::{ReadOutError, ReadOutJob};
@@ -157,6 +159,11 @@ pub enum SessionEvent {
     Imported {
         run: RunId,
         result: Result<Imported, Box<ImportError>>,
+    },
+    /// 구조 바꾸기가 끝났다(#172). 실패면 남은 것도 든다.
+    Altered {
+        run: RunId,
+        result: Result<SaveOutcome, Box<AlterError>>,
     },
     /// 다른 DB로 넘길 행을 다 읽었거나 그만뒀다(#170). 넘긴 행 수다.
     ReadOut {
@@ -291,6 +298,7 @@ impl SessionEvent {
             | Self::Saved { run, .. }
             | Self::Importing { run, .. }
             | Self::Imported { run, .. }
+            | Self::Altered { run, .. }
             | Self::ReadOut { run, .. }
             | Self::CancelNotice { run, .. }
             | Self::Messages { run, .. } => *run,
@@ -331,6 +339,10 @@ enum Command {
     Import {
         run: RunId,
         job: Box<ImportJob>,
+    },
+    Alter {
+        run: RunId,
+        job: Box<AlterJob>,
     },
     ReadOut {
         run: RunId,
@@ -867,6 +879,15 @@ impl SessionHandle {
         });
     }
 
+    /// 구조를 바꾸는 문장들을 실행한다(#172). 순서와 감싸는 방법은 [`Self::save`]와 같다. 끝나면 [`SessionEvent::Altered`]가
+    /// 온다.
+    pub fn alter(&self, run: RunId, job: AlterJob) {
+        self.send(Command::Alter {
+            run,
+            job: Box::new(job),
+        });
+    }
+
     /// 문장을 실행해 받은 행을 다른 DB에 넣을 묶음으로 넘긴다(#170). 끝나면 [`SessionEvent::ReadOut`]이 온다.
     pub fn read_out(&self, run: RunId, job: ReadOutJob) {
         self.send(Command::ReadOut {
@@ -1074,6 +1095,12 @@ async fn serve_session(
                 exchange.begin_messages(run);
                 let result = import::import(&mut *connection, run, *job, &exchange).await;
                 exchange.send(SessionEvent::Imported { run, result });
+                continue;
+            }
+            Command::Alter { run, job } => {
+                exchange.begin_messages(run);
+                let result = alter::alter(&mut *connection, run, &job, &exchange).await;
+                exchange.send(SessionEvent::Altered { run, result });
                 continue;
             }
             Command::ReadOut { run, job } => {
@@ -1862,25 +1889,23 @@ async fn execute(
             Ok(Some(command)) => command,
         };
         match command {
-            Command::NextChunk { run: asked, limit } => {
-                if asked == run {
-                    after = results.send_rows(limit, exchange).await;
-                    deadline = idle_deadline(&*results.stream, exchange.options.idle_close);
-                }
+            Command::NextChunk { run: asked, limit } if asked == run => {
+                after = results.send_rows(limit, exchange).await;
+                deadline = idle_deadline(&*results.stream, exchange.options.idle_close);
             }
-            Command::Close { run: asked } => {
-                // 이전 실행에 보낸 늦은 Close는 지금 결과를 닫지 않는다.
-                if asked == run {
-                    exchange.send(SessionEvent::Closed { run });
-                    let how = exchange.close_rule.for_result(sql);
-                    return close_open(&mut *results.stream, (run, sql), how, None, exchange).await;
-                }
+            Command::Close { run: asked } if asked == run => {
+                exchange.send(SessionEvent::Closed { run });
+                let how = exchange.close_rule.for_result(sql);
+                return close_open(&mut *results.stream, (run, sql), how, None, exchange).await;
             }
+            // 이전 실행에 늦게 보낸 것이다. 지금 결과를 닫지 않는다.
+            Command::NextChunk { .. } | Command::Close { .. } => {}
             next @ (Command::Execute { .. }
             | Command::SetCommitMode { .. }
             | Command::Finish { .. }
             | Command::Save { .. }
             | Command::Import { .. }
+            | Command::Alter { .. }
             | Command::ReadOut { .. }) => {
                 exchange.send(SessionEvent::Closed { run });
                 let how = exchange.close_rule.for_result(sql);
@@ -1944,6 +1969,7 @@ async fn close_open(
                 Command::Execute { run, .. }
                 | Command::Save { run, .. }
                 | Command::Import { run, .. }
+                | Command::Alter { run, .. }
                 | Command::ReadOut { run, .. },
             ) => Some(*run),
             _ => None,
@@ -1968,6 +1994,10 @@ async fn close_open(
                             run,
                             result: Err(ImportError::cancelled()),
                         },
+                        Some(Command::Alter { .. }) => SessionEvent::Altered {
+                            run,
+                            result: Err(AlterError::cancelled()),
+                        },
                         Some(Command::ReadOut { .. }) => SessionEvent::ReadOut {
                             run,
                             result: Err(ReadOutError::cancelled()),
@@ -1987,6 +2017,7 @@ async fn close_open(
                 | Command::Finish { .. }
                 | Command::Save { .. }
                 | Command::Import { .. }
+                | Command::Alter { .. }
                 | Command::ReadOut { .. })) => {
                     if how == CloseHow::Cancel {
                         // 취소는 위에서 보냈다. 다음 문장은 그 취소가 서버에 닿은 뒤에 시작하고(CancelGate::begin), 남은
@@ -2263,6 +2294,7 @@ mod tests {
     use crate::run_guard::CloseHow;
     use crate::tunnel::{TunnelOpener, TunnelRequest};
 
+    mod alter;
     mod import;
     mod read_out;
     mod save;
@@ -3392,6 +3424,7 @@ mod tests {
             SessionEvent::Saved { .. } => "saved",
             SessionEvent::Importing { .. } => "importing",
             SessionEvent::Imported { .. } => "imported",
+            SessionEvent::Altered { .. } => "altered",
             SessionEvent::ReadOut { .. } => "read-out",
             SessionEvent::CancelNotice { .. } => "cancel-notice",
             SessionEvent::Messages { .. } => "messages",

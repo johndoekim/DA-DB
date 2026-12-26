@@ -3,19 +3,18 @@
 use dadb_config::ConnectionTag;
 use dadb_core::{ColumnKind, CopyBlock, CopyFit, tr, tr_format};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::select::Select;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
-use super::{Arranged, CopyForm, CopyWhat, Names};
-use crate::choice::{LABEL_WIDTH, NameSelect};
+use super::{Arranged, CopyForm, CopyWhat};
 use crate::confirm_dialog::production_tag;
 use crate::dialog_style::dialog_body;
+use crate::server_names::{labeled_row as row, name_box, names_row};
 use crate::transfer::{
     Asked, Stage, Tone, TransferForm as _, place_line, render_columns, render_notes,
     render_problem, render_stage, setup_notes,
@@ -58,7 +57,7 @@ impl CopyForm {
             .gap_2()
             .child(
                 row(label)
-                    .child(div().flex_1().min_w_0().child(choice(
+                    .child(div().flex_1().min_w_0().child(name_box(
                         "copy-connection",
                         label,
                         &self.place_select,
@@ -213,54 +212,6 @@ impl CopyForm {
             .children(render_problem(self.problem.as_ref(), cx))
             .into_any_element()
     }
-}
-
-/// 이름표가 앞에 있는 한 줄.
-fn row(label: &'static str) -> gpui_kit::Div {
-    h_flex()
-        .gap_2()
-        .items_center()
-        .child(div().w(LABEL_WIDTH).flex_none().child(label))
-}
-
-fn choice(
-    id: &'static str,
-    label: &'static str,
-    select: &Entity<NameSelect>,
-    loading: bool,
-) -> Select<gpui_kit::component::select::SearchableVec<crate::choice::Named>> {
-    let placeholder = if loading {
-        tr!("읽는 중…", "Loading…")
-    } else {
-        tr!("고르세요", "Choose one")
-    };
-    Select::new(select)
-        .id(id)
-        .accessibility_label(label)
-        .placeholder(placeholder)
-        .search_placeholder(tr!("이름으로 찾기", "Find by name"))
-}
-
-/// 서버에서 읽은 이름을 고르는 한 줄. 읽지 못했으면 까닭을 아래에 보인다.
-fn names_row(
-    (id, label): (&'static str, &'static str),
-    names: &Names,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let loading = matches!(names.list, Asked::Loading(_));
-    let select = choice(id, label, &names.select, loading).disabled(names.list.ready().is_none());
-    let failed = match &names.list {
-        Asked::Failed(reason) => Some(
-            Label::new(reason.clone())
-                .id((id, 1_usize))
-                .text_color(cx.theme().danger),
-        ),
-        _ => None,
-    };
-    v_flex()
-        .gap_1()
-        .child(row(label).child(div().flex_1().min_w_0().child(select)))
-        .children(failed)
 }
 
 /// 옮길 수 없는 까닭.

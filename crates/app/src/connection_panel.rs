@@ -13,9 +13,9 @@ use dadb_config::{
 };
 use dadb_core::{
     AccessMode, AuthFailure, BackupScope, BackupUnit, CommitMode, ConnectError, ObjectDetail,
-    RelationKind, SqlDialect, StatementKind, Text, TlsFailure, TlsMode, TransactionStatus,
-    Transport, display_label, plural, preview_select, qualified_name, quote_identifier,
-    scoped_name, table_select, tr, tr_format,
+    ObjectInfo, RelationKind, SqlDialect, StatementKind, Text, TlsFailure, TlsMode,
+    TransactionStatus, Transport, can_drop, display_label, plural, preview_select, qualified_name,
+    quote_identifier, scoped_name, table_select, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -47,6 +47,7 @@ use crate::folder_dialog::{
 };
 use crate::language::width_by_language;
 use crate::live::{DatabaseKey, LiveKey};
+use crate::object_dialog::{AlterTarget, ObjectRequest, ObjectWork};
 use crate::object_panel::{InspectRequest, ObjectTab, relation_title};
 use crate::panel_rows::{
     Fold, FolderFold, FolderSlot, Layout, LiveRow, LiveTree, Nav, NavKey, PanelRow, SearchQuery,
@@ -55,6 +56,7 @@ use crate::panel_rows::{
 };
 use crate::server_search::data::DataStart;
 use crate::single_line::single_line_input;
+use crate::table_dialog::DesignRequest;
 use crate::theme::danger_text;
 use crate::tunnel::{ConnectPath, ssh_failure_text};
 
@@ -135,6 +137,14 @@ const MENU_DELETE: Text = Text::new("삭제", "Delete");
 const MENU_DISCONNECT: Text = Text::new("끊기", "Disconnect");
 const MENU_NEW_FOLDER: Text = Text::new("새 폴더…", "New folder…");
 const MENU_RENAME_FOLDER: Text = Text::new("이름 바꾸기…", "Rename…");
+/// 테이블을 만드는 창(#172).
+pub const MENU_CREATE_TABLE: Text = Text::new("테이블 만들기…", "Create table…");
+/// 테이블의 구조를 바꾸는 창(#172).
+pub const MENU_CHANGE_TABLE: Text = Text::new("구조 바꾸기…", "Change structure…");
+/// 테이블이나 뷰의 이름을 바꾸는 창(#172).
+pub const MENU_RENAME_OBJECT: Text = Text::new("이름 바꾸기…", "Rename…");
+/// 객체를 지우는 창(#172).
+pub const MENU_DROP_OBJECT: Text = Text::new("삭제…", "Delete…");
 const MENU_MOVE: Text = Text::new("폴더로 옮기기", "Move to folder");
 /// 머리글 `⋯` 메뉴의 DBeaver 가져오기(#74).
 pub const MENU_IMPORT: Text = Text::new("DBeaver에서 가져오기…", "Import from DBeaver…");
@@ -226,6 +236,10 @@ pub enum PanelEvent {
     CopyTo(TableRequest),
     /// 백업하거나 복원한다(#171).
     Backup(BackupRequest),
+    /// 객체의 이름을 바꾸거나 지운다(#172).
+    AlterObject(ObjectRequest),
+    /// 테이블을 만들거나 구조를 바꾼다(#172).
+    DesignTable(DesignRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -2060,6 +2074,111 @@ impl ConnectionPanel {
         self.backup_items(live, &scope, unit)
     }
 
+    /// 스키마 행의 테이블 만들기, 테이블 행의 구조 바꾸기(#172). 외부 테이블은 다른 서버의 것이라 바꾸지 않는다.
+    fn design_items(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Option<(Text, Result<PanelEvent, ReadOnly>)> {
+        let tree = self.tree(live, cx)?;
+        let node = tree.node(id);
+        let (label, schema, table) = match (&node.kind, tree.parent(id)) {
+            (NodeKind::Schema, _) => (MENU_CREATE_TABLE, node, None),
+            (
+                NodeKind::Relation(RelationKind::Table | RelationKind::PartitionedTable),
+                Parent::Node(schema),
+            ) => (
+                MENU_CHANGE_TABLE,
+                tree.node(schema),
+                Some(Arc::from(&*node.name)),
+            ),
+            _ => return None,
+        };
+        let request = DesignRequest {
+            live,
+            schema: Arc::from(&*schema.name),
+            table,
+        };
+        Some((
+            label,
+            self.unless_read_only(live, PanelEvent::DesignTable(request)),
+        ))
+    }
+
+    /// 관계와 객체 행의 이름 바꾸기와 삭제(#172). 그 DB에서 할 수 없는 일은 넣지 않는다.
+    fn object_items(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Vec<(Text, Result<PanelEvent, ReadOnly>)> {
+        let Some(model) = self.model(live).map(|model| model.read(cx)) else {
+            return Vec::new();
+        };
+        let (Some(inspect), dialect) = (self.inspect_request(live, id, cx), model.dialect()) else {
+            return Vec::new();
+        };
+        let target = match (&inspect.target, &model.tree().node(id).kind) {
+            (InspectTarget::Relation { schema, name, kind }, _) => AlterTarget::Relation {
+                schema: Arc::clone(schema),
+                name: Arc::clone(name),
+                kind: *kind,
+            },
+            (
+                InspectTarget::Object {
+                    schema,
+                    relation,
+                    name,
+                    ..
+                },
+                NodeKind::Object { detail, naming },
+            ) => AlterTarget::Object {
+                schema: Arc::clone(schema),
+                relation: relation.clone(),
+                object: Box::new(ObjectInfo {
+                    name: (*naming == Naming::Named).then(|| (**name).into()),
+                    detail: (**detail).clone(),
+                }),
+            },
+            _ => return Vec::new(),
+        };
+        let title = match &inspect.subtitle {
+            Some(at) => format!("{} · {at}", inspect.title),
+            None => inspect.title,
+        };
+        let renames = target.rename_sql("x", dialect).is_some();
+        let drops = can_drop(target.drop_target(), dialect);
+        [
+            (renames, MENU_RENAME_OBJECT, ObjectWork::Rename),
+            (drops, MENU_DROP_OBJECT, ObjectWork::Drop),
+        ]
+        .into_iter()
+        .filter(|(possible, ..)| *possible)
+        .map(|(_, label, work)| {
+            let request = ObjectRequest {
+                live,
+                work,
+                target: target.clone(),
+                title: title.clone(),
+            };
+            (
+                label,
+                self.unless_read_only(live, PanelEvent::AlterObject(request)),
+            )
+        })
+        .collect()
+    }
+
+    /// 읽기 전용 연결에서는 할 수 없는 일.
+    fn unless_read_only(&self, live: LiveKey, event: PanelEvent) -> Result<PanelEvent, ReadOnly> {
+        if self.is_read_only(live) {
+            Err(ReadOnly)
+        } else {
+            Ok(event)
+        }
+    }
+
     /// 관계(테이블, 뷰 등)를 가리키는 요청. 관계가 아니면 `None`이다.
     fn table_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<TableRequest> {
         let tree = self.tree(live, cx)?;
@@ -2761,8 +2880,8 @@ fn toggle_space() -> AnyElement {
 struct ReadOnly;
 
 /// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, SQL 넣기(하위 메뉴), CSV 가져오기(테이블), 정보
-/// 보기, DDL 보기, 데이터 찾기, 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
-/// 둔다), DDL 보기. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
+/// 보기, DDL 보기, 데이터 찾기, 구조 바꾸기(테이블), 이름 바꾸기와 삭제(#172), 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 테이블 만들기, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
+/// 둔다), DDL 보기, 삭제. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
 /// 복사하거나 보이기만 한다.
 fn node_menu(
     menu: PopupMenu,
@@ -2778,7 +2897,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, statements, csv, copy, inspect, find, backup) = {
+    let (database, data, name, unnamed, statements, csv, copy, inspect, find, backup, alter) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2792,6 +2911,9 @@ fn node_menu(
             view.inspect_request(live, id, cx),
             view.find_data_request(live, id, cx),
             view.node_backup(live, id, cx),
+            view.design_items(live, id, cx)
+                .into_iter()
+                .chain(view.object_items(live, id, cx)),
         )
     };
     let mut menu = menu;
@@ -2834,13 +2956,8 @@ fn node_menu(
             })
         });
     }
-    if let Some(csv) = csv {
-        let item = PopupMenuItem::new(MENU_IMPORT_CSV.get());
-        menu = menu.item(match csv {
-            Ok(request) => item.on_click(emit(PanelEvent::ImportCsv(request))),
-            Err(ReadOnly) => item.disabled(true),
-        });
-    }
+    let csv = csv.map(|csv| (MENU_IMPORT_CSV, csv.map(PanelEvent::ImportCsv)));
+    menu = with_items(menu, panel, csv);
     if let Some(copy) = copy {
         let item = PopupMenuItem::new(crate::query_state::COPY_TO_LABEL.get());
         menu = menu.item(item.on_click(emit(PanelEvent::CopyTo(copy))));
@@ -2861,6 +2978,7 @@ fn node_menu(
         menu = menu.item(PopupMenuItem::new(MENU_FIND_DATA.get()).on_click(emit(find)));
     }
     menu = with_backup_items(menu, panel, backup);
+    menu = with_items(menu, panel, alter);
     if fold == Fold::Expandable {
         let panel = panel.clone();
         menu = menu.item(
@@ -2958,12 +3076,24 @@ fn with_backup_items(
     panel: &WeakEntity<ConnectionPanel>,
     items: Vec<(Text, Result<BackupRequest, ReadOnly>)>,
 ) -> PopupMenu {
-    items.into_iter().fold(menu, |menu, (label, request)| {
+    let items = items
+        .into_iter()
+        .map(|(label, request)| (label, request.map(PanelEvent::Backup)));
+    with_items(menu, panel, items)
+}
+
+/// 누르면 `MainView`에 알리는 항목들. 읽기 전용이라 할 수 없는 것은 꺼 둔다.
+fn with_items(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    items: impl IntoIterator<Item = (Text, Result<PanelEvent, ReadOnly>)>,
+) -> PopupMenu {
+    items.into_iter().fold(menu, |menu, (label, event)| {
         let item = PopupMenuItem::new(label.get());
         let panel = panel.clone();
-        menu.item(match request {
-            Ok(request) => item.on_click(move |_, _, cx| {
-                let event = PanelEvent::Backup(request.clone());
+        menu.item(match event {
+            Ok(event) => item.on_click(move |_, _, cx| {
+                let event = event.clone();
                 panel.update(cx, |_, cx| cx.emit(event)).ok();
             }),
             Err(ReadOnly) => item.disabled(true),

@@ -38,6 +38,7 @@ mod source;
 pub(crate) mod tsql;
 mod undo;
 
+pub(crate) use ddl::create_table_items;
 pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
 pub use module_name::rename_module;
 pub use secrets::{MASKED_VALUE, mask_secrets};

@@ -107,6 +107,15 @@ pub struct ColumnClauses<'a> {
 /// SELECT`, 괄호가 닫히지 않은 글은 `None`이다.
 #[must_use]
 pub fn create_table_columns(sql: &str, dialect: SqlDialect) -> Option<Vec<ColumnClauses<'_>>> {
+    create_table_items(sql, dialect)?
+        .iter()
+        .filter(|item| !is_table_constraint(sql, item))
+        .map(|item| column_clauses(sql, item))
+        .collect()
+}
+
+/// `CREATE TABLE` 글의 괄호 안을 최상위 `,`로 나눈 토큰. 열 정의와 테이블 제약이 적은 순서로 온다.
+pub(crate) fn create_table_items(sql: &str, dialect: SqlDialect) -> Option<Vec<Vec<Token>>> {
     let tokens = tokenize(sql, dialect);
     let word = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.is_word(sql, word));
     if !word(0, "CREATE") {
@@ -140,11 +149,7 @@ pub fn create_table_columns(sql: &str, dialect: SqlDialect) -> Option<Vec<Column
         return None;
     }
     let items = top_level_items(&tokens[at + 1..])?;
-    items
-        .into_iter()
-        .filter(|item| !is_table_constraint(sql, item))
-        .map(|item| column_clauses(sql, item))
-        .collect()
+    Some(items.into_iter().map(<[Token]>::to_vec).collect())
 }
 
 /// 여는 괄호 뒤의 토큰을 닫는 괄호까지 최상위 `,`로 나눈다. 닫히지 않으면 `None`.
