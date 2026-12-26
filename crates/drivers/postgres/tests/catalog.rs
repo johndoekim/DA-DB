@@ -1,5 +1,7 @@
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/links.rs"]
+mod links;
 
 use std::time::{Duration, Instant};
 
@@ -155,6 +157,40 @@ async fn referencing_keys_are_found() {
     );
     assert_eq!(conn.referencing_keys("public", "lone").await.unwrap(), []);
     assert_eq!(conn.referencing_keys("public", "nope").await.unwrap(), []);
+}
+
+/// 외래 키로 이어진 행을 여는 문장(#158)이 행을 찾는다. 따옴표와 백슬래시, 소수, 시간대가 있는 시각, UUID, `char(n)`,
+/// 실수, 바이트가 든 키다.
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_rows_open() {
+    let (_pg, config) = start_postgres().await;
+    let mut conn = connect(&config).await;
+    let key = "code text, num numeric(10, 2), at timestamptz, id uuid, kind char(4), rate real, raw bytea";
+    let columns = "code, num, at, id, kind, rate, raw";
+    let row = r"'O''Neil \ 한글', 1.50, '2026-12-26 10:00:00.123456+09',
+        '0f8fad5b-d9cb-469f-a165-70867728950e', 'a', 0.1, '\x00ff'";
+    observer(&config)
+        .await
+        .batch_execute(&format!(
+            "CREATE SCHEMA app;
+             CREATE TABLE app.\"주문\" (no int, {key}, PRIMARY KEY ({columns}));
+             CREATE TABLE item (no int, {key}, FOREIGN KEY ({columns}) REFERENCES app.\"주문\");
+             INSERT INTO app.\"주문\" VALUES (1, {row}), (2, 'x', 1, now(), gen_random_uuid(), 'b', 1, '');
+             INSERT INTO item VALUES (11, {row}), (12, {row}), (13, NULL, NULL, NULL, NULL, NULL, NULL, NULL);"
+        ))
+        .await
+        .unwrap();
+
+    let conn = conn.as_mut();
+    let pg = SqlDialect::Postgres;
+    assert_eq!(
+        links::linked_rows(conn, pg, "SELECT * FROM item ORDER BY no", 1).await,
+        ["→ 주문: 1"]
+    );
+    assert_eq!(
+        links::linked_rows(conn, pg, "SELECT * FROM app.\"주문\" ORDER BY no", 0).await,
+        ["← item: 11, 12"]
+    );
 }
 
 /// 서버가 값을 정하는 열(#157)은 자동 번호와 생성 열이다. 기본값 식이 있는 열(`serial`도)은 값을 줄 수 있다.

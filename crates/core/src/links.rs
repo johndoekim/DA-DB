@@ -497,6 +497,11 @@ mod tests {
             sql(&link, Sqlite),
             "SELECT * FROM app.t WHERE \"Order No\" = 7 AND code = 'O''Neil';"
         );
+        // 단정밀도 열은 `= 0.1`에 맞지 않는다. 따옴표로 쓰면 열의 타입으로 바뀐다.
+        assert_eq!(
+            link.select_sql(&[&Value::Float(0.1), &text], Postgres, &zone),
+            "SELECT * FROM app.t WHERE \"Order No\" = '0.1' AND code = 'O''Neil';"
+        );
         link.relation.database = Some("shop db".into());
         assert_eq!(
             sql(&link, SqlServer),

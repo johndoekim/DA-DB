@@ -401,9 +401,9 @@ pub(crate) enum KeyMatch {
 
 /// ` WHERE <키 열> = <값> AND …`. `SQLite` 방언의 글자 값은 `matching`대로 견준다.
 ///
-/// T-SQL의 키 값은 열의 타입으로 바뀌게 쓴다.
-/// - 실수는 글자로 쓴다. `3.4e+38`은 `float` 값이라 `real` 열의 값과 다르다.
-/// - ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
+/// 키 값은 열의 타입으로 바뀌게 쓴다.
+/// - `PostgreSQL`과 T-SQL의 실수는 글자로 쓴다. `0.1`은 배정밀도로 견주어 `real` 열의 값과 다르다.
+/// - T-SQL의 ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
 ///   쓰지 못하고 테이블을 다 읽는다.
 pub(crate) fn write_key(
     out: &mut String,
@@ -422,7 +422,9 @@ pub(crate) fn write_key(
             (SqlDialect::Sqlite, Value::Text(_)) if matching == KeyMatch::Bytes => {
                 out.push_str(" COLLATE BINARY");
             }
-            (SqlDialect::SqlServer, Value::Float(_)) => {
+            (SqlDialect::Postgres | SqlDialect::SqlServer, Value::Float(value))
+                if value.is_finite() =>
+            {
                 out.insert(start, '\'');
                 out.push('\'');
             }

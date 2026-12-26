@@ -3,6 +3,8 @@
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/links.rs"]
+mod links;
 
 use common::NetConfig as _;
 
@@ -122,6 +124,7 @@ async fn checks(server: Server) {
 
     server_filled_columns_are_told_apart(conn).await;
     referencing_keys_are_found(conn).await;
+    linked_rows_open(conn).await;
     names_survive_quoting(conn).await;
     search_path_follows_database(&running, conn).await;
     stored_program_is_created_through_split(conn).await;
@@ -168,6 +171,41 @@ async fn referencing_keys_are_found(conn: &mut dyn Connection) {
         []
     );
     setup(conn, &["DROP DATABASE links", "DROP TABLE `부모`"]).await;
+}
+
+/// 외래 키로 이어진 행을 여는 문장(#158)이 행을 찾는다. 따옴표와 백슬래시, 소수, 시각, 바이트가 든 키다. 만든 것은
+/// 다시 지운다.
+async fn linked_rows_open(conn: &mut dyn Connection) {
+    let key = "code VARCHAR(40), num DECIMAL(10, 2), at DATETIME(6), raw VARBINARY(16)";
+    let columns = "code, num, at, raw";
+    let row = r"'O''Neil \\ 한글', 1.50, '2026-12-26 10:00:00.123456', X'00FF'";
+    setup(
+        conn,
+        &[
+            "CREATE DATABASE links",
+            &format!("CREATE TABLE links.`주문` (no INT, {key}, PRIMARY KEY ({columns}))"),
+            &format!(
+                "CREATE TABLE item (no INT, {key}, \
+                   FOREIGN KEY ({columns}) REFERENCES links.`주문` ({columns}))"
+            ),
+            &format!("INSERT INTO links.`주문` VALUES (1, {row}), (2, 'x', 1, NOW(), X'01')"),
+            &format!(
+                "INSERT INTO item VALUES (11, {row}), (12, {row}), (13, NULL, NULL, NULL, NULL)"
+            ),
+        ],
+    )
+    .await;
+
+    let my = SqlDialect::MySql;
+    assert_eq!(
+        links::linked_rows(conn, my, "SELECT * FROM item ORDER BY no", 1).await,
+        ["→ 주문: 1"]
+    );
+    assert_eq!(
+        links::linked_rows(conn, my, "SELECT * FROM links.`주문` ORDER BY no", 0).await,
+        ["← item: 11, 12"]
+    );
+    setup(conn, &["DROP TABLE item", "DROP DATABASE links"]).await;
 }
 
 /// 서버가 값을 정하는 열(#157)은 자동 번호와 생성 열이다. 식으로 된 기본값(`DEFAULT_GENERATED`)이 있는 열은 값을 줄 수
