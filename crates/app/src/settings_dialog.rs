@@ -412,7 +412,6 @@ impl SettingsForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.draft = settings;
         self.file = file;
         let index = KEYWORD_CASES
             .iter()
@@ -423,12 +422,13 @@ impl SettingsForm {
         self.language.update(cx, |select, cx| {
             select.set_selected_index(language_index(settings.language), window, cx);
         });
+        self.draft = settings;
         cx.notify();
     }
 
     /// 고친 설정.
     pub fn settings(&self) -> Settings {
-        self.draft
+        self.draft.clone()
     }
 
     /// 저장을 시작했다. 끝날 때까지 [저장]을 막는다.

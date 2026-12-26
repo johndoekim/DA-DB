@@ -74,15 +74,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, CancelError, CancelHandle, ChunkLimit, ColumnFill, ColumnInfo, ColumnKey,
-    ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection, ConnectionConfig,
-    CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl, DdlTarget, Driver, Execution,
-    FoundKind, FoundName, GroupLevel, GroupParent, MessageLog, NameQuery, NameScope,
+    AccessMode, BackupTools, CancelError, CancelHandle, ChunkLimit, ColumnFill, ColumnInfo,
+    ColumnKey, ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection,
+    ConnectionConfig, CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl, DdlTarget, Driver,
+    Execution, FoundKind, FoundName, GroupLevel, GroupParent, MessageLog, NameQuery, NameScope,
     NetworkDefaults, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo,
-    RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError, ServerMessage,
-    SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure, TlsMode,
-    TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
+    OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey, RelationDetails,
+    RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo, ServerError,
+    ServerMessage, SqlDialect, SshFailure, Target, TargetForm, Time, TimestampTz, TlsFailure,
+    TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly,
     rank_names,
 };
 use tokio::sync::Notify;
@@ -338,6 +338,7 @@ impl Default for FakeCatalog {
     }
 }
 
+use crate::backup::fake_tool::FakeTools;
 use crate::fake_result::{
     calc_item_columns, fake_chunk, fake_chunk_descending, fake_columns, fake_item_columns,
     renamed_fake_columns,
@@ -346,6 +347,11 @@ use crate::fake_result::{
 /// 테스트가 들여다보는 가짜 드라이버의 기록.
 #[derive(Default)]
 pub struct FakeState {
+    /// 백업 도구(#171). [`FakeState::has_tools`]를 켜야 드라이버가 내놓는다.
+    pub tools: FakeTools,
+    pub has_tools: AtomicBool,
+    /// 연결한 서버의 버전.
+    pub server_version: Mutex<Option<ProductVersion>>,
     /// 연결을 시도한 횟수.
     pub connects: AtomicUsize,
     /// 취소를 요청받은 횟수.
@@ -537,6 +543,13 @@ impl Default for FakeDriver {
 }
 
 impl FakeDriver {
+    /// 백업 도구가 있는 가짜 드라이버(#171).
+    pub fn with_tools() -> Self {
+        let driver = Self::default();
+        driver.state.has_tools.store(true, Ordering::SeqCst);
+        driver
+    }
+
     /// 이름과 연결 설정 모양을 정한 가짜 드라이버. 파일 모양이면 경로만 받아 `Transport::Local`로 연결한다.
     pub fn with_form(id: &'static str, name: &'static str, form: TargetForm) -> Self {
         Self {
@@ -560,6 +573,11 @@ impl Driver for FakeDriver {
 
     fn target_form(&self) -> TargetForm {
         self.form
+    }
+
+    fn backup_tools(&self) -> Option<&dyn BackupTools> {
+        let tools = self.state.has_tools.load(Ordering::SeqCst);
+        tools.then_some(&self.state.tools)
     }
 
     fn cancel_keeps_transaction(&self, _sql: &str) -> bool {
@@ -896,6 +914,14 @@ impl Connection for FakeConnection {
 
     fn transaction_watch(&self) -> Arc<TransactionWatch> {
         Arc::clone(&self.transaction)
+    }
+
+    fn server_version(&self) -> Option<ProductVersion> {
+        *self
+            .state
+            .server_version
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
     }
 
     fn database_watch(&self) -> Option<Arc<DatabaseWatch>> {

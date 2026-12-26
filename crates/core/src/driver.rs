@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::backup::{BackupTools, ProductVersion};
 use crate::catalog::{
     ColumnMeta, Ddl, DdlTarget, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
     RelationDetails, RelationInfo, SchemaInfo,
@@ -76,6 +77,11 @@ pub trait Driver: Send + Sync {
         let _ = path;
         Err(CreateFileError::Unsupported)
     }
+
+    /// DB의 기본 도구로 백업하고 복원하는 방법(#171). 그런 도구가 없으면 없다(기본값).
+    fn backup_tools(&self) -> Option<&dyn BackupTools> {
+        None
+    }
 }
 
 /// 드라이버가 받는 연결 설정의 모양.
@@ -125,6 +131,11 @@ pub enum Transport {
 pub trait Connection: Send {
     /// 이 연결이 실제로 암호화됐는지. "가능하면" 모드는 서버에 따라 평문이 될 수 있어서 화면에 보인다.
     fn transport(&self) -> Transport;
+
+    /// 서버의 제품과 버전(#171). 서버에 맞는 백업 도구를 고를 때 쓴다. 알려 주지 않는 드라이버면 없다.
+    fn server_version(&self) -> Option<ProductVersion> {
+        None
+    }
 
     /// 실행 중인 쿼리를 다른 작업에서 멈출 때 쓰는 핸들. 실행하기 전에 받아 둔다.
     ///

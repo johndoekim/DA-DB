@@ -12,9 +12,10 @@ use dadb_config::{
     MoveTarget, ProfileTarget, TargetState,
 };
 use dadb_core::{
-    AccessMode, AuthFailure, CommitMode, ConnectError, ObjectDetail, RelationKind, SqlDialect,
-    StatementKind, Text, TlsFailure, TlsMode, TransactionStatus, Transport, display_label, plural,
-    preview_select, qualified_name, quote_identifier, scoped_name, table_select, tr, tr_format,
+    AccessMode, AuthFailure, BackupScope, BackupUnit, CommitMode, ConnectError, ObjectDetail,
+    RelationKind, SqlDialect, StatementKind, Text, TlsFailure, TlsMode, TransactionStatus,
+    Transport, display_label, plural, preview_select, qualified_name, quote_identifier,
+    scoped_name, table_select, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -33,6 +34,7 @@ use gpui_kit::{
     Window, div, list, px, relative,
 };
 
+use crate::backup_dialog::Purpose;
 use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_session::InspectTarget;
 use crate::catalog_tree::{CatalogTree, LoadState, Naming, NodeId, NodeKind, Parent};
@@ -112,6 +114,9 @@ const MENU_INSERT_NAME: Text = Text::new("이름 넣기", "Insert name");
 const MENU_INSERT_SQL: Text = Text::new("SQL 넣기", "Insert SQL");
 /// 테이블에 CSV 파일을 가져온다(#169).
 const MENU_IMPORT_CSV: Text = Text::new("CSV 가져오기…", "Import CSV…");
+/// DB의 도구로 백업하고 복원한다(#171).
+const MENU_BACKUP: Text = Text::new("백업…", "Back up…");
+const MENU_RESTORE: Text = Text::new("복원…", "Restore…");
 const MENU_REFRESH: Text = Text::new("새로고침", "Refresh");
 const MENU_INFO: Text = Text::new("정보 보기", "Show info");
 const MENU_DDL: Text = Text::new("DDL 보기", "Show DDL");
@@ -219,6 +224,8 @@ pub enum PanelEvent {
     ImportCsv(TableRequest),
     /// 테이블이나 뷰를 다른 연결의 테이블에 복사한다(#170).
     CopyTo(TableRequest),
+    /// 백업하거나 복원한다(#171).
+    Backup(BackupRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -251,6 +258,14 @@ pub struct TableRequest {
     pub live: LiveKey,
     pub schema: Arc<str>,
     pub relation: Arc<str>,
+}
+
+/// 백업할 것이나 복원할 곳(#171).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRequest {
+    pub live: LiveKey,
+    pub purpose: Purpose,
+    pub scope: BackupScope,
 }
 
 /// 연결 에러를 화면에 보일 문장으로 바꾼다.
@@ -1951,17 +1966,98 @@ impl ConnectionPanel {
         ) {
             return None;
         }
-        let read_only = matches!(
+        if self.is_read_only(live) {
+            return Some(Err(ReadOnly));
+        }
+        self.table_request(live, id, cx).map(Ok)
+    }
+
+    fn is_read_only(&self, live: LiveKey) -> bool {
+        matches!(
             self.status_of(live),
             Some(ConnectionStatus::Connected {
                 access: AccessMode::ReadOnly,
                 ..
             })
-        );
-        if read_only {
-            return Some(Err(ReadOnly));
+        )
+    }
+
+    /// 도구로 백업하고 복원하는 가장 큰 것(#171). 연결되지 않았거나 드라이버에 그런 도구가 없으면 `None`이다.
+    fn backup_unit(&self, live: LiveKey, cx: &App) -> Option<BackupUnit> {
+        let Some(ConnectionStatus::Connected { .. }) = self.status_of(live) else {
+            return None;
+        };
+        let profile = self.store.read(cx).profile(live.saved()?)?;
+        match match_driver(&self.drivers, profile) {
+            DriverMatch::Usable(choice) => choice.backup,
+            DriverMatch::Missing | DriverMatch::Mismatch => None,
         }
-        self.table_request(live, id, cx).map(Ok)
+    }
+
+    /// `scope`를 백업하는 항목. 복원은 도구가 한 번에 다루는 가장 큰 것에만 한다.
+    fn backup_items(
+        &self,
+        live: LiveKey,
+        scope: &BackupScope,
+        unit: BackupUnit,
+    ) -> Vec<(Text, Result<BackupRequest, ReadOnly>)> {
+        let request = |purpose| BackupRequest {
+            live,
+            purpose,
+            scope: scope.clone(),
+        };
+        let whole = matches!(
+            (scope, unit),
+            (BackupScope::Database, BackupUnit::Database)
+                | (BackupScope::Schema(_), BackupUnit::Schema)
+        );
+        let restore = whole.then(|| {
+            let restore = if self.is_read_only(live) {
+                Err(ReadOnly)
+            } else {
+                Ok(request(Purpose::Restore))
+            };
+            (MENU_RESTORE, restore)
+        });
+        std::iter::once((MENU_BACKUP, Ok(request(Purpose::Backup))))
+            .chain(restore)
+            .collect()
+    }
+
+    /// 연결 행과 연 DB 행의 백업과 복원. DB마다 따로 백업하는 드라이버에만 있다.
+    fn database_backup(
+        &self,
+        live: LiveKey,
+        cx: &App,
+    ) -> Vec<(Text, Result<BackupRequest, ReadOnly>)> {
+        match self.backup_unit(live, cx) {
+            Some(unit @ BackupUnit::Database) => {
+                self.backup_items(live, &BackupScope::Database, unit)
+            }
+            Some(BackupUnit::Schema) | None => Vec::new(),
+        }
+    }
+
+    /// 스키마와 관계 행의 백업과 복원. 다른 행이면 비어 있다.
+    fn node_backup(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Vec<(Text, Result<BackupRequest, ReadOnly>)> {
+        let (Some(unit), Some(tree)) = (self.backup_unit(live, cx), self.tree(live, cx)) else {
+            return Vec::new();
+        };
+        let node = tree.node(id);
+        let scope = match (&node.kind, tree.parent(id)) {
+            (NodeKind::Schema, _) => BackupScope::Schema(node.name.to_string()),
+            (NodeKind::Relation(_), Parent::Node(schema)) => BackupScope::Relation {
+                schema: tree.node(schema).name.to_string(),
+                name: node.name.to_string(),
+            },
+            _ => return Vec::new(),
+        };
+        self.backup_items(live, &scope, unit)
     }
 
     /// 관계(테이블, 뷰 등)를 가리키는 요청. 관계가 아니면 `None`이다.
@@ -2028,6 +2124,11 @@ impl ConnectionPanel {
         if let Some(text) = self.name_text(live, id, cx) {
             cx.emit(PanelEvent::InsertName(text));
         }
+    }
+
+    /// `live`의 트리를 모두 다시 불러온다(#171, 복원한 뒤). 연결이 끊겼으면 아무것도 하지 않는다.
+    pub fn refresh_all(&mut self, live: LiveKey, cx: &mut Context<Self>) {
+        self.refresh(live, Parent::Root, cx);
     }
 
     /// 그 자리와, 그 아래에서 펼쳐 둔 자리를 다시 불러온다. 펼친 채로 둔다.
@@ -2677,7 +2778,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, statements, csv, copy, inspect, find) = {
+    let (database, data, name, unnamed, statements, csv, copy, inspect, find, backup) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2690,6 +2791,7 @@ fn node_menu(
             view.table_request(live, id, cx),
             view.inspect_request(live, id, cx),
             view.find_data_request(live, id, cx),
+            view.node_backup(live, id, cx),
         )
     };
     let mut menu = menu;
@@ -2758,6 +2860,7 @@ fn node_menu(
     if let Some(find) = find {
         menu = menu.item(PopupMenuItem::new(MENU_FIND_DATA.get()).on_click(emit(find)));
     }
+    menu = with_backup_items(menu, panel, backup);
     if fold == Fold::Expandable {
         let panel = panel.clone();
         menu = menu.item(
@@ -2832,17 +2935,40 @@ fn connection_menu(
         return menu;
     }
     let find = emit(PanelEvent::FindOnServer(LiveKey::Saved(id)));
+    let backup = panel.upgrade().map_or_else(Vec::new, |entity| {
+        entity.read(cx).database_backup(LiveKey::Saved(id), cx)
+    });
+    menu = menu.item(PopupMenuItem::new(MENU_FIND.get()).on_click(find));
+    menu = with_backup_items(menu, panel, backup);
     let panel = panel.clone();
-    menu.item(PopupMenuItem::new(MENU_FIND.get()).on_click(find))
-        .item(
-            PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
-                panel
-                    .update(cx, |panel, cx| {
-                        panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
-                    })
-                    .ok();
+    menu.item(
+        PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.refresh(LiveKey::Saved(id), Parent::Root, cx);
+                })
+                .ok();
+        }),
+    )
+}
+
+/// 백업과 복원 항목(#171). 읽기 전용 연결이면 복원은 꺼 둔다.
+fn with_backup_items(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    items: Vec<(Text, Result<BackupRequest, ReadOnly>)>,
+) -> PopupMenu {
+    items.into_iter().fold(menu, |menu, (label, request)| {
+        let item = PopupMenuItem::new(label.get());
+        let panel = panel.clone();
+        menu.item(match request {
+            Ok(request) => item.on_click(move |_, _, cx| {
+                let event = PanelEvent::Backup(request.clone());
+                panel.update(cx, |_, cx| cx.emit(event)).ok();
             }),
-        )
+            Err(ReadOnly) => item.disabled(true),
+        })
+    })
 }
 
 /// 다른 DB(#161)에 할 수 있는 일. 연 DB의 행과 폴더 안의 이름이 같은 메뉴 항목을 쓴다.
@@ -2892,23 +3018,27 @@ fn database_menu(
     let Some(entity) = panel.upgrade() else {
         return menu;
     };
-    let (actions, tree) = entity.update(cx, |panel, cx| {
+    let (actions, tree, backup) = entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::of(key), cx);
-        (panel.database_actions(key, cx), panel.model(key).is_some())
+        let backup = panel.database_backup(key, cx);
+        let tree = panel.model(key).is_some();
+        (panel.database_actions(key, cx), tree, backup)
     });
     let menu = database_items(menu, panel, &actions);
     if !tree {
         return menu;
     }
-    let (finder, panel) = (panel.clone(), panel.clone());
-    menu.item(
+    let finder = panel.clone();
+    let menu = menu.item(
         PopupMenuItem::new(MENU_FIND.get()).on_click(move |_, _, cx| {
             finder
                 .update(cx, |_, cx| cx.emit(PanelEvent::FindOnServer(key)))
                 .ok();
         }),
-    )
-    .item(
+    );
+    let menu = with_backup_items(menu, panel, backup);
+    let panel = panel.clone();
+    menu.item(
         PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
             panel
                 .update(cx, |panel, cx| panel.refresh(key, Parent::Root, cx))

@@ -13,9 +13,9 @@ use std::sync::Arc;
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
     Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MessageLog, NameQuery,
-    NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, QueryError, ReferencingKey,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, ServerError,
-    ServerMessage, SqlDialect, TransactionStatus, TransactionWatch, Transport, Value,
+    NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, ProductVersion, QueryError,
+    ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    ServerError, ServerMessage, SqlDialect, TransactionStatus, TransactionWatch, Transport, Value,
     is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
@@ -72,6 +72,8 @@ pub(crate) struct MySqlConnection {
     plan_trees: bool,
     capabilities: CapabilityFlags,
     transport: Transport,
+    /// 서버의 제품과 버전(#171).
+    server: Option<ProductVersion>,
     cancel: Arc<MySqlCancelHandle>,
     leftover: Leftover,
     /// 서버가 마지막으로 알려 준 트랜잭션 상태. OK·EOF 패킷을 읽을 때 바꾼다. ERR 패킷에는 상태가 없어
@@ -104,6 +106,7 @@ impl MySqlConnection {
             plan_trees: established.version >= (8, 0, 18),
             capabilities: established.capabilities,
             transport: established.transport,
+            server: established.server,
             cancel,
             leftover: Leftover::Nothing,
             transaction: Arc::new(TransactionWatch::new()),
@@ -417,6 +420,10 @@ fn failure(err: ServerError, cancel: &MySqlCancelHandle) -> QueryError {
 impl Connection for MySqlConnection {
     fn transport(&self) -> Transport {
         self.transport
+    }
+
+    fn server_version(&self) -> Option<ProductVersion> {
+        self.server
     }
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {

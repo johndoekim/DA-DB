@@ -1425,18 +1425,21 @@ pub struct MissingSecret {
 /// 않는다.
 pub struct SecretPrompt {
     name: String,
+    note: Option<&'static str>,
     fields: Vec<(MissingSecret, Entity<InputState>)>,
 }
 
 impl SecretPrompt {
+    /// `note`는 열린 연결에서 다시 묻는 까닭이다.
     pub fn new(
-        name: String,
+        (name, note): (String, Option<&'static str>),
         missing: Vec<MissingSecret>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             name,
+            note,
             fields: missing
                 .into_iter()
                 .map(|missing| (missing, input("", true, None, window, cx)))
@@ -1513,6 +1516,10 @@ impl Render for SecretPrompt {
         let reason = (!reasons.is_empty()).then(|| SharedString::from(reasons.join("\n")));
         v_flex()
             .gap_2()
+            .children(
+                self.note
+                    .map(|note| Label::new(note).id("conn-prompt-note")),
+            )
             .children(self.fields.iter().map(|(missing, state)| {
                 wide_field(
                     prompt_label_width(),

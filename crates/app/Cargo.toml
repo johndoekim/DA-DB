@@ -21,7 +21,8 @@ async-trait.workspace = true
 # PC 시간대 조회(timestamptz 표시).
 chrono.workspace = true
 # 드라이버용 tokio 런타임. 첫 연결 때 만든다. macros는 세션 작업의 select!에 쓴다(컴파일 때만 쓴다).
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+# 백업 도구(#171)를 돌리고(process, io-util), SSH 터널로 잇는 포트와 파이프를 열고(net), 복원할 파일을 읽는다(fs).
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util", "net", "fs"] }
 # UTF-8이 아닌 SQL 파일(CP949, UTF-16) 열기와 저장(#81), CP949 CSV 내보내기(#83).
 encoding_rs.workspace = true
 # OS의 표시 언어(#152). GPUI Kit이 이미 같은 버전을 쓴다.
@@ -34,10 +35,10 @@ flate2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-# 시작 실패 메시지 상자(MessageBoxW, #26), OS 버전(RtlGetVersion, #115), 크래시 기록의 실행 파일 주소(GetModuleHandleW, #115), 설치 프로그램에 떠 있음을 알리는 뮤텍스(CreateMutexW, #113), 새 버전 확인(WinHTTP, #116). GPUI가 이미 같은 버전을 실행 파일에 넣고 있어 새 패키지가
+# 시작 실패 메시지 상자(MessageBoxW, #26), 복원 파이프의 권한(Win32_Security_Authorization, #171), 시스템 코드 페이지(GetACP, #171), OS 버전(RtlGetVersion, #115), 크래시 기록의 실행 파일 주소(GetModuleHandleW, #115), 설치 프로그램에 떠 있음을 알리는 뮤텍스(CreateMutexW, #113), 새 버전 확인(WinHTTP, #116). GPUI가 이미 같은 버전을 실행 파일에 넣고 있어 새 패키지가
 # 아니다. 측정용 빌드(frame-probe)가 쓰는 기능은 아래 [features]에서 켠다.
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 # 아이콘과 버전 정보. build.rs가 Windows에서만 쓴다.

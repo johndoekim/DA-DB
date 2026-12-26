@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dadb_core::{
-    AuthFailure, ConnectError, NetworkTarget, Route, TlsFailure, TlsMode, Transport, tr,
+    AuthFailure, ConnectError, NetworkTarget, ProductVersion, Route, TlsFailure, TlsMode,
+    Transport, tr,
 };
 use dadb_driver_net::{CancelRoute, NetStream};
 use mysql_common::constants::CapabilityFlags;
@@ -26,6 +27,7 @@ use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 use crate::auth::{self, Method, method, method_name, scramble, xor_with_nonce};
+use crate::backup::server_version;
 use crate::capabilities::client_capabilities;
 use crate::error::{server_error, tls_failure, unreachable};
 use crate::packet::Packets;
@@ -79,6 +81,8 @@ pub(crate) struct Established {
     pub flavor: Flavor,
     /// 서버 버전. MariaDB 서버는 옛 클라이언트용 머리(`5.5.5`)일 수 있어 종류와 함께 본다.
     pub version: (u16, u16, u16),
+    /// 서버의 제품과 버전(#171).
+    pub server: Option<ProductVersion>,
     /// 서버와 맞춘 능력.
     pub capabilities: CapabilityFlags,
     /// 서버의 연결 번호. `KILL QUERY`가 가리킨다.
@@ -192,6 +196,7 @@ pub(crate) async fn handshake(
         packets,
         flavor: Flavor::of(hello.server_version_ref()),
         version: hello.server_version_parsed().unwrap_or((0, 0, 0)),
+        server: server_version(hello.server_version_ref()),
         capabilities,
         connection_id: hello.connection_id(),
         transport: if use_tls {

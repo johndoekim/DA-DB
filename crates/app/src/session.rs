@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
     ConnectionConfig, ConnectionPurpose, DatabaseWatch, Driver, EditTransaction, Execution,
-    MessageTail, PlanMode, QueryError, ResultChunk, ResultRows, ResultStream, SqlDialect,
-    SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel, Value, tr,
+    MessageTail, PlanMode, ProductVersion, QueryError, ResultChunk, ResultRows, ResultStream,
+    SqlDialect, SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel, Value, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -576,6 +576,7 @@ struct Started {
     commit: CommitMode,
     draining: Arc<Draining>,
     driver: Arc<dyn Driver>,
+    server: Option<ProductVersion>,
 }
 
 impl Started {
@@ -600,6 +601,7 @@ impl Started {
             commit: self.commit,
             draining: self.draining,
             driver: self.driver,
+            server: self.server,
         };
         (session, self.events)
     }
@@ -630,6 +632,7 @@ fn start_session(
     let transaction = connection.transaction_watch();
     let database = connection.database_watch();
     let commit = connection.commit_mode();
+    let server = connection.server_version();
     let draining = Arc::new(Draining::default());
     let (commands, command_rx) = unbounded_channel();
     let close_rule = CloseRule {
@@ -657,6 +660,7 @@ fn start_session(
         commit,
         draining,
         driver,
+        server,
     }
 }
 
@@ -681,6 +685,8 @@ pub struct Session {
     draining: Arc<Draining>,
     /// 문장을 취소해도 트랜잭션이 남는지 묻는다(#63, #122).
     driver: Arc<dyn Driver>,
+    /// 서버의 제품과 버전(#171).
+    server: Option<ProductVersion>,
 }
 
 impl Session {
@@ -695,6 +701,11 @@ impl Session {
     /// 드라이버가 마지막으로 본 트랜잭션 상태. 실행 중이면 그 문장 앞의 상태다.
     pub fn transaction(&self) -> TransactionStatus {
         self.transaction.get()
+    }
+
+    /// 서버의 제품과 버전. 드라이버가 알려 주지 않으면 없다(#171).
+    pub fn server_version(&self) -> Option<ProductVersion> {
+        self.server
     }
 
     /// 지금 쓰는 DB의 이름(#161). 드라이버가 알려 주지 않으면 없다.

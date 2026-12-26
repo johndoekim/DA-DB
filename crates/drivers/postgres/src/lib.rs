@@ -2,6 +2,7 @@
 //!
 //! 연결마다 소켓을 맡는 작업을 tokio에 띄우므로 tokio 런타임 안에서 불러야 한다.
 
+mod backup;
 mod cancel;
 mod catalog;
 mod connection;
@@ -19,14 +20,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
-    SqlDialect, Target, TargetForm, Transport, is_undoable_read,
+    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults,
+    NetworkTarget, ProductVersion, SqlDialect, Target, TargetForm, Transport, is_undoable_read,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{AsyncMessage, Client, SimpleQueryMessage};
 
+use crate::backup::{PgTools, server_version};
 use crate::cancel::CancelTarget;
 use crate::connection::PgConnection;
 use crate::error::{Heard, connect_failure, read_only_check_error, server_message};
@@ -78,6 +80,10 @@ impl Driver for PostgresDriver {
         is_undoable_read(sql)
     }
 
+    fn backup_tools(&self) -> Option<&dyn BackupTools> {
+        Some(&PgTools)
+    }
+
     async fn connect(
         &self,
         config: &ConnectionConfig,
@@ -107,7 +113,7 @@ impl Driver for PostgresDriver {
                     let stream = tokio::net::UnixStream::connect(&path)
                         .await
                         .map_err(|err| ConnectError::Unreachable(Box::new(err)))?;
-                    let client = handshake(
+                    let connected = handshake(
                         &pg_config,
                         stream,
                         ssl_request,
@@ -118,11 +124,11 @@ impl Driver for PostgresDriver {
                     )
                     .await
                     .map_err(failure)?;
-                    return Ok((client, CancelTarget::Unix { path }));
+                    return Ok((connected, CancelTarget::Unix { path }));
                 }
                 // 연결한 길을 안다. 취소 요청을 같은 길로 보낸다(`dadb-driver-net`의 `dial` 설명).
                 let (stream, route) = dadb_driver_net::dial(target).await?;
-                let client = handshake(
+                let connected = handshake(
                     &pg_config,
                     stream,
                     ssl_request,
@@ -137,17 +143,17 @@ impl Driver for PostgresDriver {
                     route,
                     host: target.host.clone(),
                 };
-                Ok::<_, ConnectError>((client, cancel_target))
+                Ok::<_, ConnectError>((connected, cancel_target))
             };
-            let (client, cancel_target) = opened.await?;
+            let ((client, server), cancel_target) = opened.await?;
             if config.access == AccessMode::ReadOnly {
                 verify_read_only(&client).await?;
             }
-            Ok::<_, ConnectError>((client, cancel_target))
+            Ok::<_, ConnectError>((client, server, cancel_target))
         };
         // 소켓 맺기(주소 조회, TCP·Unix 소켓·터널), 인증, 읽기 전용 확인까지 묶어서 제한한다. 소켓은 드라이버가
         // 맺으므로 tokio-postgres의 `connect_timeout`은 쓰이지 않는다.
-        let (client, cancel_target) = tokio::time::timeout(CONNECT_TIMEOUT, connected)
+        let (client, server, cancel_target) = tokio::time::timeout(CONNECT_TIMEOUT, connected)
             .await
             .map_err(|elapsed| ConnectError::Unreachable(Box::new(elapsed)))??;
         let transport = match progress.get() {
@@ -165,7 +171,7 @@ impl Driver for PostgresDriver {
             transport,
             cancel_target,
             log,
-            (commit, &target.database),
+            (commit, &target.database, server),
             heard,
         )))
     }
@@ -194,7 +200,7 @@ fn base_config(
 
 /// 맺은 소켓을 관찰기와 준비 문장을 바꾸는 층(`unnamed.rs`)으로 감싸고 서버와 인사(TLS, 인증)한다. 연결 작업은 tokio에 띄운다. 연결이 끊기면 클라이언트
 /// 쪽 호출이 에러를 돌려준다. 연결 작업이 서버 에러로 끝나면(쉬는 연결을 서버가 FATAL로 끊음) 그 메시지를, 실행 중에
-/// 서버가 메시지를 보내면(`NOTICE` 등, #155) 그것을 `heard`에 남긴다.
+/// 서버가 메시지를 보내면(`NOTICE` 등, #155) 그것을 `heard`에 남긴다. 서버가 인사하며 알린 버전을 함께 준다.
 async fn handshake<S>(
     pg_config: &tokio_postgres::Config,
     stream: S,
@@ -203,7 +209,7 @@ async fn handshake<S>(
     heard: &Arc<Heard>,
     tracked: &mut TrackedConnect,
     target: &NetworkTarget,
-) -> Result<Client, tokio_postgres::Error>
+) -> Result<(Client, Option<ProductVersion>), tokio_postgres::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -213,6 +219,9 @@ where
     let Ok(tls_connect) =
         MakeTlsConnect::<Watched<Unnamed<S>>>::make_tls_connect(tracked, &target.host);
     let (client, mut connection) = pg_config.connect_raw(stream, tls_connect).await?;
+    let server = connection
+        .parameter("server_version")
+        .and_then(server_version);
     let heard = Arc::clone(heard);
     // 연결을 그냥 기다리면 `tokio-postgres`가 서버 메시지를 버린다. 같은 일을 하는 `poll_message`로 받는다.
     tokio::spawn(async move {
@@ -228,7 +237,7 @@ where
             }
         }
     });
-    Ok(client)
+    Ok((client, server))
 }
 
 /// 이 PC의 Unix 소켓(`/`로 시작하는 호스트)으로 가는지. 터널을 쓰는 연결은 호스트가 무엇이든 터널로만 간다.

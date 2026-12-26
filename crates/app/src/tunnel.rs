@@ -41,6 +41,7 @@ pub struct OpenedTunnel {
 }
 
 /// 연결할 때 열 터널.
+#[derive(Clone)]
 pub struct TunnelRequest {
     pub opener: Arc<dyn TunnelOpener>,
     pub config: SshConfig,

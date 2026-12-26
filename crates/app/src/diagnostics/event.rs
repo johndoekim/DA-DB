@@ -81,6 +81,13 @@ pub enum Event {
         module: &'static str,
         line: u32,
     },
+    /// 백업 도구가 끝났다(#171). `result`는 `done`, `partial`, `failed`, `cancelled` 가운데 하나다. 도구의 글에는
+    /// 테이블 이름과 값이 섞여 남기지 않는다.
+    ToolEnded {
+        task: &'static str,
+        result: &'static str,
+        elapsed: Duration,
+    },
     /// 새 버전을 확인했다. 결과는 `newer`, `latest`, `failed` 가운데 하나다.
     UpdateChecked {
         outcome: &'static str,
@@ -197,6 +204,14 @@ impl fmt::Display for Event {
                 let commit = commit.unwrap_or("dev");
                 write!(f, "app started version={version} commit={commit} os={os}")
             }
+            Self::ToolEnded {
+                task,
+                result,
+                elapsed,
+            } => {
+                let ms = elapsed.as_millis();
+                write!(f, "tool ended task={task} result={result} ms={ms}")
+            }
             Self::UpdateChecked { outcome } => write!(f, "update checked result={outcome}"),
             Self::Stopped => f.write_str("app stopped"),
             Self::WindowFailed => f.write_str("window failed"),
@@ -283,6 +298,8 @@ impl fmt::Display for Event {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use log::Level;
 
     use super::Event;
@@ -309,5 +326,14 @@ mod tests {
             "library warning at=gpui::window:12"
         );
         assert_eq!(Event::Dropped { count: 3 }.to_string(), "dropped count=3");
+        assert_eq!(
+            Event::ToolEnded {
+                task: "backup",
+                result: "done",
+                elapsed: Duration::from_millis(1200),
+            }
+            .to_string(),
+            "tool ended task=backup result=done ms=1200"
+        );
     }
 }

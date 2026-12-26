@@ -45,11 +45,13 @@ pub trait Driver: Send + Sync {
     fn cancel_keeps_transaction(&self, sql: &str) -> bool { false }  // 트랜잭션 안에서 이 문장을 취소해도 트랜잭션이 남는가(#63, #122)
     async fn connect(&self, config: &ConnectionConfig) -> Result<Box<dyn Connection>, ConnectError>;
     async fn create_file(&self, path: &Path) -> Result<(), CreateFileError>;  // 빈 DB 파일 만들기. 기본값 Unsupported(#85)
+    fn backup_tools(&self) -> Option<&dyn BackupTools> { None }  // DB의 기본 도구로 백업하고 복원하는 방법(#171)
 }
 
 #[async_trait::async_trait]
 pub trait Connection: Send {
     fn transport(&self) -> Transport;        // Plain 또는 Tls. 실제로 맺은 연결의 값(#19)
+    fn server_version(&self) -> Option<ProductVersion> { None }  // 서버가 알린 제품과 버전. 백업 도구를 고를 때 쓴다(#171)
     fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
     fn transaction_watch(&self) -> Arc<TransactionWatch>;  // 트랜잭션 상태 칸(#35)
     fn message_log(&self) -> Option<Arc<MessageLog>> { None }  // 실행 중에 서버가 보낸 메시지의 칸(#155)
@@ -834,6 +836,22 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **실행 기록**은 연결마다 하나씩 남는다. 보내는 쪽은 읽은 문장과 행 수, 받는 쪽은 `INSERT INTO 테이블 (열) VALUES (…)`와 행 수다. 비밀번호 이름의 매개변수가 든 쿼리는 값을 뺀 글로 남긴다.
 - 드라이버 시험 `crates/drivers/registry/tests/copy.rs`가 다섯 서버의 모든 짝을 실제로 옮겨 견준다. MySQL과 MariaDB의 세션 시간대를 다르게 두고 시점이 같은지도 본다.
 
+## 백업과 복원
+
+트리 메뉴의 `백업…`과 `복원…`이 DB의 기본 도구(`pg_dump`, `mysqldump` 등)를 불러 파일로 백업하고 복원한다(#171). 앱이 DDL과 `INSERT`를 만들지 않는다. 검토한 안은 [Task #171 수행계획서](../plans/task_171.md) 3절에 있다.
+
+- **core `backup.rs`**: `BackupTools`는 도구가 있는 드라이버만 구현한다(PostgreSQL, MySQL·MariaDB). 프로그램 이름과 흔한 설치 폴더, 버전 읽기, 파일 형식 알아보기, 선택 항목, 인자와 환경 변수, 결과 판정을 드라이버가 정하고 앱은 어느 DB인지 모른다. `best_tool`이 서버의 버전(`Connection::server_version`)에 맞는 도구를 고른다. 주 버전이 같은 것, 가장 가까운 상위 버전, 하위 버전, 다른 제품 순서다.
+- **복원하는 단위**(`BackupUnit`)는 PostgreSQL이 DB, MySQL이 스키마다. 메뉴는 그 행에 나온다. 스키마(PostgreSQL)와 테이블 행에는 백업만 있다.
+- **비밀번호**는 도구 프로세스의 환경 변수로만 넘긴다. 명령줄과 파일에 쓰지 않는다. 앱은 연결한 뒤 비밀번호를 들고 있지 않으므로 키체인에서 다시 읽거나 다시 묻는다(`prepare_request`). 이 PC에 있던 `PG…`, `MYSQL…` 변수와 설정 파일은 쓰지 않게 한다.
+- **글자**: Windows의 도구는 인자와 환경 변수를 시스템 코드 페이지로 읽는다. 한국어 Windows에서 한글 이름은 CP949로 바뀌어 서버에 깨진 채로 간다. 컨테이너 안의 도구로 하는 시험에는 나타나지 않는다. PostgreSQL은 사용자와 DB 이름을 연결 주소의 퍼센트 번호로, 스키마와 테이블 이름을 무늬의 유니코드 번호(`(\xac00)`)로 적어 명령줄이 늘 영문이다. MySQL의 `mysqldump`에는 그런 길이 없어 시작하기 전에 거절한다(`ToolRefusal::NameCharacters`). MariaDB의 도구는 10.8부터 UTF-8로 읽는다. 한글이 든 비밀번호도 같은 규칙으로 거절한다.
+- **파일의 경로**는 도구에 넘기지 않는다. 백업은 고른 폴더 안에 임시 폴더를 만들어 그 안에서 도구를 돌리고, 다 되면 고른 이름으로 바꾼다. 복원은 표준 입력으로 준다. `psql`은 Windows에서 표준 입력의 Ctrl-Z(0x1A)를 파일의 끝으로 보고 나머지를 버린 채 성공으로 끝나므로, 앱이 만든 이름 있는 파이프로 준다(`ToolInput::Named`). 파이프는 지금 사용자만 열 수 있다.
+- **app `backup/`**: `find`(도구 찾기, 창을 열 때만), `run`(프로세스, 진행, 취소, 결과), `feed`(복원할 파일 주기), `port`(SSH 터널로 잇는 `127.0.0.1`의 빈 포트. `ssh -L`과 같다). 터널은 도구만 쓸 것을 새로 연다.
+- **TLS**는 연결 설정대로 넘긴다. 터널을 거치면서 호스트 이름까지 확인하는 연결은 PostgreSQL만 된다(`PGHOSTADDR`). 다른 도구에서는 확인을 약하게 하지 않고 거절한다.
+- **app `backup_dialog.rs`와 `main_view/backup.rs`**: 한 번에 하나만 돌린다. 창을 숨겨도 계속되고 화면 아래 줄에 진행이 보인다. 도구의 연결은 따로라 에디터와 트리를 막지 않는다. 앱을 닫을 때 도는 것이 있으면 묻고, 닫으면 도구를 멈추고 만들던 파일을 지운다. 복원이 끝나면 트리를 다시 읽는다. 연결한 뒤 서버 주소를 고친 연결은 다시 연결하게 한다. 트리와 다른 서버를 백업하게 되기 때문이다.
+- **되돌리기**: PostgreSQL은 한 트랜잭션으로 복원해 실패하거나 취소하면 모두 되돌린다. `실패한 문장을 건너뛰고 계속하기`를 켜면 되돌리지 않는다. MySQL은 서버가 테이블을 만들 때마다 커밋해 되돌릴 수 없다.
+- **진단 기록**에는 일의 종류, 결과, 걸린 시간만 남긴다. 명령줄, 파일 이름, 도구의 글은 화면에만 보인다.
+- **시험**: 드라이버의 `tests/backup.rs`가 컨테이너 안의 실제 도구로 백업하고 빈 DB에 복원해 견준다. 앱의 화면 시험은 시험 실행 파일을 가짜 도구로 쓴다. Windows의 실제 도구로는 `main_view/tests/backup/real_tools.rs`를 손으로 돌린다. 도구의 인자나 파일을 주는 길을 고쳤으면 꼭 돌린다.
+
 ## 실행 계획
 
 `Ctrl+Shift+E`가 커서가 있는 문장이나 고른 문장 하나의 예상 계획을 단계별 표로 보인다(#163). `실행` 단추 옆 메뉴의 `실제로 실행해 계획 보기`는 조회 문장을 정말로 실행해 실제 행 수와 시간을 잰다. 검토한 안과 DB마다 보내는 문장은 [Task #163 수행계획서](../plans/task_163.md) 3절에 있다.
@@ -1218,10 +1236,10 @@ width = 500        # px. 없으면 처음 값(420)
 | app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `자동완성`, `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
 | app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
 
-**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(4)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`)다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가 없고 그대로 읽는다.
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(5)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`, `[tool_folders]`)다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가, 형식 4까지는 `[tool_folders]`가 없고 그대로 읽는다.
 
 ```toml
-version = 4
+version = 5
 
 [ui]
 language = "system"    # system, ko, en(#152). 바꾸면 다음에 켤 때 적용된다
@@ -1241,6 +1259,9 @@ encoding = "utf-8-bom" # utf-8-bom, utf-8, cp949
 
 [update]
 check = true           # 켤 때 새 버전 확인(#116). 배포 위치가 없는 빌드에서는 쓰지 않는다
+
+[tool_folders]         # 백업 도구를 먼저 찾을 폴더(#171). 드라이버마다 하나. 백업 창에서 고르면 남는다
+postgres = 'C:\Program Files\PostgreSQL\16\bin'
 ```
 
 - 기본값은 설정이 생기기 전의 동작이다. 파일이 없거나 칸이 없으면 기본값이다.

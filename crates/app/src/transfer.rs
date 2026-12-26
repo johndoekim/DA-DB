@@ -12,8 +12,8 @@ use gpui_kit::{AnyElement, App, Context, Entity, Render, SharedString, Window};
 pub use self::text::RowUnit;
 use self::text::{LOST_TEXT, end_text};
 pub use self::view::{
-    OnStart, Tone, open_transfer, place_line, render_columns, render_notes, render_problem,
-    render_stage, setup_notes,
+    OnStart, Tone, open_transfer, percent, place_line, render_columns, render_notes,
+    render_problem, render_stage, setup_notes,
 };
 use crate::catalog_model::CatalogModel;
 use crate::catalog_session::{LoadId, LoadTarget};
