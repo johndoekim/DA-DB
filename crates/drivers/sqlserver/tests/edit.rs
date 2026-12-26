@@ -5,6 +5,8 @@
 mod common;
 #[path = "../../../core/tests/common/make_sql.rs"]
 mod make_sql;
+#[path = "../../../core/tests/common/parameters.rs"]
+mod parameters;
 
 use dadb_core::{
     ColumnInfo, CommandOutcome, CommitMode, Connection, ConnectionPurpose, EditTarget,
@@ -188,6 +190,7 @@ async fn checks(tag: &str) {
     inserted_rows_are_read_back(&mut both).await;
     both.setup(MADE).await;
     make_sql::made_sql_hits_its_rows(both.editor.as_mut(), MS, "app").await;
+    parameters::bound_values_come_back(both.editor.as_mut(), MS).await;
     saves_are_wrapped(&mut both).await;
     failed_save_under_xact_abort(&mut both).await;
     uncommitted_changes_do_not_block(&mut both).await;

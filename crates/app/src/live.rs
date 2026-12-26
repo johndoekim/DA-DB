@@ -3,7 +3,6 @@
 //! 연결은 `MainView`가 목록으로 들고, 에디터 탭마다 쓸 연결을 고른다([`LiveKey`]). 여기에는 연결 하나의 상태와,
 //! 화면과 상관없는 판단(연결 버튼에 할 일, 탭이 쓰는 연결 수)을 둔다.
 
-use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
@@ -12,6 +11,7 @@ use gpui_kit::{Entity, Task};
 
 use crate::catalog_model::CatalogModel;
 use crate::result_panel::RerunFile;
+use crate::run_text::RunText;
 use crate::session::{RunId, Session};
 use crate::sql_tab::TabKey;
 
@@ -166,6 +166,8 @@ pub struct ServerRun {
     pub view: ServerView,
     /// 서버의 조건이 앱 안의 필터와 같게 걸리는지.
     pub matching: ServerMatching,
+    /// 원래 문장에 비밀번호 이름의 매개변수(#165)가 들었으면 실행 기록에 남길 글. 다시 실행할 때도 값을 남기지 않는다.
+    pub recorded: Option<String>,
 }
 
 impl ServerRun {
@@ -176,6 +178,7 @@ impl ServerRun {
             columns: Arc::from([]),
             view: ServerView::default(),
             matching: ServerMatching::Same,
+            recorded: None,
         }
     }
 }
@@ -193,10 +196,8 @@ pub struct LastRun {
     pub run: RunId,
     /// 실행을 시작한 탭.
     pub tab: TabKey,
-    /// 실행할 때의 에디터 글 전체.
-    pub source: String,
-    /// 보낸 문장들의 `source` 안 범위.
-    pub ranges: Vec<Range<usize>>,
+    /// 실행한 글과 보낸 문장들.
+    pub text: RunText,
     /// 세션이 지금(또는 마지막으로) 실행한 문장의 번호.
     pub current: usize,
     /// 그 문장을 보내기 전의 트랜잭션 상태. 취소로 끝난 문장이 트랜잭션 전체를 되돌렸는지 볼 때 쓴다(28-1).

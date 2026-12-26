@@ -44,6 +44,7 @@ mod note;
 mod object_panel;
 mod panel_layout;
 mod panel_rows;
+mod parameter_dialog;
 mod plan_view;
 mod probe_connect;
 mod probe_file;
@@ -53,6 +54,7 @@ mod result_filter;
 mod result_panel;
 mod row_view;
 mod run_guard;
+mod run_text;
 mod runtime;
 #[cfg(feature = "frame-probe")]
 mod scroll_probe;

@@ -139,6 +139,7 @@ impl ResultPanel {
                     columns,
                     view,
                     matching: server.matching,
+                    recorded: base.run.recorded.clone(),
                 },
             }),
             Err(gap) => {

@@ -334,6 +334,20 @@ OPTION (RECOMPILE)",
     );
 }
 
+/// 매개변수의 이름이 예약어여도 이름 그대로다(#165).
+#[test]
+fn parameters_keep_their_names() {
+    check_all(
+        "select * from t where a=:order and b in(:from,:select) order by :limit",
+        "select *
+from t
+where a = :order
+  and b in (:from, :select)
+order by :limit",
+    );
+    check("select :a::int, a[1:2]", "select :a::int, a[1:2]");
+}
+
 #[test]
 fn comments_stay_where_they_are() {
     check_all(

@@ -4,6 +4,8 @@
 mod common;
 #[path = "../../../core/tests/common/make_sql.rs"]
 mod make_sql;
+#[path = "../../../core/tests/common/parameters.rs"]
+mod parameters;
 
 use dadb_core::{
     ColumnInfo, CommitMode, Connection, ConstraintKind, EditTarget, Execution, FixedOffset,
@@ -151,6 +153,7 @@ async fn checks(server: Server) {
         command(conn.as_mut(), sql).await;
     }
     make_sql::made_sql_hits_its_rows(conn.as_mut(), SqlDialect::MySql, DATABASE).await;
+    parameters::bound_values_come_back(conn.as_mut(), SqlDialect::MySql).await;
     let mut other = connect(&running.config().await).await;
     current_values_are_compared(server, conn.as_mut(), other.as_mut()).await;
 }

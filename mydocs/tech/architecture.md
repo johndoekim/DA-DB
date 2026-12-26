@@ -210,7 +210,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |
 | | `ConnectionLost(BoxError)` | 연결이 끊김. PostgreSQL 드라이버는 서버 에러의 severity가 FATAL·PANIC이면 이것으로 본다(서버가 세션을 끝낸다). severity를 보내지 않는 9.6 미만 서버만 SQLSTATE(08xxx, 57P01~57P03)로 본다. ERROR 수준의 08xxx(`dblink`가 다른 서버에 붙지 못함 등)는 `Server`다(#21). 서버가 끊으며 보낸 메시지가 있으면 원인에 `ServerClosed { message }`를 담고, 화면은 `lost_reason()`으로 꺼내 `연결이 끊겼습니다(서버: …)`로 보인다(#75) |
-| | `ParametersUnsupported { count }` | `$1` 같은 매개변수가 든 SQL. 값을 넣을 방법이 없어 서버에서 실행하기 전에 막는다(#21) |
+| | `ParametersUnsupported { count }` | `$1` 같은 매개변수가 값 없이 온 SQL. 서버에서 실행하기 전에 막는다(#21). 에디터에서 실행하면 앱이 먼저 값을 묻는다(#165, 아래 "매개변수") |
 | | `Decode { column, source }` | 결과를 받는 도중 어느 열의 값을 해석하지 못함. 그 뒤의 행은 받지 않는다(#21) |
 | | `ClientCopy(ClientCopy)` | 보낼 수 없는 `COPY`(`FROM STDIN`, `binary` 형식이나 UTF8이 아닌 `ENCODING`의 `TO STDOUT`). 보내기 전에 막고 연결은 그대로다(#22, #82). text·csv 형식의 `TO STDOUT`은 결과로 받는다(아래 "PostgreSQL 드라이버의 연결과 실행"). 서버 파일 COPY는 열 없는 문장으로 실행된다 |
 | | `Unexpected(BoxError)` | 드라이버가 처리하지 못한 응답 |
@@ -785,6 +785,18 @@ SQL Server는 아래 "SQL Server 드라이버의 카탈로그와 DDL"에 따로 
 - **글 만들기**(app `result_panel/copy_as.rs`): 셀과 행 묶음(`CellBlock`)을 백그라운드로 넘겨 만든다. JSON과 `INSERT`는 내보내기의 쓰는 코드를 쓴다. 기다리는 동안 다시 실행하거나 다른 것을 복사하면 앞의 복사는 버린다. 새 행(#104)은 넣지 않는다.
 - **오른쪽 단추와 선택**: 고른 범위, 행, 열 안에서 누르면 고른 것을 두고 메뉴를 연다. 밖이면 누른 셀을 고른다. 행 머리나 마지막 열 오른쪽의 빈 곳이면 그 행을 고른다.
 - 드라이버 시험 `made_sql_hits_its_rows`가 틀에 값을 채운 문장과 `select_rows_sql`, `IN` 목록을 서버에 보내 맞는 행에 듣는지 본다. 견본은 `crates/core/tests/common/make_sql.rs`에 있다.
+
+## 매개변수
+
+SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하기 전에 `매개변수 값` 창에서 값을 묻는다(#165). 검토한 안과 자리로 보지 않는 것은 [Task #165 수행계획서](../plans/task_165.md) 2~3절에 있다.
+
+- **값은 SQL 글에 리터럴로 끼운다.** 서버 매개변수로 보내지 않는다. 실행 계획, 서버에서 정렬·필터, 다시 실행해 내보내기, 행 수 세기, 셀 편집이 모두 문장 글로 움직이고, 테이블 이름이나 목록도 넣을 수 있다. 따옴표는 셀 편집과 같은 코드(`write_literal`)가 쓴다.
+- **core `parameters.rs`**(순수): `find_parameters`가 실행할 문장들에서 자리를 찾고, `ParameterValue::to_sql`이 친 글을 방식대로 SQL로 바꾸고, `Parameters::bind`가 끼운다. 끼운 글을 다시 낱말로 나눠, 자리 말고 달라진 것이 있으면 거절한다. `:이름`은 토크나이저가 한 토큰으로 읽어 이름이 예약어여도 문장 나누기, 위험 판별, 자동완성, SQL 정리가 흔들리지 않는다.
+- **app `run_text.rs`의 `RunText`**: 에디터 글과 문장 범위, 끼운 글을 함께 든다. 서버에는 끼운 문장을 보내고, 서버가 센 오류 위치는 에디터 글의 위치로 되돌린다. 넣은 값 안의 오류면 매개변수의 처음이다.
+- **확인**: 값을 넣은 뒤 연결, 저장 중, 읽기 전용, 위험한 SQL을 처음부터 다시 본다(`check_and_run`). 값으로 확인을 지나칠 수 없다.
+- **기억**: 마지막 값과 방식을 창(MainView)이 메모리에 둔다. 이름은 모든 문장에서, 번호는 같은 글의 문장에서만 다시 채운다. 이름이 비밀번호를 뜻하면(`Parameter::is_secret`) 기억하지 않는다.
+- **실행 기록**: 끼운 SQL을 남긴다. 비밀번호 이름의 자리는 이름 그대로 남기고 그 문장의 오류 글은 남기지 않는다. 그 결과를 서버에서 정렬하거나 다시 내보내는 실행도 같다(`ServerRun::recorded`).
+- 한 번에 100개까지 묻는다. 매개변수가 아닌 것을 물었으면 방식을 `SQL 그대로`로 두고 그 글을 그대로 친다.
 
 ## 실행 계획
 

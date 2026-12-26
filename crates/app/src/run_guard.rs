@@ -3,12 +3,12 @@
 //! 판별은 core([`dadb_core::find_risks`] 등)가 하고, 여기서는 연결의 접근 방식과 실행 중인 문장을 함께 보고
 //! 할 일과 화면 문구를 정한다.
 
-use std::ops::Range;
-
 use dadb_core::{
     AccessMode, Risk, RiskKind, SqlDialect, TransactionStatus, find_risks, is_read_only_sql,
     lifts_read_only, tr,
 };
+
+use crate::run_text::RunText;
 
 /// 확인 창에 보이는 문장 미리 보기의 줄 수.
 const PREVIEW_LINES: usize = 3;
@@ -82,16 +82,17 @@ pub fn check_run(
 
 /// 확인할 문장들. SQL Server의 `GO 3`은 같은 문장을 세 번 보내지만(#76) 확인 창에는 한 번만 보인다. 되풀이는 이미
 /// 지난 자리로 돌아가는 범위다.
-pub fn statements_to_check<'a>(source: &'a str, ranges: &[Range<usize>]) -> Vec<&'a str> {
+pub fn statements_to_check(text: &RunText) -> Vec<&str> {
     let mut checked_to = 0;
-    ranges
+    text.ranges()
         .iter()
-        .filter(|range| {
+        .zip(text.statements())
+        .filter(|(range, _)| {
             let new = range.end > checked_to;
             checked_to = checked_to.max(range.end);
             new
         })
-        .map(|range| &source[range.clone()])
+        .map(|(_, sql)| sql)
         .collect()
 }
 
@@ -356,6 +357,7 @@ mod tests {
         CloseHow, Losing, LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run,
         close_rule, losing_work, risk_text, statement_preview, statements_to_check,
     };
+    use crate::run_text::RunText;
 
     const PG: SqlDialect = SqlDialect::Postgres;
 
@@ -388,7 +390,8 @@ mod tests {
         let source = "DELETE a; DELETE b\nGO 3\nDELETE a";
         let ranges = dadb_core::statements_to_run(source, 0..source.len(), SqlDialect::SqlServer);
         assert_eq!(ranges.len(), 7);
-        let statements = statements_to_check(source, &ranges);
+        let text = RunText::new(source.to_owned(), ranges);
+        let statements = statements_to_check(&text);
         assert_eq!(statements, ["DELETE a", "DELETE b", "DELETE a"]);
         let RunCheck::Ask { risks, .. } = check_run(
             &statements,

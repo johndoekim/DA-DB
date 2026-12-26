@@ -19,8 +19,13 @@ const NOT_SHOWN: [&str; 3] = [
 /// 두 언어에 모두 한국어를 적는 글. 언어를 잘못 골라 화면을 읽지 못하는 사람이 되돌릴 자리를 찾게 한다.
 const BILINGUAL: [&str; 2] = ["한국어", "Language (언어)"];
 
-/// 화면 글이 아니라 데이터에서 찾는 말. DBeaver 연결 종류의 이름으로 운영 DB인지 짐작한다.
-const LOOKED_UP: [(&str, &str); 1] = [("config/src/dbeaver/plan.rs", "운영")];
+/// 화면 글이 아니라 데이터에서 찾는 말. DBeaver 연결 종류의 이름으로 운영 DB인지, 매개변수의 이름으로 비밀번호인지 짐작한다.
+const LOOKED_UP: [(&str, &str); 4] = [
+    ("config/src/dbeaver/plan.rs", "운영"),
+    ("core/src/parameters.rs", "비밀번호"),
+    ("core/src/parameters.rs", "암호"),
+    ("core/src/parameters.rs", "토큰"),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Token {

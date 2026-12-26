@@ -1703,9 +1703,8 @@ pub fn query_error_text(err: &QueryError) -> String {
             },
         },
         QueryError::ParametersUnsupported { .. } => tr!(
-            "매개변수($1 등)가 든 SQL은 실행할 수 없습니다. 값을 SQL에 직접 쓰세요",
-            "SQL with parameters (such as $1) cannot be run. Write the values directly in the \
-                 SQL"
+            "값을 넣지 않은 매개변수($1 등)가 있어 실행할 수 없습니다",
+            "The SQL cannot be run because a parameter (such as $1) has no value"
         )
         .to_owned(),
         QueryError::Decode { column, source } => {
@@ -2783,7 +2782,7 @@ mod tests {
         assert_eq!(query_error_text(&QueryError::Cancelled), "취소됨");
         assert_eq!(
             query_error_text(&QueryError::ParametersUnsupported { count: 1 }),
-            "매개변수($1 등)가 든 SQL은 실행할 수 없습니다. 값을 SQL에 직접 쓰세요"
+            "값을 넣지 않은 매개변수($1 등)가 있어 실행할 수 없습니다"
         );
         assert_eq!(
             query_error_text(&QueryError::Decode {

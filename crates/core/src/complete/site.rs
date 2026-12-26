@@ -9,6 +9,7 @@ use super::scope::{Reach, blocks, visible_relations};
 use super::statement_index::boundaries;
 use super::{CompletionSite, KeywordCase, Place, RelationPlace, StarSources, TypeSlot};
 use crate::ident::is_quoted_keyword;
+use crate::parameters::is_parameter;
 use crate::sql_check::SqlDialect;
 pub(super) use crate::sql_check::lexer::identifier_name;
 use crate::sql_check::lexer::{Lexed, Token, TokenKind, lex, quoted_ident_closed};
@@ -168,6 +169,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
     } = lex(sql, dialect);
     if inside_comment(sql, &comments, open_comment, cursor)
         || inside_quoted_token(sql, &tokens, cursor)
+        || inside_parameter(sql, &tokens, cursor, dialect)
     {
         return nothing;
     }
@@ -370,6 +372,15 @@ fn inside_quoted_token(sql: &str, tokens: &[Token], cursor: usize) -> bool {
         token.span.start < cursor
             && (cursor < token.span.end || (cursor == token.span.end && !closed))
     })
+}
+
+/// 커서가 매개변수(`:이름`, #165) 안이나 바로 뒤인지. 이름은 사용자가 짓는 것이라 후보가 없다.
+fn inside_parameter(sql: &str, tokens: &[Token], cursor: usize, dialect: SqlDialect) -> bool {
+    tokens
+        .get(tokens.partition_point(|token| token.span.end < cursor))
+        .is_some_and(|token| {
+            token.span.start < cursor && is_parameter(token, &sql[token.span.clone()], dialect)
+        })
 }
 
 /// 커서 바로 앞의 단어 글자 범위. 단어 글자는 토크나이저와 같다(ASCII 영숫자, `_`, `$`, 비ASCII). T-SQL은 변수(`@x`)와

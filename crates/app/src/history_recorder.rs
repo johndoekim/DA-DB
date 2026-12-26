@@ -27,6 +27,7 @@ use crate::cell_edit::SaveSql;
 use crate::cell_edit::save_script;
 use crate::live::LiveKey;
 use crate::query_state::{query_error_text, save_text};
+use crate::run_text::RunText;
 use crate::session::{EarlierResult, RunId, SaveError, SaveFailure, Saved, SessionEvent};
 
 /// 실행 하나에서 글을 남기는 문장 수.
@@ -141,20 +142,24 @@ enum After {
 }
 
 impl HistoryRecorder {
-    /// `key` 연결에서 `statements`를 차례로 보내는 실행을 시작한다. 그 연결의 끝나지 않은 실행이 너무 많으면 가장
+    /// `key` 연결에서 `text`의 문장들을 차례로 보내는 실행을 시작한다. 그 연결의 끝나지 않은 실행이 너무 많으면 가장
     /// 오래된 것을 받은 만큼으로 끝내 그 기록을 돌려준다.
-    pub fn start(
-        &mut self,
-        key: LiveKey,
-        info: RunInfo,
-        statements: &[String],
-    ) -> Vec<HistoryEntry> {
-        let prepared = statements
-            .iter()
+    pub fn start(&mut self, key: LiveKey, info: RunInfo, text: &RunText) -> Vec<HistoryEntry> {
+        let prepared = text
+            .statements()
             .take(MAX_RECORDED_STATEMENTS)
-            .map(|sql| Prepared::new(sql, info.dialect))
+            .enumerate()
+            .map(|(index, sql)| match text.recorded(index) {
+                // 넣은 값이 비밀번호다(#165). 실패 문구에도 그 값이 있을 수 있다.
+                Some(recorded) => Prepared {
+                    masked: true,
+                    ..Prepared::new(recorded, info.dialect)
+                },
+                None => Prepared::new(sql, info.dialect),
+            })
             .collect();
-        self.push(key, RunState::new(info, prepared, statements.len(), None))
+        let count = text.ranges().len();
+        self.push(key, RunState::new(info, prepared, count, None))
     }
 
     /// 커밋·롤백 단추처럼 문장 하나를 곧바로 보내는 일을 시작한다(#63). 결과는 `Finished`로 온다. `now_ms`는 보낸
