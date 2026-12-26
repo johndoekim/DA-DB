@@ -165,7 +165,12 @@ fn iso_8601(plain: &str) -> String {
 }
 
 /// `text`를 `dialect`의 글자 리터럴(`'…'`, SQL Server는 `N'…'`)로 쓴다. 백슬래시·NUL은 `escapes`대로 쓴다.
-fn write_text_literal(out: &mut String, text: &str, dialect: SqlDialect, escapes: Escapes) {
+pub(crate) fn write_text_literal(
+    out: &mut String,
+    text: &str,
+    dialect: SqlDialect,
+    escapes: Escapes,
+) {
     if escapes == Escapes::ModeIndependent {
         match dialect {
             SqlDialect::Postgres if text.contains('\\') => {

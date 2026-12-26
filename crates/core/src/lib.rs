@@ -31,6 +31,7 @@ mod plan;
 mod result;
 mod sql_check;
 mod stats;
+mod table_design;
 mod transaction;
 mod tunnel;
 mod value;
@@ -129,6 +130,13 @@ pub use sql_check::{
     split_statements, statements_to_run,
 };
 pub use stats::{CellStats, NumberStats, StatsBuilder};
+pub use table_design::{
+    ColumnDraft, ColumnId, ColumnShape, DefaultConstraint, DefaultShape, DesignFeature,
+    DraftProblem, DropTarget, EditScope, ForeignDraft, FragmentPlace, FragmentProblem, IndexKind,
+    KeptAttributes, KeyDraft, KeySpec, MoveStep, NamedBy, Numbering, ReferentialAction, ShapeValue,
+    TableChange, TableDesign, TableDraft, TableShape, alter_table_sql, can_drop, common_types,
+    create_table_sql, drop_sql, rename_relation_sql, shown_columns, supports,
+};
 pub use transaction::{
     CommitMode, EditTransaction, StatementGuard, TransactionStatus, TransactionWatch,
 };
