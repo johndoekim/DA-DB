@@ -1480,10 +1480,7 @@ impl FakeConnection {
                 self.conn.wake.notified().await;
                 Err(QueryError::Cancelled)
             }
-            "fake update" => Ok(Execution::Command {
-                rows_affected: Some(3),
-                outcome: CommandOutcome::Done,
-            }),
+            "fake update" => Ok(done(Some(3))),
             "fake tricky" => Ok(Execution::Rows(Box::new(OneChunkStream::tricky()))),
             "fake big" => Ok(Execution::Rows(Box::new(OneChunkStream::big()))),
             "fake error" => Err(QueryError::Server(server_error(
@@ -1502,15 +1499,20 @@ impl FakeConnection {
             _ if rereads_fake_items(sql) => self.write_result(sql).await,
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
             // 세션 설정은 행을 바꾸지 않아 `write_results`를 쓰지 않는다(#169).
-            _ if first == "set" => Ok(Execution::Command {
-                rows_affected: None,
-                outcome: CommandOutcome::Done,
-            }),
+            _ if first == "set" => Ok(done(None)),
             _ if writes => self.write_result(sql).await,
             other => Err(QueryError::Unexpected(
                 format!("가짜 드라이버가 모르는 SQL: {other}").into(),
             )),
         }
+    }
+}
+
+/// 결과가 없는 문장이 끝났다.
+fn done(rows_affected: Option<u64>) -> Execution<'static> {
+    Execution::Command {
+        rows_affected,
+        outcome: CommandOutcome::Done,
     }
 }
 
