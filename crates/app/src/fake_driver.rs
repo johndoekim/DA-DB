@@ -443,6 +443,9 @@ pub struct FakeState {
     catalog_release: Notify,
     /// 쓰기 문장마다 앞에서부터 꺼내 쓸 결과(#71). 비면 영향받은 행 1이다.
     pub write_results: Mutex<VecDeque<FakeWrite>>,
+    /// 이 글이 든 `INSERT`는 고유 키 오류(23505)로 실패하고, 트랜잭션은 함께 든 상태가 된다(#169). `PostgreSQL`은
+    /// `Failed`, 트랜잭션까지 버리는 `SQL Server` 오류는 `Idle`이다.
+    pub refused_insert: Mutex<Option<(String, TransactionStatus)>>,
     /// 지금 값을 읽는 문장마다(#121) 앞에서부터 꺼내 쓸 결과. 비면 `changed_items`와 `gone_items`로 만든다.
     pub check_results: Mutex<VecDeque<FakeWrite>>,
     /// 다른 세션이 바꾼 `fake_items`의 칸(#121): (`id`, 열) → 지금 값.
@@ -707,6 +710,18 @@ impl FakeState {
         *self.last_tls.lock().expect(HELD) = Some(target.tls.clone());
         *self.last_access.lock().expect(HELD) = Some(config.access);
         *self.last_password.lock().expect(HELD) = Some(target.password.expose().to_owned());
+    }
+
+    /// 거절하기로 한 `INSERT`([`FakeState::refused_insert`])면 그 뒤의 트랜잭션 상태.
+    fn refuses_insert(&self, sql: &str) -> Option<TransactionStatus> {
+        let refused = self
+            .refused_insert
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다");
+        refused
+            .as_ref()
+            .filter(|(text, _)| sql.contains(text.as_str()))
+            .map(|(_, after)| *after)
     }
 }
 
@@ -1109,7 +1124,7 @@ impl Connection for FakeConnection {
         if transaction.get() != TransactionStatus::Idle
             && let Some(after) = after_failure(&state, &result)
         {
-            transaction.set(after);
+            transaction.set(state.refuses_insert(sql).unwrap_or(after));
         }
         result
     }
@@ -1271,15 +1286,23 @@ impl FakeConnection {
         })
     }
 
-    /// 쓰기 문장의 결과. `FakeState.write_results`에서 앞의 것을 꺼내고, 비었으면 영향받은 행 1이다.
-    async fn write_result(&self) -> Result<Execution<'static>, QueryError> {
+    /// 쓰기 문장의 결과. `FakeState.write_results`에서 앞의 것을 꺼낸다. 비었으면 영향받은 행은 `VALUES`의 행 수이고, 다른
+    /// 쓰기는 1이다.
+    async fn write_result(&self, sql: &str) -> Result<Execution<'static>, QueryError> {
+        if self.state.refuses_insert(sql).is_some() {
+            return Err(fake_server_error(
+                "23505",
+                "duplicate key value violates unique constraint",
+            ));
+        }
         let next = self
             .state
             .write_results
             .lock()
             .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
             .pop_front();
-        self.give(next).await
+        let rows = 1 + sql.matches("), (").count() as u64;
+        self.give(next.or(Some(FakeWrite::Rows(Some(rows))))).await
     }
 
     /// 테스트가 정한 결과를 낸다. 없으면 영향받은 행 1이다.
@@ -1457,10 +1480,7 @@ impl FakeConnection {
                 self.conn.wake.notified().await;
                 Err(QueryError::Cancelled)
             }
-            "fake update" => Ok(Execution::Command {
-                rows_affected: Some(3),
-                outcome: CommandOutcome::Done,
-            }),
+            "fake update" => Ok(done(Some(3))),
             "fake tricky" => Ok(Execution::Rows(Box::new(OneChunkStream::tricky()))),
             "fake big" => Ok(Execution::Rows(Box::new(OneChunkStream::big()))),
             "fake error" => Err(QueryError::Server(server_error(
@@ -1475,14 +1495,24 @@ impl FakeConnection {
                 Some(15),
             ))),
             "fake lost" => Err(QueryError::ConnectionLost("fake lost".into())),
-            "fake returned" => self.write_result().await,
-            _ if rereads_fake_items(sql) => self.write_result().await,
+            "fake returned" => self.write_result(sql).await,
+            _ if rereads_fake_items(sql) => self.write_result(sql).await,
             "fake panic" => panic!("가짜 드라이버가 일부러 낸 패닉"),
-            _ if writes => self.write_result().await,
+            // 세션 설정은 행을 바꾸지 않아 `write_results`를 쓰지 않는다(#169).
+            _ if first == "set" => Ok(done(None)),
+            _ if writes => self.write_result(sql).await,
             other => Err(QueryError::Unexpected(
                 format!("가짜 드라이버가 모르는 SQL: {other}").into(),
             )),
         }
+    }
+}
+
+/// 결과가 없는 문장이 끝났다.
+fn done(rows_affected: Option<u64>) -> Execution<'static> {
+    Execution::Command {
+        rows_affected,
+        outcome: CommandOutcome::Done,
     }
 }
 
@@ -1625,7 +1655,7 @@ impl FakeConnection {
         }
     }
 
-    /// 값 찾기(#168)의 두 글에 답한다. 열을 묻는 글(`probe:스키마.관계`)에는 카탈로그의 열을, 세는 글(`value:스키마.관계`)에는
+    /// 값 찾기(#168)의 두 글에 답한다. 열을 묻는 글(`probe:스키마.관계`, CSV 가져오기 #169도 보낸다)에는 카탈로그의 열을, 세는 글(`value:스키마.관계`)에는
     /// [`FakeCatalog::value_counts`]를 준다. 트리 조회처럼 붙잡고, 늦추고, 실패하게 할 수 있다.
     async fn find_value(&self, sql: &str) -> Option<Result<Execution<'static>, QueryError>> {
         if let Some(table) = sql
@@ -1639,16 +1669,28 @@ impl FakeConnection {
                 .split_once('.')
                 .and_then(|(schema, relation)| {
                     let key = (schema.to_owned(), relation.to_owned());
-                    self.catalog().columns.get(&key).cloned()
+                    let catalog = self.catalog();
+                    match catalog.details.get(&key) {
+                        Some(details) => Some(
+                            details
+                                .columns
+                                .iter()
+                                .map(|column| column.meta.clone())
+                                .collect(),
+                        ),
+                        None => catalog.columns.get(&key).cloned(),
+                    }
                 })
                 .unwrap_or_default();
             let columns = columns
                 .iter()
                 .map(|column| {
                     let kind = match &*column.type_name {
-                        "int8" => ColumnKind::Int,
+                        "int8" | "integer" => ColumnKind::Int,
                         "text" => ColumnKind::Text,
-                        _ => ColumnKind::Bytes,
+                        "date" => ColumnKind::Date,
+                        "bytea" => ColumnKind::Bytes,
+                        _ => ColumnKind::Other,
                     };
                     ColumnInfo::new(column.name.clone(), column.type_name.clone(), kind)
                 })

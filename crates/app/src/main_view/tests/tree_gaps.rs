@@ -136,6 +136,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
             "이름 복사",
             "이름 넣기",
             "SQL 넣기",
+            "CSV 가져오기…",
             "정보 보기",
             "DDL 보기",
             "데이터 찾기…",

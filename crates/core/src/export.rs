@@ -58,11 +58,16 @@ impl CsvSeparator {
     /// 나누는 글자.
     #[must_use]
     pub const fn char(self) -> char {
+        self.byte() as char
+    }
+
+    /// 구분자 바이트. 모두 ASCII다.
+    pub(crate) const fn byte(self) -> u8 {
         match self {
-            Self::Comma => ',',
-            Self::Semicolon => ';',
-            Self::Tab => '\t',
-            Self::Pipe => '|',
+            Self::Comma => b',',
+            Self::Semicolon => b';',
+            Self::Tab => b'\t',
+            Self::Pipe => b'|',
         }
     }
 }

@@ -22,6 +22,7 @@ pub use view::{
     ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, ViewLimits, cut_long_line, hex_dump,
     pretty_json, pretty_xml,
 };
+pub(crate) use zone::local_instant;
 use zone::write_offset;
 pub use zone::{FixedOffset, UtcOffsetSource};
 

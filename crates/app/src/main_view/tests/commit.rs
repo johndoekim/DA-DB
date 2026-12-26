@@ -28,6 +28,24 @@ fn connected_manual(
     connected_saved(cx, CommitMode::Manual, AccessMode::ReadWrite)
 }
 
+/// `로컬 PG`를 `commit`, `access`로 저장한다.
+pub(super) fn save_with(
+    cx: &mut TestAppContext,
+    view: &Entity<MainView>,
+    commit: CommitMode,
+    access: AccessMode,
+) {
+    save_profile(cx, view, "로컬 PG", PasswordStorage::Keychain, None);
+    let mut profile = profiles(cx, view)[0].clone();
+    profile.commit = commit;
+    profile.access = access;
+    let store = cx.update(|cx| view.read(cx).store.clone());
+    store.update(cx, |store, cx| {
+        store.upsert(profile, SecretChanges::password(SecretChange::Keep), cx);
+    });
+    wait_saved(cx, view);
+}
+
 /// `commit`, `access`로 저장한 `로컬 PG`에 연결한다.
 fn connected_saved(
     cx: &mut TestAppContext,
@@ -35,15 +53,7 @@ fn connected_saved(
     access: AccessMode,
 ) -> (AnyWindowHandle, Entity<MainView>, Arc<FakeState>, Fixture) {
     let (handle, view, state, fixture) = open_main_view(cx);
-    save_profile(cx, &view, "로컬 PG", PasswordStorage::Keychain, None);
-    let mut profile = profiles(cx, &view)[0].clone();
-    profile.commit = commit;
-    profile.access = access;
-    let store = cx.update(|cx| view.read(cx).store.clone());
-    store.update(cx, |store, cx| {
-        store.upsert(profile, SecretChanges::password(SecretChange::Keep), cx);
-    });
-    wait_saved(cx, &view);
+    save_with(cx, &view, commit, access);
     let status = connect_with(cx, handle, &view, &state, "pw");
     assert!(
         matches!(status, ConnectionStatus::Connected { .. }),

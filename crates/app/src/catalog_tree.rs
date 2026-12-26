@@ -667,7 +667,8 @@ impl CatalogTree {
             | Loaded::Links(_)
             | Loaded::Names(_)
             | Loaded::Value(_)
-            | Loaded::RowCount(_) => {
+            | Loaded::RowCount(_)
+            | Loaded::ImportTarget(_) => {
                 return;
             }
         };

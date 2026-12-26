@@ -115,6 +115,8 @@ pub enum RunEnd {
     CommitLeftOpen,
     /// 셀 편집을 저장했다.
     EditsSaved,
+    /// 파일을 가져왔다(#169).
+    FileImported,
 }
 
 /// 저장하는 것.
@@ -142,6 +144,7 @@ impl RunEnd {
             Self::CommitRolledBack => "commit-rolled-back",
             Self::CommitLeftOpen => "commit-left-open",
             Self::EditsSaved => "edits-saved",
+            Self::FileImported => "file-imported",
         }
     }
 }

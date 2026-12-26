@@ -43,7 +43,7 @@ async fn connected_manual() -> (Session, UnboundedReceiver<SessionEvent>, Arc<Fa
     connected_in(SqlDialect::Postgres, CommitMode::Manual).await
 }
 
-async fn connected_in(
+pub(super) async fn connected_in(
     dialect: SqlDialect,
     commit: CommitMode,
 ) -> (Session, UnboundedReceiver<SessionEvent>, Arc<FakeState>) {
@@ -77,12 +77,12 @@ async fn saved(
     saved_rows(events).await.map(|saved| saved.outcome)
 }
 
-fn executed(state: &FakeState) -> Vec<String> {
+pub(super) fn executed(state: &FakeState) -> Vec<String> {
     state.executed.lock().unwrap().clone()
 }
 
 /// `skip`개 뒤에 받은 SQL.
-fn executed_after(state: &FakeState, skip: usize) -> Vec<String> {
+pub(super) fn executed_after(state: &FakeState, skip: usize) -> Vec<String> {
     executed(state).split_off(skip)
 }
 
@@ -95,7 +95,7 @@ fn with_edits(head: &[&str], count: usize, tail: &[&str]) -> Vec<String> {
 }
 
 /// 트랜잭션을 열어 둔다(`begin` 하나).
-async fn begin(session: &Session, events: &mut UnboundedReceiver<SessionEvent>) {
+pub(super) async fn begin(session: &Session, events: &mut UnboundedReceiver<SessionEvent>) {
     session
         .handle()
         .execute(RUN, vec!["begin".into()], CHUNK, EARLIER_TABS);

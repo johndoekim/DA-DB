@@ -95,6 +95,34 @@ impl EditTransaction {
     }
 }
 
+/// 문장 하나를 감싸, 실패해도 트랜잭션을 이어 갈 수 있게 하는 저장점의 문장들(#169).
+///
+/// `PostgreSQL`은 문장 하나가 실패하면 트랜잭션 전체가 멈춘다. 다른 DB는 실패한 문장만 되돌리므로 필요 없다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementGuard {
+    /// 문장 앞에 저장점을 만든다.
+    pub open: &'static str,
+    /// 저장점을 지운다.
+    pub release: &'static str,
+    /// 실패한 문장을 되돌린다.
+    pub rollback: &'static str,
+}
+
+impl StatementGuard {
+    /// `dialect`에서 쓸 문장들. 필요 없으면 `None`이다. 이름은 [`EditTransaction`]의 저장점과도 겹치지 않는다.
+    #[must_use]
+    pub const fn new(dialect: SqlDialect) -> Option<Self> {
+        match dialect {
+            SqlDialect::Postgres => Some(Self {
+                open: "SAVEPOINT dadb_part",
+                release: "RELEASE SAVEPOINT dadb_part",
+                rollback: "ROLLBACK TO SAVEPOINT dadb_part",
+            }),
+            SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => None,
+        }
+    }
+}
+
 /// 연결과 따로 트랜잭션 상태를 읽는 칸. [`Connection::transaction_watch`](crate::Connection::transaction_watch)로
 /// 받는다.
 ///

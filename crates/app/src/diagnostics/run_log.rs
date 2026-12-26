@@ -98,6 +98,10 @@ impl RunLog {
                 Ok(_) => self.ended(run, RunEnd::EditsSaved),
                 Err(error) => self.failed(run, ErrorKind::of_edit_save(&error.failure)),
             }),
+            SessionEvent::Imported { result, .. } => Some(match result {
+                Ok(_) => self.ended(run, RunEnd::FileImported),
+                Err(error) => self.failed(run, ErrorKind::of_import(&error.failure)),
+            }),
             SessionEvent::Failed { error, .. } => {
                 Some(self.failed(run, ErrorKind::of_query(error)))
             }
@@ -106,6 +110,7 @@ impl RunLog {
             | SessionEvent::Queued { .. }
             | SessionEvent::Earlier { .. }
             | SessionEvent::CommitModeSet { .. }
+            | SessionEvent::Importing { .. }
             | SessionEvent::CancelNotice { .. }
             | SessionEvent::Messages { .. } => None,
         }

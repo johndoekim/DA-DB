@@ -14,24 +14,18 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, WindowExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
+#[cfg(test)]
+use crate::choice::confirm;
+use crate::choice::{LABEL_WIDTH, LabelSelect, choice_select, select_row};
 use crate::dialog_style::open_dialog;
 use crate::export::{CsvEncoding, ExportFormat, ExportSpec, separator_label};
 use crate::single_line::single_line_input;
-
-/// 이름표 칸의 폭.
-const LABEL_WIDTH: Pixels = px(88.);
-
-type LabelSelect = SelectState<SearchableVec<&'static str>>;
-type LabelSelectEvent = SelectEvent<SearchableVec<&'static str>>;
 
 /// 내보내기 창에서 고른 것.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -174,7 +168,7 @@ impl ExportForm {
             &ExportFormat::ALL,
             Some(remembered.format),
             ExportFormat::label,
-            |chosen, format| chosen.format = format,
+            |form, format, _, _| form.chosen.format = format,
             window,
             cx,
         );
@@ -182,7 +176,7 @@ impl ExportForm {
             &CsvSeparator::ALL,
             Some(remembered.separator),
             separator_label,
-            |chosen, separator| chosen.separator = separator,
+            |form, separator, _, _| form.chosen.separator = separator,
             window,
             cx,
         );
@@ -190,7 +184,7 @@ impl ExportForm {
             &CsvEncoding::ALL,
             Some(remembered.encoding),
             CsvEncoding::label,
-            |chosen, encoding| chosen.encoding = encoding,
+            |form, encoding, _, _| form.chosen.encoding = encoding,
             window,
             cx,
         );
@@ -200,7 +194,7 @@ impl ExportForm {
                 &ExportScope::ALL,
                 Some(ExportScope::Result),
                 ExportScope::label,
-                |chosen, scope| chosen.scope = scope,
+                |form, scope, _, _| form.chosen.scope = scope,
                 window,
                 cx,
             );
@@ -268,7 +262,7 @@ impl ExportForm {
         self.choice(cx).spec(self.dialect).is_some()
     }
 
-    /// 형식 칸에서 `format`을 고른 것처럼 한다. 고를 때처럼 `Confirm`을 보내므로 창은 실제와 같은 구독으로 받는다.
+    /// 형식 칸에서 `format`을 고른 것처럼 한다.
     #[cfg(test)]
     pub fn choose_format(
         &mut self,
@@ -276,8 +270,14 @@ impl ExportForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = ExportFormat::ALL.iter().position(|item| *item == format);
-        confirm(&self.format, index, format.label(), window, cx);
+        confirm(
+            &self.format,
+            &ExportFormat::ALL,
+            format,
+            ExportFormat::label,
+            window,
+            cx,
+        );
     }
 
     /// 구분자 칸에서 `separator`를 고른 것처럼 한다.
@@ -288,11 +288,11 @@ impl ExportForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = CsvSeparator::ALL.iter().position(|item| *item == separator);
         confirm(
             &self.separator,
-            index,
-            separator_label(separator),
+            &CsvSeparator::ALL,
+            separator,
+            separator_label,
             window,
             cx,
         );
@@ -306,8 +306,14 @@ impl ExportForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = CsvEncoding::ALL.iter().position(|item| *item == encoding);
-        confirm(&self.encoding, index, encoding.label(), window, cx);
+        confirm(
+            &self.encoding,
+            &CsvEncoding::ALL,
+            encoding,
+            CsvEncoding::label,
+            window,
+            cx,
+        );
     }
 
     /// 범위 칸에서 `scope`를 고른 것처럼 한다. 범위 칸이 없으면 아무것도 하지 않는다.
@@ -321,8 +327,14 @@ impl ExportForm {
         let Some(select) = &self.scope else {
             return;
         };
-        let index = ExportScope::ALL.iter().position(|item| *item == scope);
-        confirm(select, index, scope.label(), window, cx);
+        confirm(
+            select,
+            &ExportScope::ALL,
+            scope,
+            ExportScope::label,
+            window,
+            cx,
+        );
     }
 
     /// 범위 칸이 있는지.
@@ -379,72 +391,6 @@ impl ExportForm {
             .into(),
         }
     }
-}
-
-/// `items`를 이름표(`label`)로 고르는 상자와, 고르면 `set`으로 고른 것에 넣는 구독. `selected`가 처음 고른 것이다.
-fn choice_select<T: Copy + PartialEq + 'static>(
-    items: &'static [T],
-    selected: Option<T>,
-    label: fn(T) -> &'static str,
-    set: fn(&mut ExportChoice, T),
-    window: &mut Window,
-    cx: &mut Context<ExportForm>,
-) -> (Entity<LabelSelect>, Subscription) {
-    let labels: Vec<&'static str> = items.iter().map(|item| label(*item)).collect();
-    let index = selected.and_then(|selected| items.iter().position(|item| *item == selected));
-    let select = cx.new(|cx| {
-        SelectState::new(
-            SearchableVec::new(labels),
-            index.map(IndexPath::new),
-            window,
-            cx,
-        )
-    });
-    let subscription = cx.subscribe_in(
-        &select,
-        window,
-        move |form, _, event: &LabelSelectEvent, _, cx| {
-            if let SelectEvent::Confirm(Some(chosen)) = event
-                && let Some(item) = items.iter().copied().find(|item| label(*item) == *chosen)
-            {
-                set(&mut form.chosen, item);
-                cx.notify();
-            }
-        },
-    );
-    (select, subscription)
-}
-
-/// 선택 상자에서 `index` 자리(`label`)를 고른 것처럼 한다.
-#[cfg(test)]
-fn confirm(
-    select: &Entity<LabelSelect>,
-    index: Option<usize>,
-    label: &'static str,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    select.update(cx, |select, cx| {
-        select.set_selected_index(index.map(IndexPath::new), window, cx);
-        cx.emit(SelectEvent::Confirm(Some(label)));
-    });
-}
-
-/// 이름표와 선택 상자 한 줄.
-fn select_row(
-    label: &'static str,
-    id: &'static str,
-    select: &Entity<LabelSelect>,
-) -> impl IntoElement {
-    h_flex()
-        .gap_2()
-        .items_center()
-        .child(div().w(LABEL_WIDTH).flex_none().child(label))
-        .child(
-            div()
-                .flex_1()
-                .child(Select::new(select).id(id).accessibility_label(label)),
-        )
 }
 
 impl Render for ExportForm {

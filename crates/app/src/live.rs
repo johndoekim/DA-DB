@@ -10,6 +10,7 @@ use dadb_core::{ColumnInfo, PlanMode, ServerMatching, ServerView, TransactionSta
 use gpui_kit::{Entity, SharedString, Task};
 
 use crate::catalog_model::CatalogModel;
+use crate::csv_import::CsvImportForm;
 use crate::result_panel::RerunFile;
 use crate::run_text::RunText;
 use crate::session::{RunId, Session};
@@ -224,6 +225,15 @@ pub struct SaveCommand {
     pub first: String,
 }
 
+/// CSV 가져오기를 세션에 보내고 답을 기다리는 중(#169). 그동안 연결은 셀 편집을 저장할 때처럼 바쁘다.
+pub struct ImportCommand {
+    pub run: RunId,
+    /// 진행과 결과를 보일 창의 내용.
+    pub form: Entity<CsvImportForm>,
+    /// 값을 뺀 `INSERT` 문장. "잃는 작업"과 창 닫기에서 실행 중인 쓰기로 보인다.
+    pub sql: String,
+}
+
 /// 열린 연결 하나. 연결 중이거나, 연결됐거나, 실패했거나 끊긴 연결이다(끊긴 연결도 탭이 계속 가리킨다).
 /// 연결 상태 문구는 연결 패널이 든다.
 pub struct LiveConnection {
@@ -247,6 +257,8 @@ pub struct LiveConnection {
     pub transaction_command: Option<TransactionCommand>,
     /// 답을 기다리는 셀 편집 저장(#71).
     pub saving: Option<SaveCommand>,
+    /// 답을 기다리는 CSV 가져오기(#169).
+    pub importing: Option<ImportCommand>,
     /// 연결한 뒤 세션 설정을 바꾸는 문장을 실행했는지(#160).
     pub settings: SessionSettings,
 }
@@ -288,6 +300,7 @@ impl LiveConnection {
             last_run: None,
             transaction_command: None,
             saving: None,
+            importing: None,
             settings: SessionSettings::AsConnected,
         }
     }

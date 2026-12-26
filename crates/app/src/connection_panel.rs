@@ -110,6 +110,8 @@ const MENU_COPY_NAME: Text = Text::new("이름 복사", "Copy name");
 const MENU_INSERT_NAME: Text = Text::new("이름 넣기", "Insert name");
 /// 문장을 고르는 하위 메뉴(#164).
 const MENU_INSERT_SQL: Text = Text::new("SQL 넣기", "Insert SQL");
+/// 테이블에 CSV 파일을 가져온다(#169).
+const MENU_IMPORT_CSV: Text = Text::new("CSV 가져오기…", "Import CSV…");
 const MENU_REFRESH: Text = Text::new("새로고침", "Refresh");
 const MENU_INFO: Text = Text::new("정보 보기", "Show info");
 const MENU_DDL: Text = Text::new("DDL 보기", "Show DDL");
@@ -213,6 +215,8 @@ pub enum PanelEvent {
     },
     /// 테이블 문장의 틀을 에디터의 커서가 있는 문장 뒤에 넣는다(#164).
     InsertTemplate(TemplateRequest),
+    /// 테이블에 CSV 파일을 가져온다(#169).
+    ImportCsv(CsvRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -235,6 +239,14 @@ pub enum PanelEvent {
 pub struct TemplateRequest {
     pub live: LiveKey,
     pub kind: StatementKind,
+    pub schema: Arc<str>,
+    pub relation: Arc<str>,
+}
+
+/// CSV 파일을 가져올 테이블(#169).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvRequest {
+    pub live: LiveKey,
     pub schema: Arc<str>,
     pub relation: Arc<str>,
 }
@@ -1922,6 +1934,42 @@ impl ConnectionPanel {
         items
     }
 
+    /// 테이블에 CSV를 가져올 요청(#169). 읽기 전용 연결이면 `Err`이고, 행을 넣을 테이블이 아니면 `None`이다.
+    fn csv_request(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Option<Result<CsvRequest, ReadOnly>> {
+        let tree = self.tree(live, cx)?;
+        let node = tree.node(id);
+        let (
+            NodeKind::Relation(
+                RelationKind::Table | RelationKind::PartitionedTable | RelationKind::ForeignTable,
+            ),
+            Parent::Node(schema),
+        ) = (&node.kind, tree.parent(id))
+        else {
+            return None;
+        };
+        let read_only = matches!(
+            self.status_of(live),
+            Some(ConnectionStatus::Connected {
+                access: AccessMode::ReadOnly,
+                ..
+            })
+        );
+        Some(if read_only {
+            Err(ReadOnly)
+        } else {
+            Ok(CsvRequest {
+                live,
+                schema: Arc::from(&*tree.node(schema).name),
+                relation: Arc::from(&*node.name),
+            })
+        })
+    }
+
     /// 관계의 데이터를 여는 요청(#154). 관계가 아니면 `None`이다.
     fn data_request(&self, live: LiveKey, id: NodeId, cx: &App) -> Option<PanelEvent> {
         let model = self.model(live)?.read(cx);
@@ -2600,8 +2648,11 @@ fn toggle_space() -> AnyElement {
     div().w(TOGGLE_WIDTH).flex_none().into_any_element()
 }
 
-/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, SQL 넣기(하위 메뉴), 정보 보기, DDL 보기,
-/// 데이터 찾기, 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
+/// 읽기 전용 연결이라 할 수 없다.
+struct ReadOnly;
+
+/// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, SQL 넣기(하위 메뉴), CSV 가져오기(테이블), 정보
+/// 보기, DDL 보기, 데이터 찾기, 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
 /// 둔다), DDL 보기. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
 /// 복사하거나 보이기만 한다.
 fn node_menu(
@@ -2618,7 +2669,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, statements, inspect, find) = {
+    let (database, data, name, unnamed, statements, csv, inspect, find) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2627,6 +2678,7 @@ fn node_menu(
             view.name_text(live, id, cx),
             view.is_unnamed(live, id, cx),
             view.statement_items(live, id, cx),
+            view.csv_request(live, id, cx),
             view.inspect_request(live, id, cx),
             view.find_data_request(live, id, cx),
         )
@@ -2669,6 +2721,13 @@ fn node_menu(
                     panel.update(cx, |_, cx| cx.emit(insert.clone())).ok();
                 }))
             })
+        });
+    }
+    if let Some(csv) = csv {
+        let item = PopupMenuItem::new(MENU_IMPORT_CSV.get());
+        menu = menu.item(match csv {
+            Ok(request) => item.on_click(emit(PanelEvent::ImportCsv(request))),
+            Err(ReadOnly) => item.disabled(true),
         });
     }
     if let Some(request) = inspect {
