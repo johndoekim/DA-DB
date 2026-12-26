@@ -4,9 +4,9 @@
 //! 식 인덱스의 식도 저장된 `CREATE INDEX` 글에서 읽는다(core `create_trigger_shape`, `create_index_terms`).
 
 use dadb_core::{
-    ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey, NameScope,
-    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, RelationInfo, RelationKind, SchemaInfo,
-    SqlDialect, TriggerTiming, create_index_terms, create_trigger_shape, sort_objects,
+    ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, GroupParent, IndexKey,
+    NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, RelationInfo, RelationKind,
+    SchemaInfo, SqlDialect, TriggerTiming, create_index_terms, create_trigger_shape, sort_objects,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension as _, Row};
@@ -21,7 +21,8 @@ const RELATIONS_SQL: &str = "SELECT name, type FROM pragma_table_list \
      ORDER BY name COLLATE NOCASE, name";
 
 /// 숨은 열(`hidden` 1, 가상 테이블의 명령용 열)은 빼고 생성 열(2, 3)은 넣는다.
-const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", pk FROM pragma_table_xinfo(?2, ?1) \
+const COLUMNS_SQL: &str = "SELECT name, type, \"notnull\", pk, hidden \
+     FROM pragma_table_xinfo(?2, ?1) \
      WHERE hidden <> 1 ORDER BY cid";
 
 pub(crate) const SCHEMA_EXISTS_SQL: &str =
@@ -85,6 +86,7 @@ pub(crate) fn columns(
                 } else {
                     ColumnKey::Plain
                 },
+                fill: ColumnFill::from_server(row.get::<_, i64>(4)? > 1),
             })
         })?
         .collect::<rusqlite::Result<_>>()?;

@@ -398,7 +398,7 @@ async fn fetch_edit_target(
     let constraints = connection.objects(scope, ObjectGroup::Constraints).await?;
     let keys = row_keys(&table, &constraints);
     let target = match edit_target(relation, &origins, &keys, dialect) {
-        Ok(target) => target,
+        Ok(target) => target.with_fills(&table, dialect),
         Err(reason) => return Ok(Err(reason)),
     };
     // 새 행(#104)을 다시 읽을 때 키가 자동 번호 열인지 본다. 쓰는 곳은 `RETURNING`이 없는 방언뿐이다.
@@ -426,10 +426,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dadb_core::{
-        AccessMode, ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConnectionConfig, Ddl,
-        DdlTarget, Driver, FixedOffset, GroupParent, IdentityKind, NameScope, NetworkTarget,
-        NotEditable, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, Password,
-        QueryError, RelationDetails, RelationKind, Reread, Route, SqlDialect, Target, TlsMode,
+        AccessMode, ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource,
+        ConnectionConfig, Ddl, DdlTarget, Driver, FixedOffset, GroupParent, IdentityKind,
+        NameScope, NetworkTarget, NotEditable, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+        ObjectScope, Password, QueryError, RelationDetails, RelationKind, Reread, Route,
+        SqlDialect, Target, TlsMode,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -858,6 +859,7 @@ mod tests {
                         type_name: column.db_type.clone(),
                         nullability: Nullability::NotNull,
                         key: ColumnKey::Plain,
+                        fill: ColumnFill::Client,
                     },
                     source: (&*column.name == "id").then(|| source.clone()).flatten(),
                     comment: None,

@@ -994,8 +994,8 @@ impl Render for ObjectPanel {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, DdlGap, IdentityKind, Nullability,
-        RelationDetails, RelationSizes, VIEW_LIMITS,
+        ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, DdlGap, IdentityKind,
+        Nullability, RelationDetails, RelationSizes, VIEW_LIMITS,
     };
 
     use super::{
@@ -1052,6 +1052,7 @@ mod tests {
                 type_name: "integer".into(),
                 nullability: Nullability::NotNull,
                 key: ColumnKey::Plain,
+                fill: ColumnFill::Client,
             },
             source,
             comment: comment.map(Into::into),

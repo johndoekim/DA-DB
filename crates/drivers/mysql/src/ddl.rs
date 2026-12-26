@@ -291,7 +291,7 @@ pub(crate) async fn relation_details(
         .iter()
         .filter_map(|row| {
             Some(ColumnDetail {
-                meta: column_meta(row)?,
+                meta: column_meta(row, cell(row, 5).unwrap_or_default())?,
                 source: column_source(
                     flavor,
                     cell(row, 4),

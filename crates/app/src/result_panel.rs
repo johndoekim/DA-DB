@@ -122,16 +122,20 @@ gpui_kit::actions!(
         ExtendToLastRow,
         /// 고른 셀을 칸 안 입력란으로 고친다(F2, #71).
         EditCell,
-        /// 고른 셀을 NULL로 바꾼다.
+        /// 고른 셀(범위면 그 셀들)을 NULL로 바꾼다.
         SetCellNull,
         /// 새 행의 고른 글자 열 칸을 빈 글(`''`)로 바꾼다(#124). 빈 입력란은 DB 기본값이라 따로 둔다.
         SetCellEmpty,
-        /// 고른 셀의 변경을 되돌린다.
+        /// 고른 셀(범위면 그 셀들)의 변경을 되돌린다.
         RevertCell,
         /// 고른 행(범위가 걸친 행)에 지울 표시를 한다. 모두 지울 행이면 푼다(Delete). 새 행은 바로 뺀다.
         MarkRowsDeleted,
         /// 표 끝에 새 행을 더한다(Alt+Insert, #104).
         AddRow,
+        /// 고른 행들을 복제해 표 끝에 새 행으로 더한다(Ctrl+Alt+Insert, #157).
+        DuplicateRows,
+        /// 클립보드의 표를 고른 자리부터 붙여넣는다(Ctrl+V, #157).
+        PasteCells,
         /// 저장하지 않은 변경을 모두 되돌린다.
         RevertEdits,
         /// 칸 안 입력란을 적용하지 않고 닫는다(Esc).
@@ -1607,6 +1611,8 @@ pub const RUN_KEY_TEXT: &str = "Cmd+Enter";
 #[cfg(target_os = "macos")]
 const COPY_KEY: &str = "cmd-c";
 #[cfg(target_os = "macos")]
+const PASTE_KEY: &str = "cmd-v";
+#[cfg(target_os = "macos")]
 const FIRST_ROW_KEY: &str = "cmd-up";
 #[cfg(target_os = "macos")]
 const LAST_ROW_KEY: &str = "cmd-down";
@@ -1627,6 +1633,8 @@ const RUN_KEY: &str = "ctrl-enter";
 pub const RUN_KEY_TEXT: &str = "Ctrl+Enter";
 #[cfg(not(target_os = "macos"))]
 const COPY_KEY: &str = "ctrl-c";
+#[cfg(not(target_os = "macos"))]
+const PASTE_KEY: &str = "ctrl-v";
 #[cfg(not(target_os = "macos"))]
 const FIRST_ROW_KEY: &str = "ctrl-home";
 #[cfg(not(target_os = "macos"))]
@@ -1660,6 +1668,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", EditCell, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", MarkRowsDeleted, Some(KEY_CONTEXT)),
         KeyBinding::new("alt-insert", AddRow, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-alt-insert", DuplicateRows, Some(KEY_CONTEXT)),
+        KeyBinding::new(PASTE_KEY, PasteCells, Some(KEY_CONTEXT)),
         // 결과 표에 포커스가 있으면 Ctrl+S가 변경 저장이다. 변경이 없으면 화면의 SQL 파일 저장으로 넘긴다.
         KeyBinding::new(SAVE_KEY, SaveEdits, Some(KEY_CONTEXT)),
         // 칸 안 입력란의 Esc는 입력란이 받아 넘기고, 위·아래는 한 줄 입력란이 처리하지 않아 표가 받는다. 여기서 먼저
@@ -4072,6 +4082,12 @@ fn with_table_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
         }))
         .on_action(cx.listener(|this, _: &AddRow, window, cx| {
             this.add_row_requested(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &DuplicateRows, window, cx| {
+            this.duplicate_requested(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &PasteCells, window, cx| {
+            this.paste_requested(window, cx);
         }))
         .on_action(cx.listener(|this, _: &RevertEdits, window, cx| this.revert_edits(window, cx)))
         .on_action(cx.listener(|this, _: &CancelCellEdit, window, cx| {

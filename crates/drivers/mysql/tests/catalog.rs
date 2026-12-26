@@ -7,9 +7,9 @@ mod common;
 use common::NetConfig as _;
 
 use dadb_core::{
-    ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget, GroupParent,
-    IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, QueryError,
-    RelationInfo, RelationKind, RoutineKind, SqlDialect, TriggerEvent, TriggerTiming,
+    ColumnFill, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
+    GroupParent, IndexKey, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
+    QueryError, RelationInfo, RelationKind, RoutineKind, SqlDialect, TriggerEvent, TriggerTiming,
     statements_to_run,
 };
 
@@ -43,6 +43,7 @@ fn column(name: &str, type_name: &str, nullability: Nullability, key: ColumnKey)
         type_name: type_name.into(),
         nullability,
         key,
+        fill: ColumnFill::Client,
     }
 }
 
@@ -119,10 +120,46 @@ async fn checks(server: Server) {
     assert_eq!(conn.relations("nope").await.expect("읽어야 한다"), []);
     assert_eq!(conn.columns("test", "nope").await.expect("읽어야 한다"), []);
 
+    server_filled_columns_are_told_apart(conn).await;
     names_survive_quoting(conn).await;
     search_path_follows_database(&running, conn).await;
     stored_program_is_created_through_split(conn).await;
     objects_are_listed(server, conn).await;
+}
+
+/// 서버가 값을 정하는 열(#157)은 자동 번호와 생성 열이다. 식으로 된 기본값(`DEFAULT_GENERATED`)이 있는 열은 값을 줄 수
+/// 있다. 테이블은 다시 지운다.
+async fn server_filled_columns_are_told_apart(conn: &mut dyn Connection) {
+    use ColumnFill::{Client, Server};
+    setup(
+        conn,
+        &["CREATE TABLE filled (id INT AUTO_INCREMENT PRIMARY KEY, \
+             made TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
+             code VARCHAR(40) DEFAULT (UUID()), \
+             plain INT, \
+             twice INT GENERATED ALWAYS AS (plain * 2) VIRTUAL, \
+             thrice INT GENERATED ALWAYS AS (plain * 3) STORED)"],
+    )
+    .await;
+
+    let columns = conn
+        .columns("test", "filled")
+        .await
+        .expect("열을 읽어야 한다");
+
+    let fills: Vec<_> = columns.iter().map(|c| (&*c.name, c.fill)).collect();
+    assert_eq!(
+        fills,
+        [
+            ("id", Server),
+            ("made", Client),
+            ("code", Client),
+            ("plain", Client),
+            ("twice", Server),
+            ("thrice", Server),
+        ]
+    );
+    setup(conn, &["DROP TABLE filled"]).await;
 }
 
 /// 한글, 따옴표, 백슬래시, 대소문자만 다른 이름도 그 관계만 찾는다(이름은 16진 리터럴로 넣는다).

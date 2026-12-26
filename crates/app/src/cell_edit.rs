@@ -28,6 +28,10 @@ pub const NEW_ROW_EDITOR_LABEL: Text = Text::new("새 행 값 편집", "Edit new
 pub const DEFAULT_CELL_TEXT: Text = Text::new("기본값", "Default");
 /// 새 행을 더하는 단추와 메뉴 항목의 이름(#104).
 pub const ADD_ROW_LABEL: Text = Text::new("행 추가", "Add row");
+/// 고른 행을 복제하는 메뉴 항목의 이름(#157).
+pub const DUPLICATE_ROW_LABEL: Text = Text::new("행 복제", "Duplicate row");
+/// 클립보드의 표를 붙여넣는 메뉴 항목의 이름(#157).
+pub const PASTE_LABEL: Text = Text::new("붙여넣기", "Paste");
 
 /// 결과 열마다 변경을 쌓을 열 번호. 고칠 수 없는 열(테이블 열이 아님)은 `None`이고, 같은 테이블 열이 여럿이면 앞 열
 /// 번호다.
@@ -270,6 +274,14 @@ pub enum NewCell<'a> {
     Default,
 }
 
+/// 고쳐도 바뀌지 않는 값인지. `NaN`은 자기 자신과 `==`가 아니지만 같은 값으로 본다.
+fn same_value(value: &Value, original: &Value) -> bool {
+    match (value, original) {
+        (Value::Float(value), Value::Float(original)) if value.is_nan() => original.is_nan(),
+        _ => value == original,
+    }
+}
+
 /// 저장하지 않은 변경.
 #[derive(Debug, Default, Clone)]
 pub struct EditBuffer {
@@ -320,18 +332,28 @@ impl EditBuffer {
     /// `rows`를 더 건드려도(바꾸거나 지울 표시) 건수가 [`SAVE_LIMIT`] 안인지. 이미 변경이 있는 행은 건수를 늘리지
     /// 않는다.
     pub fn fits(&self, rows: impl IntoIterator<Item = usize>) -> bool {
+        self.fits_with_new(rows, 0)
+    }
+
+    /// [`Self::fits`]와 같고, 새 행 `new_rows`개를 더할 것까지 센다(#157).
+    pub fn fits_with_new(&self, rows: impl IntoIterator<Item = usize>, new_rows: usize) -> bool {
         let added = rows
             .into_iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|row| !self.cells.contains_key(row) && !self.deleted.contains(row))
             .count();
-        self.count() + added <= SAVE_LIMIT
+        self.count() + added + new_rows <= SAVE_LIMIT
     }
 
     /// `row`행 `col`칸의 새 값. 바꾸지 않았으면 `None`. 지울 행이어도 값은 그대로 보인다.
     pub fn cell(&self, row: usize, col: usize, columns: &EditColumns) -> Option<&Value> {
         self.cells.get(&row)?.get(&columns.canonical(col)?)
+    }
+
+    /// `row`행에 바꾼 칸이 있는지.
+    pub fn has_cells(&self, row: usize) -> bool {
+        self.cells.contains_key(&row)
     }
 
     pub fn is_deleted(&self, row: usize) -> bool {
@@ -343,7 +365,7 @@ impl EditBuffer {
         self.revision
     }
 
-    /// `row`행 `col`칸을 `value`로 바꾼다. 원래 값과 같으면(`==`) 변경에서 뺀다. 고칠 수 없는 열이면 `false`.
+    /// `row`행 `col`칸을 `value`로 바꾼다. 원래 값과 같으면([`same_value`]) 변경에서 뺀다. 고칠 수 없는 열이면 `false`.
     pub fn set(
         &mut self,
         (row, col): (usize, usize),
@@ -355,7 +377,7 @@ impl EditBuffer {
             return false;
         };
         self.revision += 1;
-        if value == *original {
+        if same_value(&value, original) {
             self.revert_canonical(row, col);
         } else {
             self.cells.entry(row).or_default().insert(col, value);
@@ -414,6 +436,18 @@ impl EditBuffer {
         self.revision += 1;
         self.new_rows.push(BTreeMap::new());
         Some(self.new_rows.len() - 1)
+    }
+
+    /// 값을 채운 새 행들(쌓는 열 → 값)을 끝에 더하고 첫 번호를 돌려준다(#157). 건수가 [`SAVE_LIMIT`]을 넘으면 하나도 더하지
+    /// 않고 `None`.
+    pub fn add_filled(&mut self, rows: Vec<BTreeMap<usize, Value>>) -> Option<usize> {
+        if self.count() + rows.len() > SAVE_LIMIT {
+            return None;
+        }
+        self.revision += 1;
+        let first = self.new_rows.len();
+        self.new_rows.extend(rows);
+        Some(first)
     }
 
     /// `ix`번째 새 행 `col`칸. 새 행이 없거나 고칠 수 없는 열이면 `None`.

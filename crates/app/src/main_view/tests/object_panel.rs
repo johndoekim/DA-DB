@@ -7,9 +7,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use dadb_core::{
-    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap, DdlTarget,
-    IdentityKind, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
-    RelationDetails, RelationKind, RelationSizes,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap,
+    DdlTarget, IdentityKind, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
+    ObjectScope, RelationDetails, RelationKind, RelationSizes,
 };
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -77,6 +77,7 @@ fn panel_catalog() -> FakeCatalog {
             type_name: "int8".into(),
             nullability: Nullability::NotNull,
             key,
+            fill: ColumnFill::Client,
         },
         source,
         comment: comment.map(Into::into),

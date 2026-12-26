@@ -1,7 +1,7 @@
 use super::{AutoKey, EditRelation, EditTarget, NotEditable, edit_relation, edit_target, row_keys};
 use crate::catalog::{
-    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, ForeignTarget, IdentityKind,
-    IndexKey, Nullability, ObjectDetail, ObjectInfo,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, ForeignTarget,
+    IdentityKind, IndexKey, Nullability, ObjectDetail, ObjectInfo,
 };
 use crate::result::OriginName;
 use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
@@ -40,6 +40,7 @@ fn column(name: &str, nullability: Nullability, key: ColumnKey) -> ColumnMeta {
         type_name: "int".into(),
         nullability,
         key,
+        fill: ColumnFill::Client,
     }
 }
 
@@ -307,6 +308,7 @@ fn target_uses_the_first_key_found_in_the_result() {
                 Some("name".into())
             ]
             .into(),
+            fills: [ColumnFill::Client; 4].into(),
             key: [2].into(),
             auto_key: AutoKey::Unknown,
         })
@@ -438,4 +440,31 @@ fn column_sources_mark_only_single_auto_key() {
     let composite = target(&["name", "id"], &["id", "name"])
         .with_column_sources(&[detail("id", auto), detail("name", None)], MySql);
     assert_eq!(composite.auto_key, AutoKey::Unknown);
+}
+
+/// 행을 복제할 때 옮기는 열(#157). 서버가 값을 정하는 열과 한 열로 된 키, 테이블 열이 아닌 식은 옮기지 않는다.
+#[test]
+fn duplicates_skip_server_columns_and_single_key() {
+    let mut origins = app_t(&["id", "name", "stamp"]);
+    origins.push(None);
+    let columns = |stamp| {
+        let mut columns = ["id", "name", "STAMP"]
+            .map(|name| column(name, Nullability::Nullable, ColumnKey::Plain));
+        columns[2].fill = stamp;
+        columns
+    };
+    let copied = |key: &[&str], stamp| {
+        let target = edit_target(relation("app", "t"), &origins, &[names(key)], MySql)
+            .expect("고칠 수 있다")
+            .with_fills(&columns(stamp), MySql);
+        (0..5)
+            .filter(|&col| target.duplicates(col))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(copied(&["id"], ColumnFill::Client), [1, 2]);
+    // MySQL 방언은 열 이름의 대소문자를 가리지 않는다.
+    assert_eq!(copied(&["id"], ColumnFill::Server), [1]);
+    // 여러 열로 된 키는 옮긴다. 대개 그 가운데 하나만 바꾼다.
+    assert_eq!(copied(&["id", "name"], ColumnFill::Client), [0, 1, 2]);
 }

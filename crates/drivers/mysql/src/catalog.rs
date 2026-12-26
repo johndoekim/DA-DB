@@ -10,10 +10,10 @@
 use std::fmt::Write as _;
 
 use dadb_core::{
-    ChunkLimit, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution, ForeignTarget,
-    GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-    ObjectScope, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo, TriggerEvent,
-    TriggerTiming, Value, sort_objects, tr,
+    ChunkLimit, ColumnFill, ColumnKey, ColumnMeta, Connection, ConstraintKind, Execution,
+    ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup,
+    ObjectInfo, ObjectScope, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
+    TriggerEvent, TriggerTiming, Value, sort_objects, tr,
 };
 
 use crate::connection::MySqlConnection;
@@ -54,7 +54,8 @@ fn relations_sql(schema: &str) -> String {
 
 fn columns_sql(schema: &str, relation: &str) -> String {
     format!(
-        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY FROM information_schema.COLUMNS \
+        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, EXTRA \
+         FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
         name_literal(schema),
         name_literal(relation)
@@ -140,12 +141,15 @@ pub(crate) async fn columns(
     Ok(text_rows(conn, &columns_sql(schema, relation))
         .await?
         .iter()
-        .filter_map(|row| column_meta(row))
+        .filter_map(|row| column_meta(row, cell(row, 4).unwrap_or_default()))
         .collect())
 }
 
 /// `COLUMN_NAME`, `COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_KEY`로 시작하는 줄의 열 정보. 관계 정보(`ddl.rs`)도 쓴다.
-pub(crate) fn column_meta(row: &[Option<Box<str>>]) -> Option<ColumnMeta> {
+///
+/// `extra`는 `EXTRA` 칸이다. 식으로 된 기본값의 `DEFAULT_GENERATED`는 값을 줄 수 있는 열이라 계산하는 열이 아니다.
+pub(crate) fn column_meta(row: &[Option<Box<str>>], extra: &str) -> Option<ColumnMeta> {
+    let extra = extra.to_ascii_lowercase();
     Some(ColumnMeta {
         name: cell(row, 0)?.into(),
         type_name: cell(row, 1).unwrap_or_default().into(),
@@ -159,6 +163,16 @@ pub(crate) fn column_meta(row: &[Option<Box<str>>]) -> Option<ColumnMeta> {
         } else {
             ColumnKey::Plain
         },
+        fill: ColumnFill::from_server(
+            [
+                "auto_increment",
+                "virtual generated",
+                "stored generated",
+                "persistent generated",
+            ]
+            .iter()
+            .any(|word| extra.contains(word)),
+        ),
     })
 }
 

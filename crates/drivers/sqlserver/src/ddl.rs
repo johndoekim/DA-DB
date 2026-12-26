@@ -13,9 +13,9 @@
 //!   번호를 붙인 프로시저(`p;2`)의 둘째부터
 
 use dadb_core::{
-    ColumnDetail, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget, IdentityKind,
-    Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails, RelationSizes, SqlDialect,
-    Text, rename_module, tr, tr_format,
+    ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, Ddl, DdlGap, DdlTarget,
+    IdentityKind, Nullability, ObjectGroup, ObjectScope, QueryError, RelationDetails,
+    RelationSizes, SqlDialect, Text, rename_module, tr, tr_format,
 };
 
 use crate::catalog::{
@@ -642,6 +642,17 @@ fn column_detail(row: ColumnRow) -> ColumnDetail {
         default,
         ..
     } = row.column;
+    let source = match value {
+        ColumnValue::Computed {
+            expression,
+            persisted,
+        } => Some(ColumnSource::Generated {
+            expression,
+            stored: persisted,
+        }),
+        ColumnValue::Identity { .. } => Some(ColumnSource::Identity(IdentityKind::AutoIncrement)),
+        ColumnValue::Plain => default.map(|default| ColumnSource::Default(default.definition)),
+    };
     ColumnDetail {
         meta: ColumnMeta {
             name,
@@ -656,20 +667,11 @@ fn column_detail(row: ColumnRow) -> ColumnDetail {
             } else {
                 ColumnKey::Plain
             },
+            fill: source
+                .as_ref()
+                .map_or(ColumnFill::Client, ColumnSource::fill),
         },
-        source: match value {
-            ColumnValue::Computed {
-                expression,
-                persisted,
-            } => Some(ColumnSource::Generated {
-                expression,
-                stored: persisted,
-            }),
-            ColumnValue::Identity { .. } => {
-                Some(ColumnSource::Identity(IdentityKind::AutoIncrement))
-            }
-            ColumnValue::Plain => default.map(|default| ColumnSource::Default(default.definition)),
-        },
+        source,
         comment: row.comment,
     }
 }

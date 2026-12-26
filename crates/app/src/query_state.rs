@@ -1844,6 +1844,49 @@ pub const EDIT_FETCHING_TEXT: Text = Text::new(
     "받는 중인 행을 다 받은 뒤 행을 추가하세요",
     "Add a row after the rows being fetched arrive",
 );
+/// 복제할 행을 고르지 않았다(#157).
+pub const DUPLICATE_PICK_TEXT: Text =
+    Text::new("복제할 행을 선택하세요", "Select a row to duplicate");
+/// 붙여넣을 자리를 고르지 않았다(#157).
+pub const PASTE_PICK_TEXT: Text =
+    Text::new("붙여넣을 셀을 선택하세요", "Select the cell to paste into");
+/// 클립보드에 글이 없다(#157).
+pub const PASTE_NOTHING_TEXT: Text = Text::new(
+    "클립보드에 붙여넣을 텍스트가 없습니다",
+    "There is no text on the clipboard to paste",
+);
+/// 붙여넣을 표의 열이 고른 자리부터 남은 열보다 많다(#157).
+pub const PASTE_COLUMNS_TEXT: Text = Text::new(
+    "복사한 열이 선택한 셀부터 남은 열보다 많아 붙여넣지 않았습니다",
+    "Nothing was pasted because the copied cells have more columns than are left from the \
+     selected cell",
+);
+/// 받은 행에서 시작해 붙여넣을 행이 모자란다(#157). 새 행으로 넘치게 하면 아직 받지 않은 행을 겹쳐 넣을 수 있다.
+pub const PASTE_ROWS_TEXT: Text = Text::new(
+    "복사한 행이 선택한 셀부터 남은 행보다 많아 붙여넣지 않았습니다. 새 행으로 넣으려면 행을 추가한 뒤 그 행에 \
+     붙여넣으세요",
+    "Nothing was pasted because the copied cells have more rows than are left from the selected \
+     cell. To insert new rows, add a row and paste into it",
+);
+
+/// 셀 `cells`개에 붙여넣었다(#157).
+pub fn pasted_text(cells: usize) -> String {
+    let (count, cells_en) = (with_commas(cells), plural(cells, "cell", "cells"));
+    tr_format!(
+        "셀 {count}개에 붙여넣었습니다",
+        "Pasted into {count} {cells_en}"
+    )
+}
+
+/// 복제하면서 값을 옮기지 못해 기본값으로 둔 칸이 `cells`개다(#157).
+pub fn not_duplicated_text(cells: usize) -> String {
+    let (count, cells_en) = (with_commas(cells), plural(cells, "cell was", "cells were"));
+    tr_format!(
+        "값을 표시하지 못하는 셀 {count}개는 기본값으로 두었습니다",
+        "{count} {cells_en} left at the default because the value cannot be shown"
+    )
+}
+
 /// 정렬·거르기 작업 중에 저장하려 했다. 저장 전 행으로 만든 순서가 반영한 뒤에 걸리면 다른 행이 보인다.
 pub const EDIT_SORTING_TEXT: Text = Text::new(
     "정렬·필터가 끝난 뒤 저장하세요",

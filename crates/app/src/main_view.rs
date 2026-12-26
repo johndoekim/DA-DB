@@ -4794,6 +4794,7 @@ mod tests {
     mod edit_save;
     mod export;
     mod file;
+    mod fill;
     mod filter;
     mod first_use;
     mod focus_return;

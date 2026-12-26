@@ -9,10 +9,10 @@
 //! 가서 깨진다(#68).
 
 use dadb_core::{
-    BoxError, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind, ForeignTarget,
-    GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-    ObjectScope, OriginName, QueryError, RelationInfo, RelationKind, RoutineKind, SchemaInfo,
-    TriggerEvent, TriggerTiming, tr_format,
+    BoxError, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, ConstraintKind,
+    ForeignTarget, GroupParent, IndexKey, NameScope, Nullability, ObjectDetail, ObjectGroup,
+    ObjectInfo, ObjectScope, OriginName, QueryError, RelationInfo, RelationKind, RoutineKind,
+    SchemaInfo, TriggerEvent, TriggerTiming, tr_format,
 };
 use tokio_postgres::Client;
 use tokio_postgres::types::{ToSql, Type};
@@ -37,10 +37,15 @@ const RELATIONS_SQL: &str = "SELECT c.relname::text, c.relkind \
 ///
 /// 기본 키 열은 제약의 열(`conkey`)로 본다. 인덱스의 열(`indkey`)에는 `INCLUDE` 열도 들어, 키가 아닌 열까지 기본 키로
 /// 보였다(#70 최종 검토).
+///
+/// 마지막 칸은 서버가 값을 정하는 열인지다(#157). 생성 열(`attgenerated`)은 12부터라, 옛 서버에서도 트리가 열리게 열 이름을
+/// 바로 쓰지 않고 행을 JSON으로 바꿔 읽는다.
 const COLUMNS_SQL: &str = "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), \
             a.attnotnull, \
             EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
-                    WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey)) \
+                    WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey)), \
+            a.attidentity <> '' \
+              OR COALESCE(pg_catalog.to_jsonb(a) ->> 'attgenerated', '') <> '' \
      FROM pg_catalog.pg_attribute a \
      JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -131,6 +136,7 @@ pub(crate) async fn columns(
             let type_name: String = row.try_get(1).map_err(unexpected)?;
             let not_null: bool = row.try_get(2).map_err(unexpected)?;
             let primary: bool = row.try_get(3).map_err(unexpected)?;
+            let server: bool = row.try_get(4).map_err(unexpected)?;
             Ok(ColumnMeta {
                 name: name.into(),
                 type_name: type_name.into(),
@@ -144,6 +150,7 @@ pub(crate) async fn columns(
                 } else {
                     ColumnKey::Plain
                 },
+                fill: ColumnFill::from_server(server),
             })
         })
         .collect()

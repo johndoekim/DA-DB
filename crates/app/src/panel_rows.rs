@@ -1131,6 +1131,7 @@ mod tests {
                 type_name: "int8".into(),
                 nullability: Nullability::NotNull,
                 key: ColumnKey::Primary,
+                fill: dadb_core::ColumnFill::Client,
             }])),
         });
         let column = tree.children(Parent::Node(users))[0];
@@ -1990,6 +1991,7 @@ mod tests {
                             type_name: "int4".into(),
                             nullability: Nullability::Nullable,
                             key: ColumnKey::Plain,
+                            fill: dadb_core::ColumnFill::Client,
                         })
                         .collect(),
                 )),
