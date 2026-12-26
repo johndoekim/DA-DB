@@ -234,6 +234,15 @@ impl SqlCompletion {
         });
     }
 
+    /// 지금 연결의 방언. 연결이 없으면 `None`이다.
+    pub fn dialect(&self, cx: &App) -> Option<SqlDialect> {
+        let state = self.state.borrow();
+        state
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.read(cx).dialect())
+    }
+
     /// 트리 연결을 쓸 수 있으면(열렸거나 맺는 중) 그 트리의 이름으로, 아니면 키워드만으로 후보를 만든다. 커서의
     /// 문장만 나누도록 지난 글과의 같은 앞부분으로 검사점을 맞춘다.
     fn suggest_with(

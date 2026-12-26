@@ -25,7 +25,7 @@ fn newer_settings(rest: &str) -> String {
 }
 
 /// 설정 폴더에 `settings.toml`을 `text`로 둔 채 창을 열고, 설정을 읽을 때까지 기다린다.
-fn open_with_settings(
+pub(super) fn open_with_settings(
     cx: &mut TestAppContext,
     text: &str,
 ) -> (AnyWindowHandle, Entity<MainView>, Fixture) {

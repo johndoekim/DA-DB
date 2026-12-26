@@ -20,7 +20,7 @@ use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::resizable::{
     ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
 };
@@ -69,6 +69,7 @@ use crate::live::{
     ConnectLabel, ConnectPlan, LastRun, LiveConnection, LiveKey, RerunExportRequested, RunOrigin,
     SaveCommand, ServerRunRequested, SessionSettings, TransactionCommand, connect_plan, tab_counts,
 };
+use crate::note::{note, push_note};
 use crate::object_panel::{
     InspectRequest, OBJECT_PANEL_MAX_WIDTH, OBJECT_PANEL_MIN_WIDTH, OBJECT_PANEL_WIDTH,
     ObjectPanel, ObjectPanelEvent,
@@ -4793,24 +4794,6 @@ fn connect_event(
     }
 }
 
-/// 창 오른쪽 위에 글 한 줄의 알림을 띄운다. `id`는 테스트가 글을 찾는 이름이다.
-fn push_note(
-    kind: NotificationType,
-    id: &'static str,
-    text: String,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.push_notification(note(kind, id, text.into()), cx);
-}
-
-/// 글 한 줄의 알림. `id`는 테스트가 글을 찾는 이름이다.
-fn note(kind: NotificationType, id: &'static str, text: SharedString) -> Notification {
-    Notification::new()
-        .with_type(kind)
-        .content(move |_, _, _| Label::new(text.clone()).id(id).text_sm().into_any_element())
-}
-
 /// 복제할 때 옮기지 못한 비밀값의 알림 글(#85). 종류만 쓰고 값은 쓰지 않는다.
 fn missed_secrets_text(missed: &[SecretKind]) -> String {
     let labels: Vec<&str> = missed.iter().map(|kind| kind.label()).collect();
@@ -4909,6 +4892,7 @@ mod tests {
     mod first_use;
     mod focus_return;
     mod folders;
+    mod format;
     mod history;
     mod import;
     mod jump;

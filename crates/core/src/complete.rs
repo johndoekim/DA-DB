@@ -71,10 +71,16 @@ impl KeywordCaseMode {
     /// 맥락이 정한 대소문자(`auto`)에 이 설정을 적용한다.
     #[must_use]
     pub fn resolve(self, auto: KeywordCase) -> KeywordCase {
+        self.fixed().unwrap_or(auto)
+    }
+
+    /// 맥락과 상관없이 정해진 대소문자. SQL 정리(#162)는 정해졌을 때만 바꾼다.
+    #[must_use]
+    pub fn fixed(self) -> Option<KeywordCase> {
         match self {
-            Self::Auto => auto,
-            Self::Upper => KeywordCase::Upper,
-            Self::Lower => KeywordCase::Lower,
+            Self::Auto => None,
+            Self::Upper => Some(KeywordCase::Upper),
+            Self::Lower => Some(KeywordCase::Lower),
         }
     }
 }

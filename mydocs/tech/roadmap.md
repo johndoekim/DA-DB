@@ -152,7 +152,7 @@ last_verified: 2026-12-24
 - [#159](https://github.com/johndoekim/DA-DB/issues/159) 서버에서 필터(끝)
 - [#160](https://github.com/johndoekim/DA-DB/issues/160) 고른 셀의 합계·평균과 전체 행 수(끝)
 - [#161](https://github.com/johndoekim/DA-DB/issues/161) 한 연결에서 여러 DB 보기(끝)
-- [#162](https://github.com/johndoekim/DA-DB/issues/162) SQL 포맷
+- [#162](https://github.com/johndoekim/DA-DB/issues/162) SQL 포맷(끝)
 - [#163](https://github.com/johndoekim/DA-DB/issues/163) 실행 계획 보기
 - [#164](https://github.com/johndoekim/DA-DB/issues/164) SQL 만들기(INSERT, UPDATE, DELETE, DDL)
 - [#165](https://github.com/johndoekim/DA-DB/issues/165) 변수와 매개변수

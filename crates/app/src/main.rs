@@ -39,6 +39,7 @@ mod linked_rows;
 mod live;
 mod local_zone;
 mod main_view;
+mod note;
 mod object_panel;
 mod panel_layout;
 mod panel_rows;
