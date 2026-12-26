@@ -4,6 +4,7 @@
 
 #![warn(missing_docs)]
 
+mod backup;
 mod catalog;
 mod comment;
 mod complete;
@@ -34,6 +35,12 @@ mod transaction;
 mod tunnel;
 mod value;
 
+pub use backup::{
+    BACKUP_FILE, BackupCaution, BackupContent, BackupFormat, BackupOption, BackupScope,
+    BackupTools, BackupUnit, ProductVersion, ToolCommand, ToolEndpoint, ToolFit, ToolInput,
+    ToolJob, ToolOutcome, ToolRefusal, ToolTask, ToolText, best_tool, leading_version,
+    looks_like_text, tool_fit,
+};
 pub use catalog::{
     ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource, ConstraintKind, Ddl, DdlGap,
     DdlTarget, ForeignTarget, GroupLevel, GroupParent, IdentityKind, IndexKey, NameScope,

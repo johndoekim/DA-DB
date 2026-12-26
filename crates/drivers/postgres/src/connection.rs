@@ -8,10 +8,10 @@ use dadb_core::{
     BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
     FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
-    OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text, TransactionStatus,
-    TransactionWatch, Transport, begins_implicitly, client_copy, is_commit, is_undoable_read, tr,
-    tr_format,
+    OriginName, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SqlDialect, Text,
+    TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy, is_commit,
+    is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -56,17 +56,19 @@ pub(crate) struct PgConnection {
     messages: Arc<MessageLog>,
     /// 연결한 DB의 이름(#161). PostgreSQL 연결의 DB는 바뀌지 않는다.
     database: Arc<DatabaseWatch>,
+    /// 서버가 인사하며 알린 버전(#171).
+    server: Option<ProductVersion>,
 }
 
 impl PgConnection {
-    /// 연결 설정에서는 커밋 방식과 DB 이름을 받는다.
+    /// 연결마다 커밋 방식, DB 이름, 서버 버전을 받는다.
     pub(crate) fn new(
         client: Client,
         tls: MakeRustlsConnect,
         transport: Transport,
         target: CancelTarget,
         ready: Arc<ReadyLog>,
-        (commit, database): (CommitMode, &str),
+        (commit, database, server): (CommitMode, &str, Option<ProductVersion>),
         heard: Arc<Heard>,
     ) -> Self {
         let messages = Arc::clone(heard.messages());
@@ -86,6 +88,7 @@ impl PgConnection {
             commit,
             messages,
             database: Arc::new(DatabaseWatch::new(database)),
+            server,
         }
     }
 
@@ -312,6 +315,10 @@ pub(crate) fn note_read_error(err: &QueryError, ready: &ReadyLog) {
 impl Connection for PgConnection {
     fn transport(&self) -> Transport {
         self.transport
+    }
+
+    fn server_version(&self) -> Option<ProductVersion> {
+        self.server
     }
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {

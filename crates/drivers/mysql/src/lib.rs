@@ -6,6 +6,7 @@
 //! TLS는 PostgreSQL 드라이버와 같은 설정(`dadb-driver-net`)이다.
 
 mod auth;
+mod backup;
 mod cancel;
 mod capabilities;
 mod catalog;
@@ -28,12 +29,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults, QueryError,
-    SqlDialect, Target, TargetForm, Value, tr,
+    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults,
+    QueryError, SqlDialect, Target, TargetForm, Value, tr,
 };
 
 pub use cancel::CANCEL_TIMEOUT;
 
+use crate::backup::MySqlTools;
 use crate::cancel::MySqlCancelHandle;
 use crate::connection::MySqlConnection;
 use crate::error::unreachable;
@@ -84,6 +86,10 @@ impl Driver for MySqlDriver {
     /// `KILL QUERY`는 그 문장만 멈추고 트랜잭션과 앞의 변경을 남긴다.
     fn cancel_keeps_transaction(&self, _sql: &str) -> bool {
         true
+    }
+
+    fn backup_tools(&self) -> Option<&dyn BackupTools> {
+        Some(&MySqlTools)
     }
 
     async fn connect(
