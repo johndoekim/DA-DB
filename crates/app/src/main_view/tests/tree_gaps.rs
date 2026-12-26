@@ -127,7 +127,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
     );
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", public as usize)),
-        ["이름 복사", "데이터 찾기…", "새로고침"]
+        ["이름 복사", "데이터 찾기…", "테이블 만들기…", "새로고침"]
     );
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", orders as usize)),
@@ -141,6 +141,9 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
             "정보 보기",
             "DDL 보기",
             "데이터 찾기…",
+            "구조 바꾸기…",
+            "이름 바꾸기…",
+            "삭제…",
             "새로고침"
         ]
     );

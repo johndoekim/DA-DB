@@ -124,6 +124,8 @@ pub enum RunEnd {
     EditsSaved,
     /// 파일을 가져왔거나 다른 DB의 행을 넣었다(#169, #170).
     FileImported,
+    /// 구조를 바꿨다(#172).
+    Altered,
     /// 다른 DB로 넘길 행을 다 읽었거나, 받는 쪽이 먼저 끝나 그만뒀다(#170).
     ReadOut,
 }
@@ -155,6 +157,7 @@ impl RunEnd {
             Self::EditsSaved => "edits-saved",
             Self::FileImported => "file-imported",
             Self::ReadOut => "read-out",
+            Self::Altered => "altered",
         }
     }
 }

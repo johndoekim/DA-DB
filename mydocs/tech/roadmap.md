@@ -162,7 +162,7 @@ last_verified: 2026-12-24
 - [#169](https://github.com/johndoekim/DA-DB/issues/169) CSV 가져오기(끝)
 - [#170](https://github.com/johndoekim/DA-DB/issues/170) DB 간 데이터 복사(끝)
 - [#171](https://github.com/johndoekim/DA-DB/issues/171) 백업과 복원(끝)
-- [#172](https://github.com/johndoekim/DA-DB/issues/172) 화면에서 테이블 만들기와 고치기
+- [#172](https://github.com/johndoekim/DA-DB/issues/172) 화면에서 테이블 만들기와 고치기(끝)
 - [#173](https://github.com/johndoekim/DA-DB/issues/173) ER 다이어그램 보기
 - [#174](https://github.com/johndoekim/DA-DB/issues/174) DB 구조 비교
 - [#175](https://github.com/johndoekim/DA-DB/issues/175) 세션과 락 관리

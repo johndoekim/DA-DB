@@ -10,8 +10,8 @@ use std::sync::Arc;
 use dadb_config::ConnectionTag;
 use dadb_core::{
     ColumnInfo, ColumnKind, CopyColumns, CopyField, CopyFit, EmptyFields, IdentityValues,
-    ImportPlan, ImportTarget, RelationKind, SqlDialect, TargetColumn, TargetValue, Text,
-    copy_select, match_names,
+    ImportPlan, ImportTarget, SqlDialect, TargetColumn, TargetValue, Text, copy_select,
+    match_names,
 };
 use gpui_kit::{AnyElement, App, Context, Entity, SharedString, Subscription, Window};
 
@@ -20,6 +20,7 @@ use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::choice::{NameSelect, fill_names, name_select};
 use crate::inquiry::{Answer, InquiryError};
 use crate::live::LiveKey;
+use crate::server_names::{Names, holds_rows};
 use crate::transfer::{Asked, RowUnit, Stage, TransferForm};
 
 const NO_TREE_TEXT: Text = Text::new(
@@ -97,39 +98,6 @@ pub struct CopyRequest {
     pub plan: ImportPlan,
 }
 
-/// 고르는 상자 하나: 고를 이름들과 고른 것.
-struct Names {
-    list: Asked<Vec<Arc<str>>>,
-    chosen: Option<usize>,
-    select: Entity<NameSelect>,
-}
-
-impl Names {
-    fn chosen(&self) -> Option<&Arc<str>> {
-        self.list.ready()?.get(self.chosen?)
-    }
-
-    /// 비운다. 기다리던 조회는 거둔다.
-    fn clear(&mut self, window: &mut Window, cx: &mut App) {
-        self.list.withdraw(cx);
-        self.chosen = None;
-        fill_names(&self.select, [], None, window, cx);
-    }
-
-    fn fill(
-        &mut self,
-        names: Vec<Arc<str>>,
-        chosen: Option<usize>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let shown = names.iter().map(|name| SharedString::from(&**name));
-        fill_names(&self.select, shown, chosen, window, cx);
-        self.chosen = chosen;
-        self.list = Asked::Ready(names);
-    }
-}
-
 /// 복사 창의 내용.
 pub struct CopyForm {
     source: CopySource,
@@ -166,11 +134,6 @@ impl CopyForm {
         let (place_select, on_place) = name_select(Self::choose_place, window, cx);
         let (schema_select, on_schema) = name_select(Self::choose_schema, window, cx);
         let (relation_select, on_relation) = name_select(Self::choose_relation, window, cx);
-        let names = |select| Names {
-            list: Asked::Idle,
-            chosen: None,
-            select,
-        };
         let reads = match &source.what {
             CopyWhat::Table { schema, relation } => {
                 let load = LoadTarget::ReadColumns {
@@ -206,8 +169,8 @@ impl CopyForm {
             place: None,
             place_select,
             search_path: Vec::new(),
-            schemas: names(schema_select),
-            relations: names(relation_select),
+            schemas: Names::new(schema_select),
+            relations: Names::new(relation_select),
             target: Asked::Idle,
             fields: Vec::new(),
             stage: Stage::Setup,
@@ -340,7 +303,7 @@ impl CopyForm {
             Ok(Loaded::Relations(relations)) => {
                 let tables: Vec<Arc<str>> = relations
                     .iter()
-                    .filter(|relation| takes_rows(relation.kind))
+                    .filter(|relation| holds_rows(relation.kind))
                     .map(|relation| Arc::from(&*relation.name))
                     .collect();
                 let same = match &self.source.what {
@@ -579,14 +542,6 @@ impl TransferForm for CopyForm {
 
 fn failed<T>(error: &InquiryError) -> Asked<T> {
     Asked::Failed(error.text(str::to_owned, NO_TREE_TEXT).into())
-}
-
-/// 행을 넣을 수 있는 관계인지. 뷰는 넣을 수 있는 것과 없는 것이 섞여 있어 뺀다.
-fn takes_rows(kind: RelationKind) -> bool {
-    matches!(
-        kind,
-        RelationKind::Table | RelationKind::PartitionedTable | RelationKind::ForeignTable
-    )
 }
 
 /// 이름이 `name`인 것. 똑같은 이름이 없으면 대소문자만 다른 것을 찾고, 그런 것이 여럿이면 고르지 않는다.

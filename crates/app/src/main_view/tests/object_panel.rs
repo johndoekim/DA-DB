@@ -570,7 +570,7 @@ fn object_names_follow_name_scope(cx: &mut TestAppContext) {
 
     assert_eq!(
         menu_texts(cx, handle, ("tree-node", pkey as usize)),
-        ["이름 복사", "DDL 보기"]
+        ["이름 복사", "DDL 보기", "삭제…"]
     );
     click(cx, handle, ("tree-node", pkey as usize));
     press(cx, handle, "enter");

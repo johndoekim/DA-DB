@@ -10,6 +10,7 @@ use dadb_config::{ConnectionId, ConnectionProfile, ConnectionTag};
 use dadb_core::{ColumnInfo, PlanMode, ServerMatching, ServerView, Text, TransactionStatus};
 use gpui_kit::{Entity, SharedString, Task};
 
+use crate::alter_dialog::ShownAlter;
 use crate::catalog_model::CatalogModel;
 use crate::result_panel::RerunFile;
 use crate::run_text::RunText;
@@ -226,23 +227,34 @@ pub struct SaveCommand {
     pub first: String,
 }
 
-/// 행 옮기기(CSV 가져오기 #169, DB 간 복사 #170)를 세션에 보내고 답을 기다리는 중. 그동안 연결은 셀 편집을 저장할 때처럼
-/// 바쁘다.
+/// 행 옮기기(CSV 가져오기 #169, DB 간 복사 #170)나 구조 바꾸기(#172)를 세션에 보내고 답을 기다리는 중. 그동안 연결은 셀
+/// 편집을 저장할 때처럼 바쁘다.
 pub struct TransferCommand {
     pub run: RunId,
     pub role: TransferRole,
-    /// 값을 뺀 `INSERT` 문장이나 읽는 문장. 쓰기면 "잃는 작업"과 창 닫기에서 실행 중인 쓰기로 보인다.
+    /// 값을 뺀 `INSERT` 문장, 읽는 문장, 구조를 바꾸는 문장. 쓰기면 "잃는 작업"과 창 닫기에서 실행 중인 쓰기로 보인다.
     pub sql: String,
     /// 다른 일을 받지 않는 까닭.
     pub busy: Text,
 }
 
-/// 행을 옮기는 연결이 하는 일.
+/// 행을 옮기거나 구조를 바꾸는 연결이 하는 일.
 pub enum TransferRole {
     /// 행을 넣는다. 진행과 결과를 창에 보인다.
     Into(Rc<dyn ShownTransfer>),
     /// 넣을 행을 읽는다. 결과는 넣는 연결이 알린다.
     From,
+    /// 구조를 바꾼다(#172). 결과를 창에 보인다.
+    Alter(Rc<dyn ShownAlter>),
+}
+
+/// 트리가 이 앱이 바꾼 구조를 따라잡았는지(#172).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TreeState {
+    #[default]
+    Current,
+    /// 구조를 바꿨고 아직 다시 읽지 않았다. 트리는 다른 연결로 읽어, 커밋해야 바뀐 구조가 보인다.
+    Behind,
 }
 
 /// 열린 연결 하나. 연결 중이거나, 연결됐거나, 실패했거나 끊긴 연결이다(끊긴 연결도 탭이 계속 가리킨다).
@@ -268,8 +280,9 @@ pub struct LiveConnection {
     pub transaction_command: Option<TransactionCommand>,
     /// 답을 기다리는 셀 편집 저장(#71).
     pub saving: Option<SaveCommand>,
-    /// 답을 기다리는 행 옮기기(#169, #170).
+    /// 답을 기다리는 행 옮기기(#169, #170)나 구조 바꾸기(#172).
     pub transfer: Option<TransferCommand>,
+    pub tree: TreeState,
     /// 연결한 뒤 세션 설정을 바꾸는 문장을 실행했는지(#160).
     pub settings: SessionSettings,
 }
@@ -312,6 +325,7 @@ impl LiveConnection {
             transaction_command: None,
             saving: None,
             transfer: None,
+            tree: TreeState::Current,
             settings: SessionSettings::AsConnected,
         }
     }

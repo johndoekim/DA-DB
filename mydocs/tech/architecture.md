@@ -74,6 +74,7 @@ pub trait Connection: Send {
     async fn find_names(&mut self, query: NameQuery<'_>) -> Result<Vec<FoundName>, QueryError>;  // 이름에 이 글이 든 테이블, 열, 함수(#168)
     fn name_scope(&self, group: ObjectGroup) -> NameScope;                                 // 이름 범위: 스키마 안, 관계 안(#69)
     async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
+    async fn table_shape(&mut self, schema: &str, table: &str) -> Result<Option<TableShape>, QueryError>;  // 구조 바꾸기가 다시 적을 열(#172)
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
     async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
@@ -851,6 +852,18 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **되돌리기**: PostgreSQL은 한 트랜잭션으로 복원해 실패하거나 취소하면 모두 되돌린다. `실패한 문장을 건너뛰고 계속하기`를 켜면 되돌리지 않는다. MySQL은 서버가 테이블을 만들 때마다 커밋해 되돌릴 수 없다.
 - **진단 기록**에는 일의 종류, 결과, 걸린 시간만 남긴다. 명령줄, 파일 이름, 도구의 글은 화면에만 보인다.
 - **시험**: 드라이버의 `tests/backup.rs`가 컨테이너 안의 실제 도구로 백업하고 빈 DB에 복원해 견준다. 앱의 화면 시험은 시험 실행 파일을 가짜 도구로 쓴다. Windows의 실제 도구로는 `main_view/tests/backup/real_tools.rs`를 손으로 돌린다. 도구의 인자나 파일을 주는 길을 고쳤으면 꼭 돌린다.
+
+## 화면에서 테이블 만들기와 고치기
+
+트리 메뉴의 `테이블 만들기…`, `구조 바꾸기…`, `이름 바꾸기…`, `삭제…`가 SQL을 만들어 보이고, 단추를 눌러야 실행한다(#172). 검토한 안은 [Task #172 수행계획서](../plans/task_172.md) 3절에 있다.
+
+- **core `table_design`**(순수): 드라이버가 읽은 구조(`TableShape`)로 `TableDesign`을 만들고, 화면은 그 사본(`TableDraft`)을 고친다. `create_table_sql`과 `alter_table_sql`이 둘을 견줘 방언마다 문장을 만든다. 바꾸지 않은 열은 문장에 나오지 않는다. 사용자가 쓴 타입, 기본값, 조건은 토큰으로 나눠 보고, 괄호나 따옴표가 어긋나거나 `;`, 주석, 괄호 밖의 `,`가 있으면 거절한다. `supports`가 그 DB에서 할 수 있는 일을 알려 화면이 칸을 끈다.
+- **드라이버 `table_shape`**: 열을 서버에 다시 적을 수 있는 글로 준다. MySQL은 열 하나를 고치려면 정의 전체를 다시 적어야 해서 `SHOW CREATE TABLE`의 글을 나눠 쓴다(`shown_columns`). 앱이 모르는 속성도 그대로 옮긴다. 다시 적으면 잃는 것이 있는 열은 이름만 바꾸게 한다(`EditScope::NameOnly`).
+- **MySQL과 MariaDB의 이름 바꾸기는 다른 변경과 나눈다.** MariaDB(10.6, 11.8, 12.3)는 열의 타입과 테이블의 이름을 한 `ALTER TABLE`에서 바꾸면 그 테이블의 외래 키를 오류 없이 잃는다. MySQL은 외래 키에 든 열의 이름을, 테이블을 다시 만드는 변경과 함께 바꾸지 못한다. 합치지 않는다.
+- **실행**(`session/alter.rs`): 먼저 테이블의 구조를 다시 읽어 창을 열 때와 다르면 시작하지 않는다. DDL을 되돌릴 수 있는 DB는 한 트랜잭션으로 실행하고, 이미 열린 트랜잭션이면 저장점을 둔다. MySQL은 문장마다 저장되므로 열린 트랜잭션이 있으면 시작하지 않는다(서버가 그것을 커밋한다). 실패하면 남은 것(`AlterLeft`)을 알린다. MySQL에서는 엄격 모드를 켜고 실행해, 새 타입에 맞지 않는 값을 잘라 넣지 않고 실패하게 한다(`StrictMode`). 끝나면 설정을 되돌린다.
+- **창**: `alter_dialog`가 확인, 실행, 취소, 결과 알림을 맡는다. `object_dialog`(이름 바꾸기, 삭제)와 `table_dialog`(만들기, 구조 바꾸기)가 `AlterForm`으로 그 길을 쓴다. Enter로는 실행되지 않는다. 읽기 전용 연결에서는 메뉴가 꺼진다. 새 탭에 SQL만 열 수도 있다.
+- **트리**: 구조를 바꾸면 그 연결의 트리를 새로 읽는다. 트랜잭션에 남은 변경은 트리의 연결에 보이지 않으므로 그 트랜잭션이 끝난 뒤에 읽는다(`TreeState::Behind`).
+- **시험**: 드라이버의 `tests/table_design.rs`가 공통 본문(`crates/core/tests/common/table_design.rs`)을 실제 서버에서 돌린다. 문장이 실행되는지만 보지 않고, 다시 읽은 구조에 외래 키와 바꾸지 않은 속성이 남았는지 본다. 문장의 모양을 고쳤으면 꼭 돌린다.
 
 ## 실행 계획
 

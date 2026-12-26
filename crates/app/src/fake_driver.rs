@@ -879,8 +879,8 @@ impl FakeConnection {
 }
 
 /// 열 없는 결과를 돌려주는 쓰기 문장의 첫 단어.
-const WRITE_WORDS: [&str; 8] = [
-    "insert", "update", "delete", "drop", "truncate", "alter", "create", "set",
+const WRITE_WORDS: [&str; 9] = [
+    "insert", "update", "delete", "drop", "truncate", "alter", "create", "comment", "set",
 ];
 
 /// 트랜잭션을 여는 문장과 끝내는 문장의 첫 단어.

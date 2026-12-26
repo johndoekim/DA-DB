@@ -102,6 +102,10 @@ impl RunLog {
                 Ok(_) => self.ended(run, RunEnd::FileImported),
                 Err(error) => self.failed(run, ErrorKind::of_import(&error.failure)),
             }),
+            SessionEvent::Altered { result, .. } => Some(match result {
+                Ok(_) => self.ended(run, RunEnd::Altered),
+                Err(error) => self.failed(run, ErrorKind::of_alter(&error.failure)),
+            }),
             SessionEvent::ReadOut { result, .. } => Some(match result {
                 Ok(_) | Err(ReadOutError::Given { .. }) => self.ended(run, RunEnd::ReadOut),
                 Err(ReadOutError::Query(error)) => self.failed(run, ErrorKind::of_query(error)),
