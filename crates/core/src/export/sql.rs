@@ -117,6 +117,12 @@ pub(crate) fn write_literal(
         Value::Decimal(text) | Value::Text(text) | Value::Json(text) | Value::Other(text) => {
             write_text_literal(out, text, dialect, escapes);
         }
+        // 시점은 `TIMESTAMP` 열에만 넣는다(DB 간 복사, #170). 글자로 쓰면 서버가 세션의 시간대로 읽는다.
+        Value::TimestampTz(at) if dialect == SqlDialect::MySql => {
+            let micros = at.micros();
+            let (seconds, rest) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
+            let _ = write!(out, "FROM_UNIXTIME({seconds}.{rest:06})");
+        }
         Value::Timestamp(_) | Value::TimestampTz(_) if dialect == SqlDialect::SqlServer => {
             let start = out.len();
             value.write_plain(out, zone);

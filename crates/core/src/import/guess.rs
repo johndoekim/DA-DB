@@ -73,8 +73,17 @@ pub fn match_fields(
             .map(|index| (index < width).then_some(index))
             .collect();
     };
+    let names: Vec<&str> = (0..width)
+        .map(|index| header.field(index).map_or("", |field| field.text.trim()))
+        .collect();
+    match_names(&names, columns)
+}
+
+/// 받는 열(`columns`)마다 이을, 이름이 같은 보내는 열(`names`)의 번호. 보내는 열 하나는 한 열에만 잇는다.
+#[must_use]
+pub fn match_names(names: &[&str], columns: &[&str]) -> Vec<Option<usize>> {
     let mut matched = vec![None; columns.len()];
-    let mut used = vec![false; width];
+    let mut used = vec![false; names.len()];
     let same: [fn(&str, &str) -> bool; 3] = [
         |a, b| a == b,
         |a, b| a.to_lowercase() == b.to_lowercase(),
@@ -85,12 +94,10 @@ pub fn match_fields(
             if slot.is_some() {
                 continue;
             }
-            let found = (0..width).find(|&index| {
-                !used[index]
-                    && header
-                        .field(index)
-                        .is_some_and(|field| same(field.text.trim(), column))
-            });
+            let found = names
+                .iter()
+                .zip(&used)
+                .position(|(name, used)| !used && same(name, column));
             if let Some(index) = found {
                 used[index] = true;
                 *slot = Some(index);

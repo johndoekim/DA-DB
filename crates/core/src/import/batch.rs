@@ -3,10 +3,12 @@
 //! 여러 행을 한 문장으로 보내야 네트워크 왕복이 준다. 대신 서버는 어느 행이 틀렸는지 알려 주지 않으므로, 묶음은 행마다의
 //! 자리와 줄 번호를 들고 있다가 일부만 다시 쓸 수 있다([`ImportBatch::part`]).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use thiserror::Error;
 
+use super::convert::{CopyValueError, copy_value};
 use super::csv::{CsvField, CsvRecord, Quoting};
 use super::value::read_import_value;
 use crate::edit::EditValueError;
@@ -160,21 +162,24 @@ impl ImportPlan {
     }
 }
 
-/// 한 묶음의 최대 행 수.
-const fn batch_rows(dialect: SqlDialect) -> usize {
+/// 한 묶음의 최대 행 수. SQL Server의 `VALUES`에 쓸 수 있는 행 수이기도 하다.
+const BATCH_ROWS: usize = 1_000;
+/// SQL Server에 보내는 한 문장의 최대 값 수. 넘으면 서버가 문장을 준비하는 시간이 행마다 다섯 배쯤 는다(#170에서 쟀다).
+const SQL_SERVER_VALUES: usize = 1_000;
+
+/// 열이 `columns`개인 묶음의 최대 행 수.
+fn batch_rows(dialect: SqlDialect, columns: usize) -> usize {
     match dialect {
-        // `VALUES`에 1,000행까지 쓸 수 있다.
-        SqlDialect::SqlServer | SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => {
-            1_000
-        }
+        SqlDialect::SqlServer => (SQL_SERVER_VALUES / columns.max(1)).clamp(1, BATCH_ROWS),
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => BATCH_ROWS,
     }
 }
 
-/// 줄 하나를 넣을 행으로 바꾸지 못했다.
+/// 줄이나 행 하나를 넣을 행으로 바꾸지 못했다.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{problem}")]
 pub struct RowError {
-    /// 파일의 줄(1부터).
+    /// 파일의 줄이나 결과의 행(1부터).
     pub line: u64,
     /// 까닭.
     pub problem: RowProblem,
@@ -203,6 +208,19 @@ pub enum RowProblem {
         text: Box<str>,
         /// 까닭.
         error: EditValueError,
+    },
+    /// 다른 DB에서 읽은 값을 이 열에 담을 수 없다(#170).
+    #[error("{}", tr_format!(
+        "{column} 열에 넣을 수 없는 값입니다: `{text}`. {error}",
+        "This value cannot go into column {column}: `{text}`. {error}"
+    ))]
+    Copy {
+        /// 테이블의 열.
+        column: Box<str>,
+        /// 화면에 보이는 값. 길면 자른다.
+        text: Box<str>,
+        /// 까닭.
+        error: CopyValueError,
     },
 }
 
@@ -258,7 +276,7 @@ impl ImportBatch {
         )
     }
 
-    /// `row`번째 행이 파일에서 시작한 줄.
+    /// `row`번째 행이 파일에서 시작한 줄. 다른 DB에서 읽은 행이면 결과의 몇 번째 행인지다.
     #[must_use]
     pub fn line(&self, row: usize) -> u64 {
         self.rows[row].line
@@ -286,7 +304,7 @@ impl ImportWriter {
     pub fn new(plan: ImportPlan) -> Self {
         let head = plan.insert_head();
         Self {
-            max_rows: batch_rows(plan.dialect),
+            max_rows: batch_rows(plan.dialect, plan.columns.len()),
             batch: empty_batch(&head),
             head,
             plan,
@@ -306,16 +324,63 @@ impl ImportWriter {
         if record.is_blank() && self.plan.width > 1 {
             return Ok(None);
         }
-        let fail = |problem| RowError {
-            line: record.line(),
-            problem,
-        };
         if record.width() != self.plan.width {
-            return Err(fail(RowProblem::Width {
-                expected: self.plan.width,
-                actual: record.width(),
-            }));
+            return Err(RowError {
+                line: record.line(),
+                problem: RowProblem::Width {
+                    expected: self.plan.width,
+                    actual: record.width(),
+                },
+            });
         }
+        self.push_row(record.line(), zone, |plan, column| {
+            let field = record.field(column.field).unwrap_or(CsvField {
+                text: "",
+                quoting: Quoting::Plain,
+            });
+            plan.value(field, column.kind, zone)
+                .map(Cow::Owned)
+                .map_err(|error| RowProblem::Value {
+                    column: column.name.clone(),
+                    text: shortened(field.text),
+                    error,
+                })
+        })
+    }
+
+    /// 다른 DB에서 읽은 행 하나를 더한다(#170). `number`는 결과의 몇 번째 행인지(1부터)이고, 열의 `field`는 그 결과의 열
+    /// 번호다. 묶음이 찼으면 그 묶음을 준다.
+    ///
+    /// # Errors
+    ///
+    /// 받는 열에 담을 수 없는 값이면 까닭. 그 행은 묶음에 들어가지 않는다.
+    pub fn push_values(
+        &mut self,
+        row: &[Value],
+        number: u64,
+        zone: &dyn UtcOffsetSource,
+    ) -> Result<Option<ImportBatch>, RowError> {
+        self.push_row(number, zone, |plan, column| {
+            let value = row.get(column.field).unwrap_or(&Value::Null);
+            copy_value(value, column.kind, plan.dialect, zone).map_err(|error| {
+                let mut text = String::new();
+                value.write_plain(&mut text, zone);
+                RowProblem::Copy {
+                    column: column.name.clone(),
+                    text: shortened(&text),
+                    error,
+                }
+            })
+        })
+    }
+
+    /// 열마다 `value`가 준 값으로 행 하나를 쓴다. 하나라도 실패하면 쓰던 것을 지운다.
+    fn push_row<'v>(
+        &mut self,
+        line: u64,
+        zone: &dyn UtcOffsetSource,
+        value: impl Fn(&ImportPlan, &ImportColumn) -> Result<Cow<'v, Value>, RowProblem>,
+    ) -> Result<Option<ImportBatch>, RowError> {
         let sql = &mut self.batch.sql;
         let before = sql.len();
         if !self.batch.rows.is_empty() {
@@ -324,11 +389,7 @@ impl ImportWriter {
         let start = sql.len();
         for (index, column) in self.plan.columns.iter().enumerate() {
             sql.push(if index == 0 { '(' } else { ',' });
-            let field = record.field(column.field).unwrap_or(CsvField {
-                text: "",
-                quoting: Quoting::Plain,
-            });
-            match self.plan.value(field, column.kind, zone) {
+            match value(&self.plan, column) {
                 Ok(value) => write_literal(
                     sql,
                     &value,
@@ -336,20 +397,16 @@ impl ImportWriter {
                     zone,
                     Escapes::ModeIndependent,
                 ),
-                Err(error) => {
+                Err(problem) => {
                     sql.truncate(before);
-                    return Err(fail(RowProblem::Value {
-                        column: column.name.clone(),
-                        text: shortened(field.text),
-                        error,
-                    }));
+                    return Err(RowError { line, problem });
                 }
             }
         }
         sql.push(')');
         self.batch.rows.push(BatchRow {
             at: start..sql.len(),
-            line: record.line(),
+            line,
         });
         let full = self.batch.rows.len() >= self.max_rows || self.batch.sql.len() >= BATCH_BYTES;
         Ok(full.then(|| std::mem::replace(&mut self.batch, empty_batch(&self.head))))
@@ -385,10 +442,11 @@ mod tests {
     };
     use crate::edit::EditValueError;
     use crate::export::CsvSeparator;
+    use crate::import::convert::CopyValueError;
     use crate::import::csv::csv_sample;
     use crate::result::ColumnKind;
     use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
-    use crate::value::FixedOffset;
+    use crate::value::{FixedOffset, Value};
 
     fn plan(dialect: SqlDialect) -> ImportPlan {
         let column = |name: &str, kind, field| ImportColumn {
@@ -466,11 +524,15 @@ mod tests {
 
     #[test]
     fn full_batches_come_out_and_parts_can_be_rewritten() {
-        let lines: Vec<String> = (1..=2_500).map(|n| format!("n{n},{n}\n")).collect();
+        let lines: Vec<String> = (1..=1_200).map(|n| format!("n{n},{n}\n")).collect();
         let text = lines.concat();
+        let (last, full) = write(plan(Postgres), &text).unwrap();
+        assert_eq!(full, [1_000]);
+        assert!(last.ends_with("(1200,'n1200')"), "{last}");
+        // 열이 둘이면 500행이 값 1,000개다.
         let (last, full) = write(plan(SqlServer), &text).unwrap();
-        assert_eq!(full, [1_000, 1_000]);
-        assert!(last.ends_with("(2500,N'n2500')"), "{last}");
+        assert_eq!(full, [500, 500]);
+        assert!(last.ends_with("(1200,N'n1200')"), "{last}");
 
         let mut writer = ImportWriter::new(plan(Postgres));
         for record in csv_sample("a,1\n\"b\nb\",2\nc,3\n", CsvSeparator::Comma, 9, true) {
@@ -513,6 +575,37 @@ mod tests {
                     error: EditValueError::Int
                 }
             })
+        );
+    }
+
+    /// 다른 DB에서 읽은 행은 열의 종류로 바꿔 넣고, 담을 수 없는 값은 몇 번째 행인지 알린다. 그 행은 묶음에 남지 않는다.
+    #[test]
+    fn rows_from_another_database_are_converted() {
+        let mut writer = ImportWriter::new(plan(Postgres));
+        let mut push = |row: &[Value], number| writer.push_values(row, number, &FixedOffset::UTC);
+        assert_eq!(
+            push(&[Value::Bool(true), Value::Text("7".into())], 1),
+            Ok(None)
+        );
+        assert_eq!(push(&[Value::Null, Value::Bool(false)], 2), Ok(None));
+        assert_eq!(
+            push(&[Value::Null, Value::Text("x".repeat(50).into())], 3),
+            Err(RowError {
+                line: 3,
+                problem: RowProblem::Copy {
+                    column: "id".into(),
+                    text: format!("{}…", "x".repeat(40)).into(),
+                    error: CopyValueError::Read(EditValueError::Int),
+                }
+            })
+        );
+        let batch = writer.finish().unwrap();
+        assert_eq!(
+            (batch.sql(), batch.lines()),
+            (
+                "INSERT INTO s.t (id, \"Full Name\") VALUES (7,'true'), (0,NULL)",
+                (1, 2)
+            )
         );
     }
 

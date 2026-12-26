@@ -197,6 +197,19 @@ fn sqlserver_literals() {
     assert_eq!(ms(&Value::Time(tick)), "N'01:00:00.0000001'");
 }
 
+/// `MySQL`의 `TIMESTAMP`에는 세션의 시간대와 상관없이 같은 시점이 들어가야 한다.
+#[test]
+fn mysql_instants_do_not_depend_on_the_session() {
+    let time = Time::from_micros(5_400_000_001).unwrap();
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), time).unwrap();
+    for at in [utc, utc.with_offset_minutes(540)] {
+        assert_eq!(
+            sql(&Value::TimestampTz(at), SqlDialect::MySql),
+            "FROM_UNIXTIME(1797125400.000001)"
+        );
+    }
+}
+
 #[test]
 fn insert_prefix_quotes_column_names_only() {
     assert_eq!(

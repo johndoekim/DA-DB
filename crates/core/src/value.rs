@@ -449,6 +449,15 @@ impl TimestampTz {
         }
     }
 
+    /// 같은 시점에서 값에 든 오프셋을 뺀다.
+    #[must_use]
+    pub const fn without_offset(self) -> Self {
+        Self {
+            offset_minutes: None,
+            ..self
+        }
+    }
+
     /// 1970-01-01 00:00:00 UTC부터의 마이크로초. 그 아래 자리는 뺀다(내림).
     #[must_use]
     pub const fn micros(self) -> i64 {
