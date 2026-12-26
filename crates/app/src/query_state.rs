@@ -1925,7 +1925,7 @@ pub fn with_commas(n: usize) -> String {
     group_digits(&n.to_string())
 }
 
-fn with_commas_u64(n: u64) -> String {
+pub fn with_commas_u64(n: u64) -> String {
     group_digits(&n.to_string())
 }
 

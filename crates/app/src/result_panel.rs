@@ -74,7 +74,10 @@ use crate::value_panel::{
 };
 use crate::view_reuse::reuse_unchanged;
 
+use self::messages::Messages;
+
 mod edit;
+mod messages;
 
 pub use edit::{EditAccess, EditSaveRequested, EditTargetNeeded, SavePlan};
 
@@ -1262,6 +1265,8 @@ pub enum ShownTab {
     Earlier(usize),
     /// 마지막 문장의 결과.
     Live,
+    /// 서버가 보낸 메시지(#155).
+    Messages,
 }
 
 /// 결과 표와 상태 줄.
@@ -1277,6 +1282,8 @@ pub struct ResultPanel {
     /// 지금 실행의 연결 이름. 고정 탭 안내에 남긴다.
     run_connection: SharedString,
     shown: ShownTab,
+    /// 지금 실행에서 서버가 보낸 메시지(#155).
+    messages: Messages,
     /// 탭 상한을 넘어 버린 앞 결과 수.
     dropped: usize,
     /// 지금 실행의 문장마다 탭 이름.
@@ -1855,6 +1862,7 @@ impl ResultPanel {
             pinned: Vec::new(),
             run_connection: SharedString::default(),
             shown: ShownTab::Live,
+            messages: Messages::default(),
             dropped: 0,
             labels: Vec::new(),
             ticker: None,
@@ -1984,7 +1992,7 @@ impl ResultPanel {
     fn can_export(&self, cx: &App) -> bool {
         let delegate = self.shown_table().read(cx).delegate();
         let live_exporting = self.shown == ShownTab::Live && live_exporting(&delegate.state);
-        !delegate.rows.columns().is_empty() && !live_exporting
+        !delegate.rows.columns().is_empty() && !live_exporting && !self.showing_messages(cx)
     }
 
     /// 내보내기 창(#83)을 띄운다. 처음 값은 지난번에 고른 것이고, SQL `INSERT`의 방언과 테이블 이름은 보이는 탭의
@@ -2717,6 +2725,7 @@ impl ResultPanel {
         self.live_part = 0;
         self.dropped = 0;
         self.shown = ShownTab::Live;
+        self.messages = Messages::default();
         self.notice = None;
         self.menu = None;
         self.sort_base = None;
@@ -3044,7 +3053,8 @@ impl ResultPanel {
                 | SessionEvent::Finished { .. }
                 | SessionEvent::Earlier { .. }
                 | SessionEvent::Saved { .. }
-                | SessionEvent::CancelNotice { .. } => {}
+                | SessionEvent::CancelNotice { .. }
+                | SessionEvent::Messages { .. } => {}
             }
             // 열이 바뀌면 표가 열 정의(머리글, 너비)를 다시 만들어야 셀을 그린다.
             if columns_changed {
@@ -3171,7 +3181,7 @@ impl ResultPanel {
         !self.live.read(cx).delegate().rows.columns().is_empty()
     }
 
-    /// 탭 이름들. 고정 탭(`고정 n: 글 머리`), 앞 결과 탭, 그다음 마지막 문장의 결과(열이 있으면) 순서다.
+    /// 탭 이름들. 고정 탭(`고정 n: 글 머리`), 앞 결과 탭, 그다음 마지막 문장의 결과(열이 있으면), 서버 메시지(있으면) 순서다.
     pub fn tab_labels(&self, cx: &App) -> Vec<SharedString> {
         let live = self.live_has_columns(cx).then(|| self.live_label());
         self.pinned
@@ -3179,6 +3189,7 @@ impl ResultPanel {
             .map(|pinned| pinned.tab.label.clone())
             .chain(self.earlier.iter().map(|tab| self.earlier_label(tab)))
             .chain(live)
+            .chain(self.messages_label())
             .collect()
     }
 
@@ -3206,18 +3217,24 @@ impl ResultPanel {
             ShownTab::Pinned(ix)
         } else if ix - pinned < self.earlier.len() {
             ShownTab::Earlier(ix - pinned)
-        } else {
+        } else if ix - pinned == self.earlier.len() && self.live_has_columns(cx) {
             ShownTab::Live
+        } else {
+            ShownTab::Messages
         };
         cx.notify();
     }
 
     /// 탭 줄에서 보이는 탭의 자리.
-    fn shown_index(&self) -> usize {
+    fn shown_index(&self, cx: &App) -> usize {
+        let live = self.pinned.len() + self.earlier.len();
+        if self.showing_messages(cx) {
+            return live + usize::from(self.live_has_columns(cx));
+        }
         match self.shown {
             ShownTab::Pinned(ix) => ix,
             ShownTab::Earlier(ix) => self.pinned.len() + ix,
-            ShownTab::Live => self.pinned.len() + self.earlier.len(),
+            ShownTab::Live | ShownTab::Messages => live,
         }
     }
 
@@ -3229,6 +3246,7 @@ impl ResultPanel {
     /// 보이는 결과를 고정할 수 있는지: 고정 탭이 아니고 열이 있다.
     fn can_pin(&self, cx: &App) -> bool {
         !matches!(self.shown, ShownTab::Pinned(_))
+            && !self.showing_messages(cx)
             && !self
                 .shown_table()
                 .read(cx)
@@ -3336,11 +3354,11 @@ impl ResultPanel {
         match self.shown {
             ShownTab::Pinned(ix) => self.pinned.get(ix).map(|pinned| &pinned.tab),
             ShownTab::Earlier(ix) => self.earlier.get(ix),
-            ShownTab::Live => None,
+            ShownTab::Live | ShownTab::Messages => None,
         }
     }
 
-    /// 보이는 탭의 표.
+    /// 보이는 탭의 표. 메시지를 보이는 중이면 가려진 마지막 문장의 표다.
     pub fn shown_table(&self) -> &Entity<TableState<ResultTableDelegate>> {
         self.shown_closed().map_or(&self.live, |tab| &tab.table)
     }
@@ -3533,6 +3551,9 @@ impl ResultPanel {
 
     /// 탭 안내(`tab-status`) 글자: 고정 탭의 연결과 행 수, 앞 탭의 행 수, 받은 행만 정렬, 정렬 중.
     fn tab_status_text(&self, cx: &App) -> Option<String> {
+        if self.showing_messages(cx) {
+            return self.dropped_messages_text();
+        }
         let shown = self.shown_table().read(cx).delegate();
         let mut parts: Vec<String> = Vec::new();
         if let ShownTab::Pinned(ix) = self.shown
@@ -4001,10 +4022,9 @@ impl ResultPanel {
     }
 }
 
-/// 결과 패널의 동작(단축키, 우클릭 메뉴)을 받는다.
-fn with_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
-    root.on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
-        .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
+/// 표의 동작(단축키, 우클릭 메뉴)을 받는다. 메시지를 보는 동안에는 받지 않는다. 가려진 표가 바뀌면 안 된다(#155).
+fn with_table_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
+    root.on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(false, cx)))
         .on_action(cx.listener(|this, _: &CopyWithHeaders, _, cx| this.copy(true, cx)))
         .on_action(cx.listener(|this, _: &ExportResult, window, cx| {
             this.open_export(window, cx);
@@ -4219,9 +4239,17 @@ impl ResultPanel {
 
 impl Render for ResultPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let value_panel = self.sync_value_panel(window, cx);
-        let filter_row = self.render_filter_row(window, cx);
-        let can_filter = filter_row.is_none()
+        let showing_messages = self.showing_messages(cx);
+        let (body, filter_row) = if showing_messages {
+            (self.render_message_tab(window, cx), None)
+        } else {
+            let value_panel = self.sync_value_panel(window, cx);
+            let filter_row = self.render_filter_row(window, cx);
+            let table = self.render_results(value_panel, window, cx);
+            (table.into_any_element(), filter_row)
+        };
+        let can_filter = !showing_messages
+            && filter_row.is_none()
             && !self
                 .shown_table()
                 .read(cx)
@@ -4232,10 +4260,14 @@ impl Render for ResultPanel {
         let messages = self.render_messages(cx);
         let tools = self.render_tools(can_filter, cx);
         let labels = self.tab_labels(cx);
-        let selected = self.shown_index();
-        // 고정 탭이 있으면 마지막 결과가 없어도(연결을 바꿈) 탭 줄을 그린다.
-        let tab_bar = labels.len() > 1 || !self.pinned.is_empty();
-        with_actions(v_flex().size_full().key_context(KEY_CONTEXT), cx)
+        let selected = self.shown_index(cx);
+        // 고정 탭이 있으면 마지막 결과가 없어도(연결을 바꿈) 탭 줄을 그린다. 메시지만 있어도 무엇을 보는지 알린다.
+        let tab_bar = labels.len() > 1 || !self.pinned.is_empty() || showing_messages;
+        v_flex()
+            .size_full()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|_, _: &RunFromResults, _, cx| cx.emit(RunRequested)))
+            .when(!showing_messages, |root| with_table_actions(root, cx))
             .child(
                 h_flex()
                     .flex_none()
@@ -4257,7 +4289,7 @@ impl Render for ResultPanel {
                 )
             })
             .children(filter_row)
-            .child(self.render_results(value_panel, window, cx))
+            .child(body)
             .when_some(self.menu.as_ref(), |this, open| {
                 this.child(
                     deferred(

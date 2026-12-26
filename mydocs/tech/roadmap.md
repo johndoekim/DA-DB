@@ -135,7 +135,7 @@ last_verified: 2026-12-24
 | 16 | [#148](https://github.com/johndoekim/DA-DB/issues/148) | Phase 3-15: 화면 문구 다듬기 | #147 | 끝 |
 | 17 | [#152](https://github.com/johndoekim/DA-DB/issues/152) | Phase 3-16: 영어 화면과 언어 설정 | #148 | 끝 |
 | 18 | [#154](https://github.com/johndoekim/DA-DB/issues/154) | Phase 4-1: 테이블 데이터 바로 열기 | - | 끝 |
-| 19 | [#155](https://github.com/johndoekim/DA-DB/issues/155) | Phase 4-2: 서버 메시지 보기(NOTICE, PRINT) | - | - |
+| 19 | [#155](https://github.com/johndoekim/DA-DB/issues/155) | Phase 4-2: 서버 메시지 보기(NOTICE, PRINT) | - | 끝 |
 | 20 | [#156](https://github.com/johndoekim/DA-DB/issues/156) | Phase 4-3: SQL 주석 토글(Ctrl+/) | - | - |
 | 21 | [#157](https://github.com/johndoekim/DA-DB/issues/157) | Phase 4-4: 행 복제와 여러 셀 붙여넣기 | - | - |
 

@@ -2763,6 +2763,21 @@ impl MainView {
             }
             return;
         }
+        // 메시지는 그 실행을 시작한 결과 패널에 준다(#155). 셀 편집 저장의 메시지도 그 패널이 받는다. 그 뒤에 다른 실행을
+        // 시작했으면 버린다.
+        if let SessionEvent::Messages { run, messages } = event {
+            let panel = self
+                .workspace
+                .read(cx)
+                .open_results()
+                .map(|(_, results)| results)
+                .find(|results| results.read(cx).started_run(run))
+                .cloned();
+            if let Some(results) = panel {
+                results.update(cx, |results, cx| results.add_messages(messages, cx));
+            }
+            return;
+        }
         if self.answer_command(key, &event, window, cx) {
             return;
         }
@@ -4796,6 +4811,7 @@ mod tests {
     mod range;
     mod release;
     mod reuse;
+    mod server_messages;
     mod server_sort;
     mod settings;
     mod several_results;
