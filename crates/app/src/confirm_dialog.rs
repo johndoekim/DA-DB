@@ -684,8 +684,11 @@ pub fn open_save_confirm(
                     .child(
                         v_flex()
                             .gap_1()
-                            .text_color(muted)
-                            .child(Label::new(transaction.clone()).id("save-transaction"))
+                            .child(
+                                Label::new(transaction.clone())
+                                    .id("save-transaction")
+                                    .text_color(muted),
+                            )
                             .when(compares, |notes| {
                                 notes.child(
                                     Label::new(tr!(
@@ -694,11 +697,12 @@ pub fn open_save_confirm(
                                         "If a value was changed elsewhere after you ran the \
                                              query, nothing is saved until you decide"
                                     ))
-                                    .id("save-compares"),
+                                    .id("save-compares")
+                                    .text_color(muted),
                                 )
                             })
                             .when_some(unseen.clone(), |notes, text| {
-                                notes.child(Label::new(text).id("save-unseen"))
+                                notes.child(Label::new(text).id("save-unseen").text_color(muted))
                             })
                             .when(closes_open, |notes| {
                                 notes.child(
@@ -707,7 +711,8 @@ pub fn open_save_confirm(
                                         "The result that still has rows to fetch will be closed \
                                          first"
                                     ))
-                                    .id("save-closes-open"),
+                                    .id("save-closes-open")
+                                    .text_color(muted),
                                 )
                             }),
                     ),

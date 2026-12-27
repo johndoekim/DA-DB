@@ -350,6 +350,15 @@ fn constraints_and_indexes_are_changed(cx: &mut TestAppContext) {
         screen.handle,
         ("design-drop-constraint", 0usize)
     ));
+    // 설명의 길이가 달라도 삭제 단추는 한 줄로 선다.
+    let right = [("design-drop-constraint", 1usize), ("design-drop-index", 0)].map(|id| {
+        cx.update_window(screen.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds().right()
+        })
+        .unwrap()
+    });
+    assert_eq!(right[0], right[1]);
     screen.click(cx, ("design-drop-constraint", 1usize));
     screen.click(cx, ("design-drop-index", 0usize));
     let rows = [

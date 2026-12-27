@@ -9,7 +9,7 @@ use dadb_core::{
     RelationKind, Value,
 };
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, Pixels, TestAppContext};
 
 use super::add_row::click_menu;
 use super::history::wait_history;
@@ -188,7 +188,7 @@ impl Screen {
         assert_eq!(self.chosen(cx, id).as_deref(), Some(name));
     }
 
-    /// 열마다 (이은 열, 보내는 형식, 옮기는 방법).
+    /// 열마다 (이은 열, 보내는 타입, 옮기는 방법).
     fn columns(&self, cx: &mut TestAppContext, count: usize) -> Vec<[String; 3]> {
         (0..count)
             .map(|ix| {
@@ -219,6 +219,16 @@ impl Screen {
         })
         .unwrap();
         cx.run_until_parked();
+    }
+
+    /// `id`의 왼쪽 끝.
+    fn left(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) -> Pixels {
+        let id = id.into();
+        cx.update_window(self.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds().left()
+        })
+        .unwrap()
     }
 
     fn notes(&self, cx: &mut TestAppContext) -> Vec<String> {
@@ -448,7 +458,7 @@ fn blocked_columns_are_told_before_the_start(cx: &mut TestAppContext) {
         !exists(cx, screen.handle, ("transfer-column-name", 2usize))
             && exists(cx, screen.handle, ("transfer-column-name", 1usize))
     });
-    let blocked = "옮길 수 없음: 두 형식 사이에 변환 규칙이 없습니다";
+    let blocked = "옮길 수 없음: 두 타입 사이에 변환 규칙이 없습니다";
     assert_eq!(
         screen.columns(cx, 2),
         [["id", "integer", blocked], ["name", "text", "그대로"]]
@@ -457,6 +467,25 @@ fn blocked_columns_are_told_before_the_start(cx: &mut TestAppContext) {
         &"옮길 수 없는 열이 있습니다. 다른 열을 고르거나 넣지 않도록 바꾸세요".to_owned()
     ));
     assert!(disabled(cx, screen.handle, "transfer-start"));
+    // 행마다 글의 길이가 달라도 칸은 머리글 바로 아래에 있다.
+    for row in 0..2usize {
+        assert_eq!(
+            [
+                "transfer-column-name",
+                "transfer-field",
+                "copy-type",
+                "copy-how"
+            ]
+            .map(|id| screen.left(cx, (id, row))),
+            [
+                "transfer-heading-name".into(),
+                "transfer-heading-field".into(),
+                ("transfer-heading", 0usize).into(),
+                ("transfer-heading", 1usize).into(),
+            ]
+            .map(|id: ElementId| screen.left(cx, id)),
+        );
+    }
 
     screen.pick_field(cx, 0, 0);
     assert_eq!(screen.notes(cx), [ONLY_NOTE]);

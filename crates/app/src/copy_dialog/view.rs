@@ -79,7 +79,7 @@ impl CopyForm {
             ))
     }
 
-    /// `column`번째 열에 이은 열의 형식과 옮기는 방법.
+    /// `column`번째 열에 이은 열의 타입과 옮기는 방법.
     pub(super) fn render_fit(&self, column: usize, cx: &App) -> Vec<AnyElement> {
         let theme = cx.theme();
         let (muted, danger) = (theme.muted_foreground, theme.danger);
@@ -218,11 +218,11 @@ impl CopyForm {
 fn block_text(block: CopyBlock) -> &'static str {
     match block {
         CopyBlock::Kinds => tr!(
-            "옮길 수 없음: 두 형식 사이에 변환 규칙이 없습니다",
+            "옮길 수 없음: 두 타입 사이에 변환 규칙이 없습니다",
             "Cannot copy: there is no conversion between these types"
         ),
         CopyBlock::Unreadable => tr!(
-            "옮길 수 없음: 앱이 값을 읽지 못하는 형식입니다",
+            "옮길 수 없음: 앱이 값을 읽지 못하는 타입입니다",
             "Cannot copy: the app cannot read values of this type"
         ),
         CopyBlock::NeedsText => tr!(

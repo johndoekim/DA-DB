@@ -366,6 +366,7 @@ impl TableForm {
         let name = &shape.name;
         Some(
             h_flex()
+                .w_full()
                 .h(px(ROW_HEIGHT))
                 .px_3()
                 .gap_2()

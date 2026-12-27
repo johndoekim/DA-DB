@@ -16,7 +16,11 @@ use super::{
 use crate::catalog_model::CatalogStatus;
 use crate::catalog_tree::{LoadState, NodeId, Parent};
 
-/// 행 `id`를 오른쪽 클릭해 연 메뉴의 항목 이름. 읽은 뒤 Esc로 닫는다.
+/// 메뉴에서 항목을 나누는 줄을 [`menu_texts`]가 나타내는 글.
+pub(super) const LINE: &str = "─";
+
+/// 행 `id`를 오른쪽 클릭해 연 메뉴의 항목 이름. 읽은 뒤 Esc로 닫는다. 나누는 줄도 한 자리를 차지하므로
+/// 자리 번호로 항목을 누를 수 있다.
 ///
 /// 꺼진 항목인지는 읽지 않는다. GPUI Kit의 메뉴 항목은 꺼져 있어도 접근성 정보에 꺼짐을 싣지 않는다.
 /// 꺼진 항목은 누른 뒤의 결과로 확인한다.
@@ -36,10 +40,21 @@ pub(super) fn menu_texts(
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let scope = window.within("popup-menu");
-            (0usize..)
-                .map_while(|ix| scope.try_find(ix))
-                .map(|item| item.label().unwrap_or_default().to_owned())
-                .collect::<Vec<_>>()
+            let mut texts = (0usize..40)
+                .map(|ix| {
+                    let item = scope.try_find(ix);
+                    // 나누는 줄은 이름이 없다.
+                    item.as_ref()
+                        .and_then(|item| item.label())
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or(LINE)
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            // 마지막 항목 뒤에는 아무것도 없다.
+            let last = texts.iter().rposition(|text| text != LINE);
+            texts.truncate(last.map_or(0, |last| last + 1));
+            texts
         })
         .unwrap();
     press(cx, handle, "escape");
@@ -129,8 +144,8 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
         menu_texts(cx, handle, ("tree-node", public as usize)),
         [
             "이름 복사",
-            "데이터 찾기…",
             "다이어그램 보기",
+            "데이터 찾기…",
             "테이블 만들기…",
             "새로고침"
         ]
@@ -142,15 +157,19 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
             "이름 복사",
             "이름 넣기",
             "SQL 넣기",
-            "CSV 가져오기…",
-            "다른 연결로 복사…",
+            LINE,
             "정보 보기",
             "DDL 보기",
-            "데이터 찾기…",
             "다이어그램 보기",
+            "데이터 찾기…",
+            LINE,
+            "CSV 가져오기…",
+            "다른 연결로 복사…",
+            LINE,
             "구조 바꾸기…",
             "이름 바꾸기…",
             "삭제…",
+            LINE,
             "새로고침"
         ]
     );

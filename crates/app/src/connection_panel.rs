@@ -2932,7 +2932,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, statements, csv, copy, inspect, find, backup, alter) = {
+    let (database, data, name, unnamed, statements, inspect, diagram, find) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2941,19 +2941,25 @@ fn node_menu(
             view.name_text(live, id, cx),
             view.is_unnamed(live, id, cx),
             view.statement_items(live, id, cx),
+            view.inspect_request(live, id, cx),
+            view.diagram_item(live, id, cx),
+            view.find_data_request(live, id, cx),
+        )
+    };
+    let (csv, copy, backup, design, object) = {
+        let view = entity.read(cx);
+        (
             view.csv_request(live, id, cx),
             view.table_request(live, id, cx),
-            view.inspect_request(live, id, cx),
-            view.find_data_request(live, id, cx),
             view.node_backup(live, id, cx),
-            view.diagram_item(live, id, cx)
-                .into_iter()
-                .chain(view.design_items(live, id, cx))
-                .chain(view.object_items(live, id, cx)),
+            view.design_items(live, id, cx),
+            view.object_items(live, id, cx),
         )
     };
     let mut menu = menu;
     let relation = data.is_some();
+    // 테이블과 뷰는 항목이 많아 비슷한 일끼리 줄로 나눈다. 다른 행은 많아야 일곱 개라 나누지 않는다.
+    let divided = |menu: PopupMenu| if relation { menu.separator() } else { menu };
     let emit = |event: PanelEvent| {
         let panel = panel.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -2982,22 +2988,9 @@ fn node_menu(
         menu = menu.item(PopupMenuItem::new(MENU_COPY_NAME.get()).disabled(true));
     }
     if !statements.is_empty() {
-        let panel = panel.clone();
-        menu = menu.submenu(MENU_INSERT_SQL.get(), window, cx, move |menu, _, _| {
-            statements.iter().fold(menu, |menu, (name, insert)| {
-                let (panel, insert) = (panel.clone(), insert.clone());
-                menu.item(PopupMenuItem::new(*name).on_click(move |_, _, cx| {
-                    panel.update(cx, |_, cx| cx.emit(insert.clone())).ok();
-                }))
-            })
-        });
+        menu = with_statements(menu, panel, statements, window, cx);
     }
-    let csv = csv.map(|csv| (MENU_IMPORT_CSV, csv.map(PanelEvent::ImportCsv)));
-    menu = with_items(menu, panel, csv);
-    if let Some(copy) = copy {
-        let item = PopupMenuItem::new(crate::query_state::COPY_TO_LABEL.get());
-        menu = menu.item(item.on_click(emit(PanelEvent::CopyTo(copy))));
-    }
+    menu = divided(menu);
     if let Some(request) = inspect {
         if request.tab == ObjectTab::Columns {
             let info = PanelEvent::Inspect(request.clone());
@@ -3010,20 +3003,27 @@ fn node_menu(
         menu =
             menu.item(PopupMenuItem::new(MENU_DDL.get()).on_click(emit(PanelEvent::Inspect(ddl))));
     }
+    menu = with_items(menu, panel, diagram);
     if let Some(find) = find {
         menu = menu.item(PopupMenuItem::new(MENU_FIND_DATA.get()).on_click(emit(find)));
     }
+    let csv = csv.map(|csv| (MENU_IMPORT_CSV, csv.map(PanelEvent::ImportCsv)));
+    menu = with_items(divided(menu), panel, csv);
+    if let Some(copy) = copy {
+        let item = PopupMenuItem::new(crate::query_state::COPY_TO_LABEL.get());
+        menu = menu.item(item.on_click(emit(PanelEvent::CopyTo(copy))));
+    }
     menu = with_backup_items(menu, panel, backup);
-    menu = with_items(menu, panel, alter);
+    menu = with_items(divided(menu), panel, design.into_iter().chain(object));
     if fold == Fold::Expandable {
         let panel = panel.clone();
-        menu = menu.item(
-            PopupMenuItem::new(MENU_REFRESH.get()).on_click(move |_, _, cx| {
+        menu = divided(menu).item(PopupMenuItem::new(MENU_REFRESH.get()).on_click(
+            move |_, _, cx| {
                 panel
                     .update(cx, |panel, cx| panel.refresh(live, Parent::Node(id), cx))
                     .ok();
-            }),
-        );
+            },
+        ));
     }
     menu
 }
@@ -3116,6 +3116,25 @@ fn with_backup_items(
         .into_iter()
         .map(|(label, request)| (label, request.map(PanelEvent::Backup)));
     with_items(menu, panel, items)
+}
+
+/// 에디터에 넣을 SQL을 고르는 하위 메뉴.
+fn with_statements(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    statements: Vec<(&'static str, PanelEvent)>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let panel = panel.clone();
+    menu.submenu(MENU_INSERT_SQL.get(), window, cx, move |menu, _, _| {
+        statements.iter().fold(menu, |menu, (name, insert)| {
+            let (panel, insert) = (panel.clone(), insert.clone());
+            menu.item(PopupMenuItem::new(*name).on_click(move |_, _, cx| {
+                panel.update(cx, |_, cx| cx.emit(insert.clone())).ok();
+            }))
+        })
+    })
 }
 
 /// 누르면 `MainView`에 알리는 항목들. 읽기 전용이라 할 수 없는 것은 꺼 둔다.

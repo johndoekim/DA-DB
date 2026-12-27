@@ -480,7 +480,7 @@ impl TransferForm for CopyForm {
     const UNIT: RowUnit = RowUnit::Row;
     const FIELD_HEADING: Text = Text::new("보내는 열", "Source column");
     const DETAIL_HEADINGS: &'static [Text] = &[
-        Text::new("보내는 형식", "Source type"),
+        Text::new("보내는 타입", "Source type"),
         Text::new("옮기는 방법", "How it is copied"),
     ];
 
