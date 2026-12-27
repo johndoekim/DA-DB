@@ -24,6 +24,7 @@ use crate::completion_items::{Trigger, highlight_typed};
 use crate::definition::DefinitionLinks;
 use crate::note::note;
 use crate::settings::AppSettings;
+use crate::snippet_fill::{Direction, SnippetFill};
 
 /// 자동완성 메뉴의 최대 너비. GPUI Kit 기본값(320px)은 긴 이름과 설명 글자(`timestamp with time zone · 테이블
 /// 이름`)를 자른다.
@@ -34,8 +35,11 @@ gpui_kit::actions!(
     [
         /// 자동완성 메뉴를 띄운다(Ctrl+Space). 후보가 하나면 바로 넣는다.
         TriggerCompletion,
-        /// 메뉴가 열려 있으면 고른 후보를 넣는다(Tab). 닫혀 있으면 들여쓰기로 넘긴다.
+        /// 메뉴가 열려 있으면 고른 후보를 넣는다(Tab). 닫혀 있으면 템플릿의 다음 자리로 가고, 채우는 중이 아니면
+        /// 들여쓰기로 넘긴다.
         AcceptCompletion,
+        /// 템플릿의 앞 자리로 간다(Shift+Tab, #178). 채우는 중이 아니면 내어쓰기로 넘긴다.
+        PreviousStop,
         /// 고른 줄이나 커서가 있는 줄을 줄 주석으로 바꾸거나 되돌린다(Ctrl+/, #156).
         ToggleLineComment,
         /// 고른 문장들이나 커서가 있는 문장을 읽기 좋게 정리한다(Ctrl+Shift+F, #162).
@@ -70,6 +74,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(TRIGGER_KEY, TriggerCompletion, Some(KEY_CONTEXT)),
         // GPUI Kit의 `tab`(들여쓰기)보다 나중에 묶어 먼저 받는다. 메뉴가 닫혀 있으면 넘겨 들여쓰기가 된다.
         KeyBinding::new("tab", AcceptCompletion, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", PreviousStop, Some(KEY_CONTEXT)),
         KeyBinding::new(COMMENT_KEY, ToggleLineComment, Some(KEY_CONTEXT)),
         KeyBinding::new(FORMAT_KEY, FormatSql, Some(KEY_CONTEXT)),
         KeyBinding::new(DEFINITION_KEY, GoToDefinition, Some(KEY_CONTEXT)),
@@ -150,6 +155,8 @@ enum Lock {
 pub struct SqlEditor {
     state: Entity<EditorState>,
     completion: Rc<SqlCompletion>,
+    /// 채우는 중인 템플릿(#178).
+    fill: Option<SnippetFill>,
     /// 지금 연결의 스키마 트리를 지켜본다. 불러오기가 끝나면 자동완성 메뉴를 다시 채운다.
     catalog_watch: Option<Subscription>,
     lock: Lock,
@@ -199,7 +206,10 @@ impl SqlEditor {
             InputEvent::PressEnter {
                 secondary: true, ..
             } => editor.request_run(cx),
-            InputEvent::Change => cx.emit(Edited),
+            InputEvent::Change => {
+                editor.follow_snippet(cx);
+                cx.emit(Edited);
+            }
             InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
         });
         // GPUI Kit은 한글 조합 중에도 열린 메뉴를 닫지 않는다. 한국어 IME는 조합을 확정하면서 Enter도 넘기므로,
@@ -219,6 +229,7 @@ impl SqlEditor {
         Self {
             state,
             completion,
+            fill: None,
             catalog_watch: None,
             lock: Lock::Open,
             _subscriptions: vec![run, composing],
@@ -283,11 +294,72 @@ impl SqlEditor {
             };
             state.route_overlay_action(Box::new(enter), window, cx)
         });
-        if accepted {
+        if accepted || self.move_in_snippet(Direction::Next, window, cx) {
             cx.stop_propagation();
         } else {
             cx.propagate();
         }
+    }
+
+    /// Shift+Tab. 템플릿을 채우는 중이면 앞 자리로 가고, 아니면 GPUI Kit의 내어쓰기로 넘긴다.
+    fn previous_stop(&mut self, _: &PreviousStop, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_in_snippet(Direction::Previous, window, cx) {
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// 글이 바뀌었다. 템플릿을 넣었으면 첫 자리를 고르고, 채우는 중이면 자리를 맞춘다.
+    fn follow_snippet(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let (text, cursor) = (state.text(), state.cursor());
+        if let Some((start, snippet)) = self.completion.inserted_snippet(text, cursor) {
+            let end = start + snippet.end;
+            self.fill = SnippetFill::begin(text, start, &snippet);
+            let first = self.fill.as_ref().map_or(end..end, SnippetFill::current);
+            self.state
+                .update(cx, |state, cx| state.set_selected_range(first, cx));
+        } else if let Some(fill) = &mut self.fill
+            && !fill.follow(text, cursor)
+        {
+            self.fill = None;
+        }
+    }
+
+    /// 채우던 템플릿의 다른 자리로 간다. 채우는 중이 아니거나 커서가 지금 자리 밖이면 `false`이고 채우기를 그만둔다.
+    fn move_in_snippet(
+        &mut self,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut fill) = self.fill.take() else {
+            return false;
+        };
+        let finished = self.state.update(cx, |state, cx| {
+            commit_composition(state, window, cx);
+            // 조합하던 글자는 여기서 확정해 아직 따라가지 않았다.
+            if !fill.follow(state.text(), state.cursor()) {
+                return None;
+            }
+            let step = fill.step(state.text(), &selected(state), direction)?;
+            if !step.edits.is_empty() {
+                state.begin_undo_group();
+                for (range, text) in step.edits {
+                    state.set_selected_range(range, cx);
+                    state.replace(text, window, cx);
+                }
+                state.end_undo_group();
+            }
+            state.set_selected_range(step.select, cx);
+            fill.settle(state.text());
+            Some(step.finished)
+        });
+        if finished == Some(false) {
+            self.fill = Some(fill);
+        }
+        finished.is_some()
     }
 
     /// Ctrl+Space. 이미 있는 후보가 하나뿐이면 메뉴 없이 바로 넣는다(DBeaver와 같다, 설정에서 끌 수 있다 #84).
@@ -585,13 +657,18 @@ impl Render for SqlEditor {
             .key_context("SqlEditor")
             .size_full()
             .on_action(cx.listener(Self::accept_completion))
+            .on_action(cx.listener(Self::previous_stop))
             .on_action(cx.listener(Self::trigger_completion))
             .on_action(cx.listener(Self::toggle_line_comment))
             .on_action(cx.listener(Self::format_statements))
             .capture_action(cx.listener(Self::go_to_definition))
             // Esc는 에디터가 받아 메뉴를 닫는다. 여기서는 앞 단계에서 보기만 하고 이름을 기다리던 요청을 버린다.
+            // 메뉴가 닫혀 있으면 템플릿 채우기도 그만둔다. 그 뒤의 Tab은 들여쓰기다.
             .capture_action(cx.listener(|editor, _: &Escape, _, cx| {
                 editor.completion.abandon(cx);
+                if !editor.state.read(cx).completion_menu_state().open {
+                    editor.fill = None;
+                }
             }))
             .child(
                 Editor::new(&self.state)
@@ -619,6 +696,8 @@ mod tests {
 
     use super::SqlEditor;
     use crate::test_window::open_window;
+
+    mod snippets;
 
     /// 실제 앱처럼 `Root`로 감싼 에디터 창을 연다.
     struct Harness {

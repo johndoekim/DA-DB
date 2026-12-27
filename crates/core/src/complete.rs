@@ -289,6 +289,8 @@ pub enum MatchRank {
 /// 키워드는 500개 가까이 된다. 이름을 키워드 뒤에 두면 몇 글자 친 열 이름이 키워드에 밀려 메뉴 밖으로 나간다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CandidateGroup {
+    /// 이름을 다 친 템플릿(#178)
+    Typed,
     /// 스키마, 관계, 별칭, 열
     Name,
     /// SQL 키워드

@@ -7,9 +7,10 @@
 //! 자동완성 설정(#84)은 쓸 때마다 전역 설정([`AppSettings`])에서 읽는다. 바꾸면 열린 모든 에디터에 바로 쓰인다.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use dadb_core::{NameSite, SqlDialect, StatementIndex, name_at};
+use dadb_core::{ExpandedSnippet, NameSite, SqlDialect, StatementIndex, name_at};
 use gpui_kit::component::input::{CompletionProvider, EditorState, Rope};
 use gpui_kit::{App, Entity, EntityInputHandler as _, Task, Window};
 use lsp_types::{CompletionContext, CompletionResponse, CompletionTriggerKind};
@@ -45,6 +46,16 @@ struct CompletionState {
     /// 지난번 후보를 만든 글과 그 문장 검사점(#65 25-4). 키마다 글 전체를 나누지 않게 한다. 방언이 바뀌면 새로
     /// 만든다.
     index: Option<(Rope, StatementIndex)>,
+    /// 마지막 후보에 든 템플릿(#178). GPUI Kit은 후보를 넣고 알려 주지 않아, 바뀐 글과 견줘 넣은 것을 알아본다.
+    offered: Option<Offered>,
+}
+
+/// 메뉴에 낸 템플릿.
+struct Offered {
+    /// 후보로 바뀔 글(친 이름)과 그때 글 전체의 길이.
+    typed: Range<usize>,
+    len: usize,
+    snippets: Vec<ExpandedSnippet>,
 }
 
 /// 불러오기를 기다리는 자동완성 요청 하나.
@@ -265,9 +276,35 @@ impl SqlCompletion {
             }
         };
         let settings = AppSettings::completion(cx);
-        self.with_index(text, dialect, |index| {
-            suggest_in(text, cursor, trigger, names, index, settings)
-        })
+        let snippets = AppSettings::snippets(cx);
+        let mut found = self.with_index(text, dialect, |index| {
+            suggest_in(text, cursor, trigger, names, index, settings, &snippets)
+        });
+        let snippets = std::mem::take(&mut found.snippets);
+        self.state.borrow_mut().offered = (!snippets.is_empty()).then(|| Offered {
+            typed: found.typed.clone(),
+            len: text.len(),
+            snippets,
+        });
+        found
+    }
+
+    /// 방금 바뀐 글이 메뉴에서 고른 템플릿을 넣은 것이면 넣은 자리와 그 템플릿(#178).
+    pub fn inserted_snippet(&self, text: &Rope, cursor: usize) -> Option<(usize, ExpandedSnippet)> {
+        let mut state = self.state.borrow_mut();
+        let offered = state.offered.as_mut()?;
+        let (start, typed) = (offered.typed.start, offered.typed.len());
+        let found = offered.snippets.iter().position(|snippet| {
+            let added = &snippet.text;
+            // 한 글자만 는 글은 사용자가 친 것일 수 있다.
+            added.len() > typed + 1
+                && text.len() == offered.len - typed + added.len()
+                && cursor == start + added.len()
+                && text.slice(start..cursor) == **added
+        })?;
+        let snippet = offered.snippets.swap_remove(found);
+        state.offered = None;
+        Some((start, snippet))
     }
 
     /// 글에 맞춘 문장 검사점을 `read`에 빌려준다. 지난 글과 같은 앞부분은 다시 나누지 않는다.

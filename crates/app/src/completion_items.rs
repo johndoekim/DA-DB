@@ -13,12 +13,13 @@ use std::ops::Range;
 
 use dadb_config::CompletionSettings;
 use dadb_core::{
-    CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, FunctionKind,
-    KeywordCase, ObjectDetail, ObjectGroup, Place, RelationKind, RelationPlace, RelationRef,
-    RelationRole, RelationSource, RoutineKind, SqlDialect, StarSources, StatementIndex, Text,
-    builtin_functions, builtin_types, completion_keywords, completion_site, display_label,
-    is_exact_match, is_function_keyword, plural, quote_identifier, rank_candidates, same_name,
-    suggest_alias, tr, tr_format, type_may_be_omitted,
+    CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, ExpandedSnippet,
+    FunctionKind, KeywordCase, MatchRank, ObjectDetail, ObjectGroup, Place, RelationKind,
+    RelationPlace, RelationRef, RelationRole, RelationSource, RoutineKind, Snippet, SqlDialect,
+    StarSources, StatementIndex, Text, builtin_functions, builtin_types, completion_keywords,
+    completion_site, display_label, expand_snippet, is_exact_match, is_function_keyword,
+    match_rank, plural, quote_identifier, rank_candidates, same_name, suggest_alias, tr, tr_format,
+    type_may_be_omitted,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -63,6 +64,8 @@ pub struct Suggestions {
     pub items: Vec<CompletionItem>,
     /// 아직 불러오지 않아 후보에 넣지 못한 트리 자리. 불러오는 중인 자리도 들어 있다.
     pub missing: Vec<Parent>,
+    /// 후보에 든 템플릿(#178)을 펼친 글. 넣은 뒤 채울 자리를 여기서 찾는다.
+    pub snippets: Vec<ExpandedSnippet>,
 }
 
 /// 거르기 전의 후보. 이름은 트리와 맥락에서 빌린다.
@@ -74,6 +77,8 @@ struct Candidate<'a> {
 
 enum Kind<'a> {
     Keyword,
+    /// SQL 템플릿(#178)
+    Snippet(&'a Snippet),
     /// 내장 함수(#84)
     Function(FunctionKind),
     /// 내장 타입. 타입 자리에서만 낸다(#84).
@@ -125,12 +130,13 @@ pub fn suggest(
         names,
         &mut StatementIndex::new(dialect),
         CompletionSettings::default(),
+        &[],
     )
 }
 
 /// 커서 자리의 후보. 커서의 문장만 꺼내 나눈다(#65 25-4). `index`는 에디터가 들고 있는 검사점이다. 글이 바뀌었으면
 /// 부르기 전에 [`StatementIndex::keep_prefix`]로 맞춘다. 방언은 `index`의 방언이다. `settings`는 자동완성 설정이다
-/// (#84). 저절로 띄우기와 하나면 바로 넣기는 부르는 쪽이 쓴다.
+/// (#84). 저절로 띄우기와 하나면 바로 넣기는 부르는 쪽이 쓴다. `snippets`는 SQL 템플릿이다(#178).
 pub fn suggest_in(
     text: &Rope,
     cursor: usize,
@@ -138,6 +144,7 @@ pub fn suggest_in(
     names: Option<&CatalogTree>,
     index: &mut StatementIndex,
     settings: CompletionSettings,
+    snippets: &[Snippet],
 ) -> Suggestions {
     let dialect = index.dialect();
     let statement = index.statement_at(text.len(), cursor, |range| rope_text(text, range));
@@ -179,22 +186,21 @@ pub fn suggest_in(
     let mut missing = Vec::new();
     let mut candidates = candidates_at(&site, names, dialect, settings, &mut missing);
     let word = &sql[site.typed.clone()];
+    if site.place == Place::General {
+        candidates.extend(snippets_for(snippets, word));
+    }
     rank_candidates(
         &mut candidates,
         word,
         |candidate| candidate.name,
-        group,
+        |candidate| group(candidate, word),
         MAX_ITEMS,
     );
-    if trigger == Trigger::Typed
-        && candidates
-            .iter()
-            .any(|candidate| is_exact_match(candidate.name, word))
-    {
+    if trigger == Trigger::Typed && fully_typed(&candidates, word) {
         return Suggestions {
             typed,
-            items: Vec::new(),
             missing,
+            ..Suggestions::default()
         };
     }
 
@@ -203,7 +209,9 @@ pub fn suggest_in(
         end: text.offset_to_position(cursor),
     };
     let rest = &sql[local..];
+    let indent = line_indent(text, typed.start);
     let style = Style {
+        indent: &indent,
         space: if settings.space_after && needs_space_after(rest) {
             " "
         } else {
@@ -213,17 +221,7 @@ pub fn suggest_in(
         keyword_case: settings.keyword_case.resolve(site.keyword_case),
         table_alias: settings.table_alias,
     };
-    let taken: Vec<&str> = site
-        .relations
-        .iter()
-        .flat_map(|relation| {
-            relation
-                .alias
-                .as_deref()
-                .into_iter()
-                .chain([&*relation.name])
-        })
-        .collect();
+    let taken = taken_names(&site);
     let items = candidates
         .iter()
         .map(|candidate| {
@@ -239,11 +237,70 @@ pub fn suggest_in(
             }
         })
         .collect();
+    let snippets = candidates
+        .iter()
+        .filter_map(|candidate| match candidate.kind {
+            Kind::Snippet(snippet) => Some(expand_snippet(&snippet.body, &indent)),
+            _ => None,
+        })
+        .collect();
     Suggestions {
         typed,
         items,
         missing,
+        snippets,
     }
+}
+
+/// 친 낱말이 후보와 똑같은지. 그러면 메뉴를 띄우지 않아 Enter가 줄을 바꾼다. 템플릿은 이름을 다 치고 고르는 것이라 세지 않는다.
+fn fully_typed(candidates: &[Candidate<'_>], word: &str) -> bool {
+    candidates.iter().any(|candidate| {
+        !matches!(candidate.kind, Kind::Snippet(_)) && is_exact_match(candidate.name, word)
+    })
+}
+
+/// 문장이 이미 쓰는 관계의 이름과 별칭. 새 별칭은 이것들과 겹치지 않게 짓는다.
+fn taken_names(site: &CompletionSite) -> Vec<&str> {
+    let names = site.relations.iter().flat_map(|relation| {
+        let alias = relation.alias.as_deref();
+        alias.into_iter().chain([&*relation.name])
+    });
+    names.collect()
+}
+
+/// `word`로 시작하는 템플릿. 이름의 가운데가 맞는 것은 내지 않는다. 짧은 이름이 아무 데나 끼어드는 것을 막는다.
+fn snippets_for<'a>(snippets: &'a [Snippet], word: &'a str) -> impl Iterator<Item = Candidate<'a>> {
+    snippets
+        .iter()
+        .filter(move |snippet| match_rank(&snippet.name, word) == Some(MatchRank::Prefix))
+        .map(|snippet| Candidate {
+            name: &snippet.name,
+            kind: Kind::Snippet(snippet),
+        })
+}
+
+/// 템플릿의 설명. 비어 있으면 종류만 보인다.
+fn snippet_detail(snippet: &Snippet) -> String {
+    let about = snippet.about.trim();
+    if about.is_empty() {
+        tr!("템플릿", "snippet").to_owned()
+    } else {
+        tr_format!(
+            "템플릿 · {}",
+            "snippet · {}",
+            display_label(about, LABEL_CHARS)
+        )
+    }
+}
+
+/// `at`이 있는 줄의 들여쓰기. 템플릿의 둘째 줄부터 같은 만큼 들인다.
+fn line_indent(text: &Rope, at: usize) -> String {
+    let line = text.offset_to_position(at).line;
+    let start = text.position_to_offset(&lsp_types::Position::new(line, 0));
+    text.slice(start..at)
+        .chars()
+        .take_while(|letter| matches!(letter, ' ' | '\t'))
+        .collect()
 }
 
 /// 거르기 전의 후보. 타입 자리는 그 자리의 내장 타입(타입을 빼도 되는 SQLite 열 정의는 키워드도), 식 자리는
@@ -302,16 +359,22 @@ pub fn rope_text(text: &Rope, range: Range<usize>) -> String {
 }
 
 /// 내장 함수·타입은 키워드처럼 이름 뒤에 둔다. 몇 글자 친 이름이 수백 개에 밀려 메뉴 밖으로 나가지 않게 한다.
-fn group(candidate: &Candidate<'_>) -> CandidateGroup {
+/// 이름을 다 친 템플릿은 맨 앞이다.
+fn group(candidate: &Candidate<'_>, word: &str) -> CandidateGroup {
     match candidate.kind {
-        Kind::Keyword | Kind::Function(_) | Kind::Type => CandidateGroup::Keyword,
+        Kind::Snippet(_) if is_exact_match(candidate.name, word) => CandidateGroup::Typed,
+        Kind::Snippet(_) | Kind::Keyword | Kind::Function(_) | Kind::Type => {
+            CandidateGroup::Keyword
+        }
         _ => CandidateGroup::Name,
     }
 }
 
 /// 넣을 글자의 모양. 자리와 설정에서 정한다.
 #[derive(Debug, Clone, Copy)]
-struct Style {
+struct Style<'a> {
+    /// 템플릿의 둘째 줄부터 붙일 들여쓰기
+    indent: &'a str,
     /// 이름·키워드 뒤의 공백([`needs_space_after`]). 설정에서 끄면 빈 글자다.
     space: &'static str,
     /// 함수 이름 뒤의 여는 괄호([`needs_paren_after`])
@@ -347,10 +410,11 @@ fn user_function_detail(arguments: &str, overloads: usize) -> String {
 fn describe(
     candidate: &Candidate<'_>,
     taken: &[&str],
-    style: Style,
+    style: Style<'_>,
     dialect: SqlDialect,
 ) -> (String, String, String) {
     let Style {
+        indent,
         space,
         paren,
         keyword_case,
@@ -360,6 +424,11 @@ fn describe(
     let quoted = || quote_identifier(name, dialect);
     let label = || display_label(name, LABEL_CHARS);
     match &candidate.kind {
+        Kind::Snippet(snippet) => (
+            name.to_owned(),
+            snippet_detail(snippet),
+            expand_snippet(&snippet.body, indent).text,
+        ),
         Kind::Keyword => {
             let keyword = keyword_case.apply(name);
             (
@@ -1006,8 +1075,8 @@ fn star_suggestions(
     let typed = site.typed.start + base..site.typed.end + base;
     let none = |missing| Suggestions {
         typed: typed.clone(),
-        items: Vec::new(),
         missing,
+        ..Suggestions::default()
     };
     let (
         Place::Star {
@@ -1095,6 +1164,7 @@ fn star_suggestions(
         typed,
         items: vec![item],
         missing,
+        ..Suggestions::default()
     }
 }
 
@@ -1871,6 +1941,7 @@ mod tests {
                     Some(&tree),
                     &mut index,
                     dadb_config::CompletionSettings::default(),
+                    &dadb_core::builtin_snippets(),
                 );
                 times.push(start.elapsed());
                 drop(found);
@@ -2203,7 +2274,7 @@ mod tests {
     // ---- 자동완성 설정(#84)
 
     use dadb_config::CompletionSettings;
-    use dadb_core::{KeywordCaseMode, StatementIndex};
+    use dadb_core::{KeywordCaseMode, Snippet, StatementIndex};
 
     use super::suggest_in;
 
@@ -2214,6 +2285,17 @@ mod tests {
         trigger: Trigger,
         settings: CompletionSettings,
     ) -> Suggestions {
+        with_snippets(tree, marked, trigger, settings, &[])
+    }
+
+    /// 위와 같고 SQL 템플릿도 낸다.
+    fn with_snippets(
+        tree: Option<&CatalogTree>,
+        marked: &str,
+        trigger: Trigger,
+        settings: CompletionSettings,
+        snippets: &[Snippet],
+    ) -> Suggestions {
         let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
         let text = marked.replacen('|', "", 1);
         suggest_in(
@@ -2223,6 +2305,7 @@ mod tests {
             tree,
             &mut StatementIndex::new(SqlDialect::Postgres),
             settings,
+            snippets,
         )
     }
 
@@ -2387,5 +2470,82 @@ mod tests {
             CompletionSettings::default(),
         );
         assert_eq!(rows(&found, "coalesce"), [("키워드", "coalesce ")]);
+    }
+
+    // ---- SQL 템플릿(#178)
+
+    fn snippet(name: &str, about: &str, body: &str) -> Snippet {
+        Snippet {
+            name: name.into(),
+            about: about.into(),
+            body: body.into(),
+        }
+    }
+
+    fn snippets_at(marked: &str, trigger: Trigger) -> Suggestions {
+        let snippets = [
+            snippet("em", "이메일", "email = ${값}"),
+            snippet("emx", "", "a\nb"),
+            snippet("sel", "", "x"),
+        ];
+        let settings = CompletionSettings::default();
+        with_snippets(Some(&fixture()), marked, trigger, settings, &snippets)
+    }
+
+    /// 이름을 다 친 템플릿은 맨 앞이고 메뉴를 닫지 않는다. 앞부분만 쳤으면 이름(열) 뒤에 온다.
+    #[test]
+    fn snippets_follow_what_is_typed() {
+        let found = snippets_at("SELECT e| FROM users", Trigger::Typed);
+        let at = |label| labels(&found).iter().position(|found| *found == label);
+        assert!(at("email") < at("em"), "{:?}", labels(&found));
+
+        let found = snippets_at("SELECT EM| FROM users", Trigger::Typed);
+        assert_eq!(labels(&found)[..2], ["em", "email"]);
+        assert_eq!(rows(&found, "em"), [("템플릿 · 이메일", "email = 값")]);
+        assert_eq!(rows(&found, "emx"), [("템플릿", "a\nb")]);
+        let texts: Vec<&str> = found.snippets.iter().map(|found| &*found.text).collect();
+        assert_eq!(texts, ["email = 값", "a\nb"]);
+
+        // 이름의 가운데가 맞는 것은 내지 않는다.
+        let found = snippets_at("SELECT mx| FROM users", Trigger::Typed);
+        assert_eq!(rows(&found, "emx"), []);
+    }
+
+    /// 다 친 낱말이 다른 후보와도 같으면 지금처럼 메뉴를 띄우지 않는다. 줄을 바꾸려던 Enter를 가로채지 않는다.
+    #[test]
+    fn other_names_come_before_snippets() {
+        let found = snippets_at("SELECT em| FROM users em", Trigger::Typed);
+        assert_eq!(labels(&found), [""; 0]);
+        let found = snippets_at("SELECT em| FROM users em", Trigger::Invoked);
+        assert_eq!(rows(&found, "em").len(), 2);
+    }
+
+    /// 식이나 키워드를 치는 자리에서만 낸다.
+    #[test]
+    fn snippets_stay_out_of_other_places() {
+        for marked in [
+            "SELECT * FROM em|",
+            "SELECT users.em| FROM users",
+            "SELECT 1::em|",
+            "SELECT 'em|'",
+            "SELECT * FROM users em|",
+        ] {
+            let found = snippets_at(marked, Trigger::Invoked);
+            assert_eq!(rows(&found, "emx"), [], "{marked}");
+        }
+        assert_eq!(rows(&snippets_at("em|", Trigger::Typed), "emx").len(), 1);
+    }
+
+    /// 둘째 줄부터 친 줄의 들여쓰기를 붙인다. 이름 앞의 글은 들여쓰기가 아니다.
+    #[test]
+    fn snippets_keep_the_indent() {
+        for (marked, insert) in [
+            ("SELECT 1;\n  \temx|", "a\n  \tb"),
+            ("  SELECT emx|", "a\n  b"),
+            ("SELECT emx|", "a\nb"),
+        ] {
+            let found = snippets_at(marked, Trigger::Typed);
+            assert_eq!(rows(&found, "emx"), [("템플릿", insert)], "{marked}");
+        }
     }
 }

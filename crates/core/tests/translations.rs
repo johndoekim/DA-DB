@@ -232,9 +232,9 @@ fn has_korean(text: &str) -> bool {
     text.chars().any(|c| matches!(c, '가'..='힣' | 'ㄱ'..='ㅣ'))
 }
 
-/// `{이름}`, `{이름:형식}`의 이름들. 번호와 빈 자리는 뺀다.
+/// `{이름}`, `{이름:형식}`의 이름들. 번호와 빈 자리, SQL 템플릿의 채울 자리(`${이름}`)는 뺀다.
 fn names(text: &str) -> BTreeSet<String> {
-    let text = text.replace("{{", "").replace("}}", "");
+    let text = text.replace("{{", "").replace("}}", "").replace("${", "");
     text.split('{')
         .skip(1)
         .filter_map(|rest| rest.split(['}', ':']).next())
@@ -439,6 +439,7 @@ fn checker_finds_missing_text() {
         // "주석"
         const A: Text = Text::new("저장", "Save");
         #[expect(lint, reason = "이유")]
+        const B: Text = Text::new("SELECT ${열}", "SELECT ${column}");
         fn f(n: u64, c: char) -> String {
             let rows_en = 1;
             assert!(c != '"', "개발자용");

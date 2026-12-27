@@ -36,6 +36,7 @@ mod plan;
 mod result;
 mod schema_map;
 mod server_status;
+mod snippet;
 mod sql_check;
 mod stats;
 mod table_design;
@@ -146,6 +147,10 @@ pub use result::{
 pub use schema_map::{LinkRow, MappedTable, SchemaMap, TableLink, links_of};
 pub use server_status::{
     StatusGraph, StatusLine, StatusSample, StatusSource, StatusUnit, status_values,
+};
+pub use snippet::{
+    ExpandedSnippet, Snippet, SnippetNameProblem, builtin_snippets, expand_snippet,
+    snippet_name_problem,
 };
 pub use sql_check::{
     ClientCopy, ColumnClauses, CountScope, MASKED_VALUE, Risk, RiskKind, ServerMatching, ServerSql,

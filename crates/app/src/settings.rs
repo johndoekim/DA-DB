@@ -16,7 +16,7 @@ use dadb_config::{
     CompletionSettings, ExportSettings, LoadedSettings, Settings, SettingsProblem, read_settings,
     write_settings,
 };
-use dadb_core::tr;
+use dadb_core::{Snippet, builtin_snippets, tr};
 use gpui_kit::{App, Global, Task};
 
 use crate::diagnostics::{self, SavedFile};
@@ -57,6 +57,11 @@ impl AppSettings {
     pub fn completion(cx: &App) -> CompletionSettings {
         cx.try_global::<Self>()
             .map_or_else(Default::default, |current| current.settings.completion)
+    }
+
+    /// SQL 템플릿(#178).
+    pub fn snippets(_: &App) -> Vec<Snippet> {
+        builtin_snippets()
     }
 
     /// 내보내기 창의 처음 값.
