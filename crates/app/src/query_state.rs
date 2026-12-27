@@ -208,6 +208,11 @@ fn undo_text(undo: &crate::session::Undo) -> String {
             "Could not undo it: {}. Check the transaction state and roll back",
             query_error_text(error)
         ),
+        Undo::NoTransaction => tr!(
+            "이 데이터베이스에는 트랜잭션이 없어 앞서 실행한 문장은 저장된 채로 남습니다",
+            "This database has no transactions, so statements that already ran stay applied"
+        )
+        .to_owned(),
         Undo::LeftFailed => tr!(
             "앞서 연 트랜잭션이 실패 상태가 됐습니다. 롤백해야 다음 문장을 실행할 수 있습니다",
             "The transaction opened earlier is now in a failed state. Roll back before you \

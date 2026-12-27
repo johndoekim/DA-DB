@@ -16,10 +16,10 @@ use dadb_core::{
     CandidateGroup, Completeness, CompletionSite, DerivedColumn, DerivedKind, ExpandedSnippet,
     FunctionKind, KeywordCase, MatchRank, ObjectDetail, ObjectGroup, Place, RelationKind,
     RelationPlace, RelationRef, RelationRole, RelationSource, RoutineKind, Snippet, SqlDialect,
-    StarSources, StatementIndex, Text, builtin_functions, builtin_types, completion_keywords,
-    completion_site, display_label, expand_snippet, is_exact_match, is_function_keyword,
-    match_rank, plural, quote_identifier, rank_candidates, same_name, suggest_alias, tr, tr_format,
-    type_may_be_omitted,
+    StarSources, StatementIndex, Text, builtin_functions, builtin_name, builtin_types,
+    completion_keywords, completion_site, display_label, expand_snippet, is_exact_match,
+    is_function_keyword, match_rank, plural, quote_identifier, rank_candidates, same_name,
+    suggest_alias, tr, tr_format, type_may_be_omitted,
 };
 use gpui_kit::component::input::{Rope, RopeExt as _, highlight_contains};
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
@@ -438,7 +438,7 @@ fn describe(
             )
         }
         Kind::Function(kind) => {
-            let function = keyword_case.apply(name);
+            let function = builtin_name(name, keyword_case, dialect);
             (
                 function.clone().into_owned(),
                 function_kind_text(*kind).to_owned(),
@@ -446,7 +446,7 @@ fn describe(
             )
         }
         Kind::Type => {
-            let type_name = keyword_case.apply(name);
+            let type_name = builtin_name(name, keyword_case, dialect);
             (
                 type_name.clone().into_owned(),
                 TYPE_DETAIL.get().to_owned(),
@@ -2338,6 +2338,22 @@ mod tests {
         assert_eq!(rows(&found, "INTEGER"), [("타입", "INTEGER ")]);
         let found = with_settings(None, "SELECT 1::INTE|", Trigger::Typed, lower);
         assert_eq!(rows(&found, "integer"), [("타입", "integer ")]);
+    }
+
+    /// ClickHouse(#185)의 함수와 타입은 이름의 대소문자를 가려, 키워드를 어떻게 쓰든 서버의 이름 그대로 넣는다.
+    #[test]
+    fn clickhouse_names_keep_their_case() {
+        for (sql, label, inserted) in [
+            ("SELECT todatet", "toDateTime", "toDateTime("),
+            ("select UNIQEX", "uniqExact", "uniqExact("),
+            ("SELECT x::lowc", "LowCardinality", "LowCardinality "),
+        ] {
+            let text = Rope::from(sql);
+            let dialect = SqlDialect::ClickHouse;
+            let found = suggest(&text, sql.len(), Trigger::Typed, None, dialect);
+            let inserts: Vec<&str> = rows(&found, label).iter().map(|row| row.1).collect();
+            assert_eq!(inserts, [inserted], "{sql}: {:?}", labels(&found));
+        }
     }
 
     /// 별칭 붙이기를 끄면 관계 이름만 넣는다.

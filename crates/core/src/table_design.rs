@@ -492,6 +492,8 @@ impl ReferentialAction {
                 Self::SetNull,
                 Self::SetDefault,
             ],
+            // 외래 키가 없다.
+            SqlDialect::ClickHouse => &[],
         }
     }
 }
@@ -627,6 +629,9 @@ impl ForeignDraft {
 /// DB에 따라 되거나 안 되는 것.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesignFeature {
+    /// 화면에서 테이블을 만들고 고치기. 되지 않는 DB(ClickHouse)는 엔진과 정렬 키를 정해야 해서 SQL로 만든다. 이름을 바꾸거나
+    /// 지우는 것은 된다.
+    Tables,
     /// 이미 있는 열의 타입, NULL, 기본값을 바꾸기.
     ChangeColumn,
     /// 이미 있는 테이블의 제약과 기본 키를 바꾸기.
@@ -645,13 +650,18 @@ pub enum DesignFeature {
 #[must_use]
 pub const fn supports(dialect: SqlDialect, feature: DesignFeature) -> bool {
     match feature {
+        DesignFeature::Tables => !matches!(dialect, SqlDialect::ClickHouse),
         DesignFeature::ChangeColumn
         | DesignFeature::ChangeConstraints
-        | DesignFeature::Comments => !matches!(dialect, SqlDialect::Sqlite),
+        | DesignFeature::Comments => {
+            !matches!(dialect, SqlDialect::Sqlite | SqlDialect::ClickHouse)
+        }
         DesignFeature::Conversion | DesignFeature::Cascade => {
             matches!(dialect, SqlDialect::Postgres)
         }
-        DesignFeature::Transaction => !matches!(dialect, SqlDialect::MySql),
+        DesignFeature::Transaction => {
+            !matches!(dialect, SqlDialect::MySql) && dialect.has_transactions()
+        }
     }
 }
 
@@ -704,6 +714,8 @@ pub const fn common_types(dialect: SqlDialect) -> &'static [&'static str] {
             "uniqueidentifier",
             "varbinary(max)",
         ],
+        // 화면에서 테이블을 만들지 않는다([`DesignFeature::Tables`]).
+        SqlDialect::ClickHouse => &[],
     }
 }
 
@@ -736,6 +748,7 @@ pub fn create_table_sql(
         SqlDialect::MySql => mysql::create(schema, draft),
         SqlDialect::Sqlite => sqlite::create(schema, draft),
         SqlDialect::SqlServer => sqlserver::create(schema, draft),
+        SqlDialect::ClickHouse => return Err(DraftProblem::Unsupported),
     };
     Ok(TableChange {
         statements,
@@ -760,6 +773,7 @@ pub fn alter_table_sql(
         SqlDialect::MySql => mysql::alter(&changes),
         SqlDialect::Sqlite => sqlite::alter(&changes),
         SqlDialect::SqlServer => sqlserver::alter(&changes),
+        SqlDialect::ClickHouse => return Err(DraftProblem::Unsupported),
     };
     let names = |objects: &[&ObjectInfo]| -> Vec<String> {
         let named = objects.iter().filter_map(|object| object.name.as_deref());

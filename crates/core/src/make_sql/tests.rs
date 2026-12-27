@@ -198,3 +198,28 @@ fn long_in_lists_wrap_inside_the_line() {
     assert!(list.text.starts_with("(100000, 100001, "));
     assert!(list.text.ends_with(", 100099)"));
 }
+
+/// `UPDATE … SET`은 새 서버의 일부 테이블만 받아 `ALTER TABLE … UPDATE`로 쓴다. 조건이 비면 문법 오류다.
+#[test]
+fn clickhouse_updates_alter_the_table() {
+    let made = |kind, columns: &[ColumnMeta]| {
+        statement_template(kind, ("app", "users"), columns, SqlDialect::ClickHouse)
+    };
+    let columns = [key("id"), plain("name"), plain("email")];
+    assert_eq!(
+        made(StatementKind::Update, &columns),
+        "ALTER TABLE app.users\nUPDATE name = :name, email = :email\nWHERE id = :id;"
+    );
+    assert_eq!(
+        made(StatementKind::Update, &columns[1..]),
+        "ALTER TABLE app.users\nUPDATE name = :name, email = :email\nWHERE ;"
+    );
+    assert_eq!(
+        made(StatementKind::Delete, &columns),
+        "DELETE FROM app.users\nWHERE id = :id;"
+    );
+    assert_eq!(
+        made(StatementKind::Insert, &columns),
+        "INSERT INTO app.users (id, name, email)\nVALUES (:id, :name, :email);"
+    );
+}

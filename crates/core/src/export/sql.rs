@@ -42,6 +42,8 @@ pub fn insert_prefix<'a>(
 ///   `\` 바로 뒤에 줄바꿈이 있는 글자는 `CAST(0x… AS nvarchar(max))`로 쓴다.
 ///   날짜와 시각 사이는 `T`로 잇고 오프셋은 `+09:00`으로 쓴다. `datetime` 열은 공백으로 이은 글자를 서버의 언어
 ///   설정(`DATEFORMAT`)대로 읽어 일과 월이 바뀔 수 있다.
+/// - `ClickHouse`: 바이트열은 `x'…'`, 무한대와 `NaN`은 `inf`·`-inf`·`nan`, 시점은 `toDateTime64('…', 6, 'UTC')`다. 글자는
+///   `MySQL`처럼 쓴다.
 /// - 그 밖은 [`Value::write_plain`] 글자를 글자 리터럴로 쓴다. `'`는 `''`다. `MySQL`에는 기본 `sql_mode`(백슬래시
 ///   이스케이프)에 맞춰 `\`를 `\\`로, NUL을 `\0`으로 쓴다. `SQLite`에는 NUL을 `' || char(0) || '`로 잇는다. `SQLite`는
 ///   따옴표 글자 안의 NUL에서 문장을 끊어 읽기 때문이다.
@@ -99,6 +101,8 @@ pub(crate) fn write_literal(
             SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::SqlServer => {
                 write_text_literal(out, &display_float(*value), dialect, escapes);
             }
+            SqlDialect::ClickHouse if value.is_nan() => out.push_str("nan"),
+            SqlDialect::ClickHouse => out.push_str(if *value > 0.0 { "inf" } else { "-inf" }),
         },
         Value::Decimal(text) if is_json_number(text) => out.push_str(text),
         Value::Bytes(bytes) => {
@@ -108,6 +112,7 @@ pub(crate) fn write_literal(
                 (SqlDialect::Postgres, Escapes::ModeIndependent) => out.push_str("E'\\\\x"),
                 (SqlDialect::MySql | SqlDialect::Sqlite, _) => out.push_str("X'"),
                 (SqlDialect::SqlServer, _) => out.push_str("0x"),
+                (SqlDialect::ClickHouse, _) => out.push_str("x'"),
             }
             bytes.iter().for_each(|&byte| push_hex(out, byte));
             if dialect != SqlDialect::SqlServer {
@@ -122,6 +127,13 @@ pub(crate) fn write_literal(
             let micros = at.micros();
             let (seconds, rest) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
             let _ = write!(out, "FROM_UNIXTIME({seconds}.{rest:06})");
+        }
+        // 글자로 쓰면 열이나 서버의 시간대로 읽는다.
+        Value::TimestampTz(at) if dialect == SqlDialect::ClickHouse => {
+            let mut plain = String::new();
+            Value::Timestamp(at.utc()).write_plain(&mut plain, zone);
+            let digits = plain.rsplit_once('.').map_or(0, |(_, digits)| digits.len());
+            let _ = write!(out, "toDateTime64('{plain}', {digits}, 'UTC')");
         }
         Value::Timestamp(_) | Value::TimestampTz(_) if dialect == SqlDialect::SqlServer => {
             let start = out.len();
@@ -213,8 +225,8 @@ pub(crate) fn write_text_literal(
     for ch in text.chars() {
         match (ch, dialect) {
             ('\'', _) => out.push_str("''"),
-            ('\\', SqlDialect::MySql) => out.push_str("\\\\"),
-            ('\0', SqlDialect::MySql) => out.push_str("\\0"),
+            ('\\', SqlDialect::MySql | SqlDialect::ClickHouse) => out.push_str("\\\\"),
+            ('\0', SqlDialect::MySql | SqlDialect::ClickHouse) => out.push_str("\\0"),
             ('\0', SqlDialect::Sqlite) => out.push_str("' || char(0) || '"),
             (ch, _) => out.push(ch),
         }

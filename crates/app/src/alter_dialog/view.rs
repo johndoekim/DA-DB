@@ -175,6 +175,10 @@ pub fn rename_warning(dialect: SqlDialect) -> Option<&'static str> {
             "뷰, 함수, 프로시저, 트리거에 적힌 이름은 바뀌지 않습니다",
             "The name is not updated inside views, functions, procedures and triggers"
         )),
+        SqlDialect::ClickHouse => Some(tr!(
+            "뷰와 딕셔너리에 적힌 이름은 바뀌지 않습니다",
+            "The name is not updated inside views and dictionaries"
+        )),
         SqlDialect::Sqlite => None,
     }
 }

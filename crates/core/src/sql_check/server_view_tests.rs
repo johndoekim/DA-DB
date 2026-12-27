@@ -14,6 +14,7 @@ const PG: SqlDialect = SqlDialect::Postgres;
 const MY: SqlDialect = SqlDialect::MySql;
 const LITE: SqlDialect = SqlDialect::Sqlite;
 const MS: SqlDialect = SqlDialect::SqlServer;
+const CH: SqlDialect = SqlDialect::ClickHouse;
 
 const SEOUL: FixedOffset = FixedOffset::from_seconds(9 * 3600);
 
@@ -729,5 +730,77 @@ fn count_scope_tells_what_the_other_connection_sees() {
     assert_eq!(
         CountScope::of(MS, InTransaction),
         CountScope::WithUncommitted
+    );
+}
+
+/// `ClickHouse`는 `FROM`으로 시작하는 문장과 설정이 붙은 문장도 감싼다. 맨 바깥에만 쓰는 `FORMAT`과 `INTO OUTFILE`은 감싸지
+/// 않는다.
+#[test]
+fn clickhouse_reads_are_wrapped() {
+    let two = columns(&["count()", "b"]);
+    for sql in [
+        "SELECT count(), b FROM t FINAL SETTINGS max_threads = 1",
+        "FROM t SELECT a, b",
+        "WITH 1 AS x SELECT x, 2",
+        "SELECT 1, 2 UNION ALL SELECT 3, 4",
+    ] {
+        assert!(can_query_on_server(sql, CH, &two), "{sql}");
+    }
+    for sql in [
+        "SELECT 1, 2 FORMAT CSV",
+        "SHOW TABLES",
+        "INSERT INTO t SELECT 1, 2",
+    ] {
+        assert!(!can_query_on_server(sql, CH, &two), "{sql}");
+    }
+    assert_eq!(
+        sorted("SELECT 1, 2", CH, &two, 1, SortDirection::Descending).as_deref(),
+        Some("SELECT * FROM (\nSELECT 1, 2\n) AS dadb_result ORDER BY 2 DESC")
+    );
+    assert_eq!(
+        server_count_sql("SELECT 1, 2", CH, &two, &[], &SEOUL).as_deref(),
+        Ok("SELECT COUNT(*) FROM (\nSELECT 1, 2\n) AS dadb_result")
+    );
+}
+
+/// 값은 열의 타입으로 견준다. 글자가 되는 열은 `toString`으로 바꿔 찾는다.
+#[test]
+fn clickhouse_filters() {
+    let columns = [
+        ColumnInfo::new("count()", "UInt64", K::Int),
+        ColumnInfo::new("f", "Float32", K::Float),
+        ColumnInfo::new("e", "Enum8('a' = 1)", K::Text),
+        ColumnInfo::new("u", "UUID", K::Uuid),
+        ColumnInfo::new("s", "String", K::Text),
+    ];
+    let condition = |col, op, text: &str| {
+        let view = ServerView {
+            filters: vec![filter(col, op, text, &columns[col])],
+            ..ServerView::default()
+        };
+        server_view_sql("SELECT * FROM t", CH, &columns, &view, &SEOUL).map(|server| {
+            let (_, condition) = server.sql.split_once(" WHERE ").expect("조건이 있다");
+            (condition.to_owned(), server.matching)
+        })
+    };
+    let ok = |text: &str, matching| Ok((text.to_owned(), matching));
+    assert_eq!(
+        condition(0, Op::Equal, "3"),
+        ok("dadb_result.`count()` = 3", Same)
+    );
+    assert_eq!(
+        condition(1, Op::Greater, "0.1"),
+        ok("dadb_result.f > '0.1'", Same)
+    );
+    assert_eq!(
+        condition(4, Op::Contains, "a'b"),
+        ok(
+            "positionCaseInsensitiveUTF8(dadb_result.s, 'a''b') > 0",
+            DatabaseRules
+        )
+    );
+    assert_eq!(
+        condition(2, Op::Equal, "b"),
+        ok("toString(dadb_result.e) = 'b'", Same)
     );
 }

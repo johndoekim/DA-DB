@@ -1,7 +1,7 @@
 //! 비밀값이 든 문장을 가린다(#64). 실행 기록처럼 SQL을 파일에 남기기 전에 부른다(CLAUDE.md 7절).
 //!
 //! 판별은 낱말로 한다. 비밀번호 낱말(`PASSWORD`, `…_PASSWORD`, MySQL `IDENTIFIED`, SQLite `PRAGMA key`·`rekey`·
-//! `hexkey`·`hexrekey`, `ATTACH … KEY`, T-SQL의 비밀번호를 받는 시스템 프로시저·암호 함수와 `@password` 같은 이름)이 있는
+//! `hexkey`·`hexrekey`, `ATTACH … KEY`, ClickHouse `IDENTIFIED`와 다른 서버에 붙는 함수·엔진(`remote(…)`, `MySQL(…)`, `S3(…)`), T-SQL의 비밀번호를 받는 시스템 프로시저·암호 함수와 `@password` 같은 이름)이 있는
 //! 문장은 모든 문자열 값을 `'***'`로 바꾼다(SQLite 키 문장은 큰따옴표 값도, T-SQL은 `PASSWORD = 0x… HASHED`의 해시도). 그 밖의
 //! 문장에서는 다음 값만 바꾼다.
 //! - 연결 문자열처럼 보이는 값: `password=`·`pwd=`가 들었거나 `scheme://user:secret@host` 꼴
@@ -27,6 +27,34 @@ pub const MASKED_VALUE: &str = "'***'";
 
 /// SQLite 확장(`SQLCipher` 등)에서 암호화 키를 넣는 `PRAGMA` 이름.
 const SQLITE_KEY_PRAGMAS: [&str; 4] = ["KEY", "REKEY", "HEXKEY", "HEXREKEY"];
+
+/// 비밀번호나 키를 인수로 받는 `ClickHouse`의 테이블 함수와 테이블 엔진, 딕셔너리 소스(대문자). 이름 바로 뒤에 `(`가 올 때만 본다.
+const CLICKHOUSE_SECRET_CALLS: [&str; 24] = [
+    "AZUREBLOBSTORAGE",
+    "AZUREBLOBSTORAGECLUSTER",
+    "AZUREQUEUE",
+    "COSN",
+    "DELTALAKE",
+    "DELTALAKES3",
+    "GCS",
+    "HUDI",
+    "ICEBERG",
+    "ICEBERGS3",
+    "JDBC",
+    "MATERIALIZEDPOSTGRESQL",
+    "MONGODB",
+    "MYSQL",
+    "NATS",
+    "ODBC",
+    "OSS",
+    "POSTGRESQL",
+    "RABBITMQ",
+    "REDIS",
+    "REMOTE",
+    "REMOTESECURE",
+    "S3",
+    "S3QUEUE",
+];
 
 /// T-SQL에서 비밀값을 인수로 받는 시스템 프로시저와 암호 함수(대문자).
 const SQLSERVER_SECRET_WORDS: [&str; 7] = [
@@ -60,10 +88,11 @@ const HINTS: [&str; 10] = [
 /// `sql`에서 비밀값일 수 있는 문자열 값을 `'***'`로 바꾼다. 바꿀 것이 없으면 그대로 빌려 준다.
 #[must_use]
 pub fn mask_secrets(sql: &str, dialect: SqlDialect) -> Cow<'_, str> {
-    if !HINTS
+    let hinted = HINTS
         .iter()
-        .any(|hint| contains_ignore_ascii_case(sql, hint))
-    {
+        .any(|hint| contains_ignore_ascii_case(sql, hint));
+    // 값만 넘기는 부름(`mysql('h', 'db', 't', 'u', '…')`)에는 비밀번호 낱말이 없다.
+    if !hinted && dialect != SqlDialect::ClickHouse {
         return Cow::Borrowed(sql);
     }
     let tokens = tokenize(sql, dialect);
@@ -156,6 +185,15 @@ fn has_secret_word(sql: &str, statement: &[Token], dialect: SqlDialect) -> bool 
     let first = statement.iter().find(|token| token.kind == TokenKind::Word);
     match dialect {
         SqlDialect::MySql => words().any(|word| word.eq_ignore_ascii_case("IDENTIFIED")),
+        SqlDialect::ClickHouse => {
+            words().any(|word| word.eq_ignore_ascii_case("IDENTIFIED"))
+                || statement.windows(2).any(|pair| {
+                    pair[1].kind == TokenKind::LParen
+                        && CLICKHOUSE_SECRET_CALLS
+                            .iter()
+                            .any(|name| pair[0].is_word(sql, name))
+                })
+        }
         SqlDialect::Sqlite => {
             let pragma_key = first.is_some_and(|token| token.is_word(sql, "PRAGMA"))
                 && words().any(|word| {

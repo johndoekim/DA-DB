@@ -87,21 +87,23 @@ pub struct EditTransaction {
 }
 
 impl EditTransaction {
-    /// `dialect`와 지금 커밋 방식에 맞는 문장들. 저장점 이름은 사용자의 것과 겹치지 않을 이름이다.
+    /// `dialect`와 지금 커밋 방식에 맞는 문장들. 트랜잭션이 없는 DB면 `None`이다. 저장점 이름은 사용자의 것과 겹치지 않을
+    /// 이름이다.
     ///
     /// SQL Server의 여는 문장은 `NOCOUNT`도 끈다. 켜져 있으면 서버가 영향받은 행 수를 알리지 않아, 문장마다 행 하나가
     /// 바뀌었는지 볼 수 없다. 수동 커밋에서는 `BEGIN TRAN`이 트랜잭션을 둘 겹쳐 열어 커밋 한 번으로 저장되지 않으므로, 여는 동안만
     /// 수동 커밋을 끈다.
     #[must_use]
-    pub fn new(dialect: SqlDialect, mode: CommitMode) -> Self {
+    pub fn new(dialect: SqlDialect, mode: CommitMode) -> Option<Self> {
         match dialect {
-            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => Self {
+            SqlDialect::ClickHouse => None,
+            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => Some(Self {
                 begin: "BEGIN",
                 savepoint: "SAVEPOINT dadb_edit",
                 release: Some("RELEASE SAVEPOINT dadb_edit"),
                 rollback_to: "ROLLBACK TO SAVEPOINT dadb_edit",
-            },
-            SqlDialect::SqlServer => Self {
+            }),
+            SqlDialect::SqlServer => Some(Self {
                 begin: match mode {
                     CommitMode::Auto => "SET NOCOUNT OFF; BEGIN TRAN",
                     CommitMode::Manual => {
@@ -112,7 +114,7 @@ impl EditTransaction {
                 savepoint: "SET NOCOUNT OFF; SAVE TRAN dadb_edit",
                 release: None,
                 rollback_to: "ROLLBACK TRAN dadb_edit",
-            },
+            }),
         }
     }
 }
@@ -140,7 +142,10 @@ impl StatementGuard {
                 release: "RELEASE SAVEPOINT dadb_part",
                 rollback: "ROLLBACK TO SAVEPOINT dadb_part",
             }),
-            SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => None,
+            SqlDialect::MySql
+            | SqlDialect::Sqlite
+            | SqlDialect::SqlServer
+            | SqlDialect::ClickHouse => None,
         }
     }
 }

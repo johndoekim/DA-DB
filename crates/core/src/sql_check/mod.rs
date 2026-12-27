@@ -23,10 +23,12 @@
 //! SQLite([`SqlDialect::Sqlite`])는 `CREATE TRIGGER`의 `BEGIN … END` 본문 안에서 나누지 않는다. 드라이버가 둘째 문장이
 //! 든 SQL을 거절하므로 잘못 나눈 문장은 실행되지 않는다.
 //!
-//! SQL Server([`SqlDialect::SqlServer`])의 나누기와 판별은 규칙이 달라 `tsql` 모듈에 있다(#76).
+//! SQL Server([`SqlDialect::SqlServer`])의 나누기와 판별은 규칙이 달라 `tsql` 모듈에 있다(#76). ClickHouse
+//! ([`SqlDialect::ClickHouse`])의 판별은 `clickhouse` 모듈에 있다(#185).
 //!
 //! 클라이언트만 아는 줄(T-SQL `GO`, MySQL `DELIMITER`)은 어느 문장에도 들지 않고 늘 문장을 끝낸다.
 
+mod clickhouse;
 mod copy;
 mod ddl;
 pub(crate) mod lexer;
@@ -73,6 +75,8 @@ pub enum SqlDialect {
     Sqlite,
     /// SQL Server(T-SQL).
     SqlServer,
+    /// ClickHouse.
+    ClickHouse,
 }
 
 impl SqlDialect {
@@ -84,7 +88,15 @@ impl SqlDialect {
             Self::MySql => "MySQL·MariaDB",
             Self::Sqlite => "SQLite",
             Self::SqlServer => "SQL Server",
+            Self::ClickHouse => "ClickHouse",
         }
+    }
+
+    /// 여러 문장을 묶어 커밋하거나 되돌릴 수 있는지(#185). 없으면 문장마다 바로 저장된다. 화면은 수동 커밋을 고르는 칸과
+    /// 단추를 보이지 않고, 저장하기 전에 되돌릴 수 있어야 하는 셀 편집을 하지 않는다.
+    #[must_use]
+    pub const fn has_transactions(self) -> bool {
+        !matches!(self, Self::ClickHouse)
     }
 }
 
@@ -490,6 +502,7 @@ fn statement_ranges(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Ran
             SqlDialect::MySql => mysql_statement_ranges(sql, batch),
             SqlDialect::Sqlite => sqlite_statement_ranges(sql, batch),
             SqlDialect::SqlServer => tsql::batch_ranges(sql, batch),
+            SqlDialect::ClickHouse => clickhouse::statement_ranges(batch),
         };
         out.extend(
             ranges
@@ -947,6 +960,7 @@ impl<'a> Statement<'a> {
             // 하지 않는다(최종 검토). 그래서 `PRAGMA`는 모두 트랜잭션 없이 실행한다.
             SqlDialect::Sqlite => !self.is_any(0, &["VACUUM", "ATTACH", "DETACH", "PRAGMA"]),
             SqlDialect::MySql | SqlDialect::SqlServer => true,
+            SqlDialect::ClickHouse => false,
         }
     }
 
@@ -989,7 +1003,7 @@ impl<'a> Statement<'a> {
     fn is_commit(&self) -> bool {
         let end = match self.dialect {
             SqlDialect::Postgres | SqlDialect::Sqlite => self.is(0, "END"),
-            SqlDialect::MySql | SqlDialect::SqlServer => false,
+            SqlDialect::MySql | SqlDialect::SqlServer | SqlDialect::ClickHouse => false,
         };
         end || (self.is(0, "COMMIT") && !self.is(1, "PREPARED"))
     }
@@ -1025,13 +1039,14 @@ impl<'a> Statement<'a> {
     }
 
     fn risks(&self) -> Vec<Risk> {
-        let found = if self.dialect == SqlDialect::SqlServer {
-            tsql::risks(self)
-        } else {
-            self.starts()
+        let found = match self.dialect {
+            SqlDialect::SqlServer => tsql::risks(self),
+            SqlDialect::ClickHouse => clickhouse::risks(self),
+            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => self
+                .starts()
                 .into_iter()
                 .filter_map(|(start, end)| self.risk_at(start, end))
-                .collect()
+                .collect(),
         };
         found
             .into_iter()
@@ -1049,7 +1064,7 @@ impl<'a> Statement<'a> {
         self.tokens[index].span.start
     }
 
-    /// `start`에서 시작하는 문장(범위 끝 `end`)의 판정.
+    /// `start`에서 시작하는 문장(범위 끝 `end`)의 판정. T-SQL과 `ClickHouse`는 저마다의 모듈이 본다.
     fn risk_at(&self, start: usize, end: usize) -> Option<Found> {
         let mysql = self.dialect == SqlDialect::MySql;
         if mysql && self.is(start, "PREPARE") {
@@ -1064,7 +1079,7 @@ impl<'a> Statement<'a> {
                 return None;
             }
             let modifiers = match self.dialect {
-                SqlDialect::Postgres | SqlDialect::SqlServer => 0,
+                SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse => 0,
                 SqlDialect::MySql => (start + 1..end)
                     .take_while(|&index| self.is_any(index, &MYSQL_DML_MODIFIERS))
                     .count(),
@@ -1183,6 +1198,9 @@ impl<'a> Statement<'a> {
     /// `WITH` 절 뒤의 본문 문장 시작: 같은 깊이에서 `)` 뒤에 처음 나오는 본문 단어. 쉼표 바로 뒤의 단어는 CTE 이름이다
     /// (`merge`는 예약어가 아니라 이름이 될 수 있다).
     fn with_main(&self, from: usize, end: usize) -> Option<usize> {
+        if self.dialect == SqlDialect::ClickHouse {
+            return clickhouse::with_main(self, from, end);
+        }
         let mut seen_group = false;
         let mut after_comma = false;
         for index in self.same_depth(from, end) {
@@ -1209,6 +1227,9 @@ impl<'a> Statement<'a> {
     fn explain_options(&self, from: usize, end: usize) -> (bool, usize) {
         if self.dialect == SqlDialect::Sqlite {
             return (false, from);
+        }
+        if self.dialect == SqlDialect::ClickHouse {
+            return clickhouse::explain_options(self, from);
         }
         let mut analyze = false;
         let mut index = from;
@@ -1280,7 +1301,9 @@ impl<'a> Statement<'a> {
     /// `ALTER TABLE` 뒤 같은 깊이에서 열을 지우는 `DROP`의 위치.
     fn column_drop(&self, from: usize, end: usize) -> Option<usize> {
         let not_column = |index: usize| match self.dialect {
-            SqlDialect::Postgres | SqlDialect::SqlServer => self.is_any(index, &NOT_COLUMN_DROP),
+            SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse => {
+                self.is_any(index, &NOT_COLUMN_DROP)
+            }
             SqlDialect::MySql => {
                 self.is_any(index, &NOT_COLUMN_DROP) || self.is_any(index, &MYSQL_NOT_COLUMN_DROP)
             }
@@ -1337,6 +1360,9 @@ impl<'a> Statement<'a> {
     fn is_read(&self) -> bool {
         if self.dialect == SqlDialect::SqlServer {
             return tsql::is_read(self);
+        }
+        if self.dialect == SqlDialect::ClickHouse {
+            return clickhouse::is_read(self);
         }
         let writes_in_group = self.tokens.iter().enumerate().any(|(index, token)| {
             token.kind == TokenKind::LParen && self.is_any(index + 1, &WRITE_WORDS)
@@ -1398,8 +1424,9 @@ impl<'a> Statement<'a> {
         if self.dialect == SqlDialect::SqlServer {
             return tsql::lifts(self);
         }
-        // SQLite는 파일을 읽기 전용으로 열어서 SQL로 풀 길이 없다.
-        if self.dialect == SqlDialect::Sqlite || self.is(0, "SHOW") {
+        // SQLite는 파일을 읽기 전용으로 열고 ClickHouse는 요청마다 읽기 전용을 걸어서 SQL로 풀 길이 없다.
+        if matches!(self.dialect, SqlDialect::Sqlite | SqlDialect::ClickHouse) || self.is(0, "SHOW")
+        {
             return false;
         }
         let read_write = (0..self.tokens.len())
@@ -1471,6 +1498,9 @@ mod sqlite_tests;
 
 #[cfg(test)]
 mod sqlserver_tests;
+
+#[cfg(test)]
+mod clickhouse_tests;
 
 #[cfg(test)]
 mod copy_tests;

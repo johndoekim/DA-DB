@@ -134,7 +134,7 @@ impl EditTarget {
     pub fn needs_column_sources(dialect: SqlDialect) -> bool {
         match dialect {
             SqlDialect::MySql | SqlDialect::SqlServer => true,
-            SqlDialect::Postgres | SqlDialect::Sqlite => false,
+            SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse => false,
         }
     }
 
@@ -168,6 +168,12 @@ impl EditTarget {
 /// 결과를 고칠 수 없는 까닭. 화면에 그대로 보인다.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NotEditable {
+    /// 이 DB의 테이블은 고치지 않는다. 저장하기 전에 되돌릴 수 있는 트랜잭션도, 행 하나를 가리킬 키도 없다(ClickHouse).
+    #[error("{}", tr!(
+        "이 데이터베이스의 테이블은 결과에서 편집할 수 없습니다. SQL로 바꾸세요",
+        "Tables in this database cannot be edited from results. Change them with SQL"
+    ))]
+    Unsupported,
     /// 문장이 테이블 하나만 읽는 `SELECT`(나 `TABLE`)가 아니다.
     #[error("{}", tr!(
         "테이블 하나만 읽는 조회 결과만 편집할 수 있습니다(조인, 서브쿼리, UNION, WITH, 여러 \
@@ -213,13 +219,16 @@ pub enum NotEditable {
 ///
 /// # Errors
 ///
-/// 고칠 수 없으면 그 까닭([`NotEditable::NotOneRelation`], [`NotEditable::NoTableColumns`],
+/// 고칠 수 없으면 그 까닭([`NotEditable::Unsupported`], [`NotEditable::NotOneRelation`], [`NotEditable::NoTableColumns`],
 /// [`NotEditable::OtherRelation`]).
 pub fn edit_relation(
     statement: &str,
     dialect: SqlDialect,
     origins: &[Option<OriginName>],
 ) -> Result<EditRelation, NotEditable> {
+    if !dialect.has_transactions() {
+        return Err(NotEditable::Unsupported);
+    }
     let (schema, relation) =
         source_relation_name(statement, dialect).ok_or(NotEditable::NotOneRelation)?;
     let mut found = origins.iter().flatten();

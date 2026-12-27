@@ -14,10 +14,11 @@ use dadb_config::{
 };
 use dadb_core::{
     AccessMode, AuthFailure, BackupScope, BackupUnit, ClientCertRefusal, ClientKeyProblem,
-    CommitMode, ConnectError, MaintenanceTarget, ObjectDetail, ObjectGroup, ObjectInfo,
-    RelationKind, RelationTarget, SessionTools, SqlDialect, StatementKind, Text, TlsFailure,
-    TlsMode, TransactionStatus, Transport, can_drop, display_label, plural, preview_select,
-    qualified_name, quote_identifier, scoped_name, table_select, tr, tr_format,
+    CommitMode, ConnectError, DesignFeature, MaintenanceTarget, ObjectDetail, ObjectGroup,
+    ObjectInfo, RelationKind, RelationTarget, SessionTools, SqlDialect, StatementKind, Text,
+    TlsFailure, TlsMode, TransactionStatus, Transport, can_drop, display_label, plural,
+    preview_select, qualified_name, quote_identifier, scoped_name, supports, table_select, tr,
+    tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -2253,7 +2254,11 @@ impl ConnectionPanel {
         id: NodeId,
         cx: &App,
     ) -> Option<(Text, Result<PanelEvent, ReadOnly>)> {
-        let tree = self.tree(live, cx)?;
+        let model = self.model(live)?.read(cx);
+        if !supports(model.dialect(), DesignFeature::Tables) {
+            return None;
+        }
+        let tree = model.tree();
         let node = tree.node(id);
         let (label, schema, table) = match (&node.kind, tree.parent(id)) {
             (NodeKind::Schema, _) => (MENU_CREATE_TABLE, node, None),

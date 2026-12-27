@@ -293,7 +293,7 @@ fn read_time(text: &str, dialect: SqlDialect) -> Option<Time> {
     /// 소수 초의 자릿수. 100나노초 눈금이다.
     const TICK_DIGITS: usize = 7;
     let max_digits = match dialect {
-        SqlDialect::SqlServer => TICK_DIGITS,
+        SqlDialect::SqlServer | SqlDialect::ClickHouse => TICK_DIGITS,
         SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => 6,
     };
     let (clock, fraction) = match text.split_once('.') {

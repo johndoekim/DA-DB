@@ -52,6 +52,19 @@ const NOT_ALIASES: &[&str] = &["set"];
 /// T-SQL의 것(`MERGE t USING s`, `DELETE t OUTPUT …`).
 const TSQL_NOT_ALIASES: &[&str] = &["using", "output"];
 
+/// `ClickHouse`의 `ALTER TABLE t …`에서 명령을 시작하는 단어.
+const CLICKHOUSE_NOT_ALIASES: &[&str] = &[
+    "add",
+    "clear",
+    "delete",
+    "drop",
+    "materialize",
+    "modify",
+    "move",
+    "rename",
+    "update",
+];
+
 /// 이 단어 뒤의 `UPDATE`는 문장이 아니다(`FOR UPDATE`, `FOR NO KEY UPDATE`, `DO UPDATE`, `ON UPDATE`, MERGE
 /// `THEN UPDATE`, 트리거 `BEFORE`·`AFTER`·`INSERT OR UPDATE`, `GRANT UPDATE`).
 const NOT_UPDATE_STATEMENT_AFTER: &[&str] = &[
@@ -131,7 +144,7 @@ const NOT_COLUMN_WORDS: &[&str] = &[
 
 /// 방언마다 더하는 [`NOT_COLUMN_WORDS`]. PostgreSQL `EXCLUDE`·`LIKE`, MySQL·MariaDB 인덱스(`INDEX`, `KEY`,
 /// `FULLTEXT`, `SPATIAL`)와 `LIKE`, MariaDB `PERIOD FOR`·`ADD SYSTEM VERSIONING`, `ADD PARTITION`, SQL Server `INDEX`·
-/// `PERIOD FOR`. 다른 방언에서는
+/// `PERIOD FOR`, ClickHouse `INDEX`·`PROJECTION`·`STATISTICS`. 다른 방언에서는
 /// 따옴표 없는 열 이름일 수 있다(PostgreSQL·SQLite의 `key`, `index`).
 fn not_column_words(dialect: SqlDialect) -> &'static [&'static str] {
     match dialect {
@@ -149,6 +162,7 @@ fn not_column_words(dialect: SqlDialect) -> &'static [&'static str] {
         SqlDialect::Sqlite => &[],
         // `PERIOD FOR SYSTEM_TIME`, 테이블 안의 인덱스
         SqlDialect::SqlServer => &["index", "period"],
+        SqlDialect::ClickHouse => &["index", "projection", "statistics"],
     }
 }
 
@@ -168,7 +182,7 @@ pub(super) fn completion_site(sql: &str, cursor: usize, dialect: SqlDialect) -> 
         open_comment,
     } = lex(sql, dialect);
     if inside_comment(sql, &comments, open_comment, cursor)
-        || inside_quoted_token(sql, &tokens, cursor)
+        || inside_quoted_token(sql, &tokens, cursor, dialect)
         || inside_parameter(sql, &tokens, cursor, dialect)
     {
         return nothing;
@@ -371,11 +385,11 @@ fn inside_comment(sql: &str, comments: &[Range<usize>], open_comment: bool, curs
 }
 
 /// 커서가 문자열(달러 따옴표 포함)이나 따옴표 식별자 안인지. 닫히지 않은 것은 끝(글 끝)도 안이다.
-fn inside_quoted_token(sql: &str, tokens: &[Token], cursor: usize) -> bool {
+fn inside_quoted_token(sql: &str, tokens: &[Token], cursor: usize, dialect: SqlDialect) -> bool {
     tokens.iter().any(|token| {
         let closed = match &token.kind {
             TokenKind::Str { body } => body.end < token.span.end,
-            TokenKind::QuotedIdent => quoted_ident_closed(&sql[token.span.clone()]),
+            TokenKind::QuotedIdent => quoted_ident_closed(&sql[token.span.clone()], dialect),
             _ => return false,
         };
         token.span.start < cursor
@@ -426,6 +440,18 @@ struct Frame {
     query: bool,
 }
 
+/// `index`의 `UPDATE`가 고칠 테이블이 뒤따르는 문장의 시작인지. `FOR UPDATE`, `ON UPDATE` 같은 것은 아니다.
+/// `ClickHouse`에서 문장 가운데의 `UPDATE`는 `ALTER TABLE t UPDATE a = 1`의 명령이다.
+fn update_starts(sql: &str, tokens: &[Token], index: usize, dialect: SqlDialect) -> bool {
+    let Some(before) = index.checked_sub(1) else {
+        return true;
+    };
+    dialect != SqlDialect::ClickHouse
+        && !NOT_UPDATE_STATEMENT_AFTER
+            .iter()
+            .any(|word| tokens[before].is_word(sql, word))
+}
+
 /// 토큰마다, 그 바로 뒤에 관계 이름이 올 수 있으면 그 자리의 종류와 열 별칭 자리. 괄호 깊이마다 지금 절과 쿼리가
 /// 나왔는지를 들고 앞에서부터 본다.
 ///
@@ -435,8 +461,10 @@ struct Frame {
 /// - MySQL 방언은 `STRAIGHT_JOIN` 뒤(별칭을 붙인다)와 문장을 시작하는 `DESCRIBE`·`DESC` 뒤(붙이지 않는다)도 관계
 ///   자리다. 문장 중간의 `DESC`는 정렬 방향이다.
 /// - T-SQL은 [`tsql_slot`]도 본다.
+/// - `ClickHouse`의 쿼리는 `FROM`으로 시작할 수 있고(`(FROM t SELECT a)`), `ARRAY JOIN` 뒤는 관계가 아니라 배열 열이다.
 pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
     let mysql = dialect == SqlDialect::MySql;
+    let clickhouse = dialect == SqlDialect::ClickHouse;
     let mut frames = vec![Frame {
         clause: None,
         query: true,
@@ -475,7 +503,7 @@ pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -
                 };
                 let from = token.is_word(sql, "from");
                 let update = token.is_word(sql, "update");
-                let describes = mysql
+                let describes = (mysql || clickhouse)
                     && index == 0
                     && (token.is_word(sql, "describe") || token.is_word(sql, "desc"));
                 // `IS [NOT] DISTINCT FROM`은 비교다. `SELECT DISTINCT FROM`(목록을 나중에 채움)은 관계 자리다.
@@ -483,15 +511,22 @@ pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -
                     && index.checked_sub(2).is_some_and(|at| {
                         tokens[at].is_word(sql, "is") || tokens[at].is_word(sql, "not")
                     });
+                let starts_query = clickhouse
+                    && index
+                        .checked_sub(1)
+                        .is_some_and(|before| tokens[before].kind == TokenKind::LParen);
+                let array_join = clickhouse && token.is_word(sql, "join") && after("array");
                 let place = if from {
-                    (frame.query && !distinct_from).then_some(RelationPlace::WithAlias)
+                    ((frame.query || starts_query) && !distinct_from)
+                        .then_some(RelationPlace::WithAlias)
+                } else if array_join {
+                    None
                 } else if token.is_word(sql, "join")
                     || (mysql && token.is_word(sql, "straight_join"))
                 {
                     Some(RelationPlace::WithAlias)
                 } else if update {
-                    (!NOT_UPDATE_STATEMENT_AFTER.iter().any(|word| after(word)))
-                        .then_some(RelationPlace::Plain)
+                    update_starts(sql, tokens, index, dialect).then_some(RelationPlace::Plain)
                 } else if describes || token.is_word(sql, "into") || token.is_word(sql, "table") {
                     Some(RelationPlace::Plain)
                 } else if dialect == SqlDialect::SqlServer {
@@ -504,10 +539,12 @@ pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -
                 if !keeps_clause
                     && let Some(clause) = CLAUSE_WORDS.iter().find(|word| token.is_word(sql, word))
                 {
-                    frame.clause = Some(clause);
+                    // 배열 열의 목록이라 쉼표 뒤도 관계가 아니다.
+                    frame.clause = (!array_join).then_some(*clause);
                 }
                 if token.is_word(sql, "select")
                     || token.is_word(sql, "delete")
+                    || (starts_query && from)
                     || (update && place.is_some())
                 {
                     frame.query = true;
@@ -651,6 +688,16 @@ fn place_at(
     Place::Member { path, relation }
 }
 
+/// 괄호 안에 다른 타입을 적는 ClickHouse 타입. 이름이 같은 함수(`array(…)`, `map(…)`)와는 대소문자로 갈린다.
+const CLICKHOUSE_TYPE_WRAPPERS: [&str; 6] = [
+    "Array",
+    "LowCardinality",
+    "Map",
+    "Nullable",
+    "Tuple",
+    "Variant",
+];
+
 /// `last` 토큰 바로 뒤가 타입 이름 자리([`Place::Type`])면 그 종류.
 fn type_slot(sql: &str, tokens: &[Token], last: usize, dialect: SqlDialect) -> Option<TypeSlot> {
     if dialect == SqlDialect::SqlServer
@@ -659,9 +706,17 @@ fn type_slot(sql: &str, tokens: &[Token], last: usize, dialect: SqlDialect) -> O
         return Some(slot);
     }
     let token = &tokens[last];
+    if dialect == SqlDialect::ClickHouse
+        && token.kind == TokenKind::LParen
+        && last
+            .checked_sub(1)
+            .is_some_and(|name| CLICKHOUSE_TYPE_WRAPPERS.contains(&&sql[tokens[name].span.clone()]))
+    {
+        return Some(TypeSlot::Column);
+    }
     if token.kind == TokenKind::Other {
         // `::`. 토크나이저는 `:`를 하나씩 낸다. 붙어 있어야 한다.
-        let cast = dialect == SqlDialect::Postgres
+        let cast = matches!(dialect, SqlDialect::Postgres | SqlDialect::ClickHouse)
             && &sql[token.span.clone()] == ":"
             && last.checked_sub(1).is_some_and(|at| {
                 let colon = &tokens[at];
@@ -894,7 +949,10 @@ pub(super) fn is_identifier(sql: &str, token: &Token, dialect: SqlDialect) -> bo
 
 pub(super) fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     let is_any = |words: &[&str]| words.iter().any(|word| token.is_word(sql, word));
-    is_identifier(sql, token, dialect)
-        && !is_any(NOT_ALIASES)
-        && !(dialect == SqlDialect::SqlServer && is_any(TSQL_NOT_ALIASES))
+    let not_aliases = match dialect {
+        SqlDialect::SqlServer => TSQL_NOT_ALIASES,
+        SqlDialect::ClickHouse => CLICKHOUSE_NOT_ALIASES,
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => &[],
+    };
+    is_identifier(sql, token, dialect) && !is_any(NOT_ALIASES) && !is_any(not_aliases)
 }

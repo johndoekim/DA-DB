@@ -217,9 +217,11 @@ fn check_names(draft: &TableDraft, dialect: SqlDialect) -> Result<(), DraftProbl
         if name.is_empty() {
             return Err(DraftProblem::NoColumnName(ix + 1));
         }
-        // PostgreSQL만 대소문자가 다른 두 이름을 다른 열로 본다. SQL Server는 DB의 정렬 규칙에 따르므로 서버에 맡긴다.
+        // PostgreSQL과 ClickHouse는 대소문자가 다른 두 이름을 다른 열로 본다. SQL Server는 DB의 정렬 규칙에 따르므로 서버에 맡긴다.
         let key = match dialect {
-            SqlDialect::Postgres | SqlDialect::SqlServer => name.to_owned(),
+            SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse => {
+                name.to_owned()
+            }
             SqlDialect::MySql | SqlDialect::Sqlite => name.to_lowercase(),
         };
         if !seen.insert(key) {

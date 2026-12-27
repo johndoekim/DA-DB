@@ -86,6 +86,9 @@ async fn postgres() -> (ContainerAsync<Postgres>, Place) {
     (container, place)
 }
 
+/// 드라이버가 생기면(#185의 6단계) 채운다.
+const NO_CLICKHOUSE: &str = "";
+
 /// `src`와 `dst`의 열. 이름은 어디서나 같다.
 fn columns(place: &Place) -> &'static str {
     match place.dialect {
@@ -109,6 +112,7 @@ fn columns(place: &Place) -> &'static str {
              made DATE, at DATETIME(6), seen TIME(6), ok BOOL, bin VARBINARY(20),
              moment TIMESTAMP NULL, code CHAR(36), doc JSON"
         }
+        SqlDialect::ClickHouse => NO_CLICKHOUSE,
     }
 }
 
@@ -117,13 +121,15 @@ fn rows(place: &Place) -> String {
     let (n, [bin, empty], on, off) = match place.dialect {
         SqlDialect::Postgres => ("", ["'\\x00ff'", "'\\x'"], "true", "false"),
         SqlDialect::SqlServer => ("N", ["0x00ff", "0x"], "1", "0"),
-        SqlDialect::MySql | SqlDialect::Sqlite => ("", ["X'00ff'", "X''"], "1", "0"),
+        SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
+            ("", ["X'00ff'", "X''"], "1", "0")
+        }
     };
     // `MySQL`의 글은 역슬래시를 두 번 쓰고, `TIMESTAMP`는 세션의 시간대로 쓴다.
     let (slash, [moment, midnight]) = match (place.dialect, place.name) {
         (SqlDialect::MySql, "MySQL") => ("\\\\", ["2026-01-05 09:30:00", "2026-01-01 00:00:00"]),
         (SqlDialect::MySql, _) => ("\\\\", ["2026-01-05 00:30:00", "2025-12-31 15:00:00"]),
-        (SqlDialect::Postgres | SqlDialect::Sqlite, _) => {
+        (SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse, _) => {
             ("\\", ["2026-01-05 09:30:00+09", "2026-01-01 00:00:00+09"])
         }
         (SqlDialect::SqlServer, _) => (
@@ -476,7 +482,9 @@ async fn copy_time() {
         (count, waited)
     };
     let writing = async {
-        let begin = EditTransaction::new(SqlDialect::MySql, CommitMode::Auto).begin;
+        let begin = EditTransaction::new(SqlDialect::MySql, CommitMode::Auto)
+            .expect("트랜잭션이 있는 DB다")
+            .begin;
         command(&mut my, begin).await;
         while let Some(batch) = receiver.recv().await {
             command(&mut my, batch.sql()).await;

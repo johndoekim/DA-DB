@@ -348,9 +348,10 @@ impl Ddl {
     ) -> Self {
         let (end, between): (fn(&str, SqlDialect) -> String, _) = match dialect {
             SqlDialect::SqlServer => (|statement, _| statement.to_owned(), "\nGO\n\n"),
-            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => {
-                (ended_statement, "\n\n")
-            }
+            SqlDialect::Postgres
+            | SqlDialect::MySql
+            | SqlDialect::Sqlite
+            | SqlDialect::ClickHouse => (ended_statement, "\n\n"),
         };
         let statements: Vec<String> = statements
             .into_iter()

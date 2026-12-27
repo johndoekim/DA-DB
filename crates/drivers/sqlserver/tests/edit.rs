@@ -517,7 +517,7 @@ async fn every_type_is_found_by_key(both: &mut Connections) {
 
 /// 저장이 하는 대로 트랜잭션 안에서 문장을 보내고 바뀐 행 수를 받는다. 세션이 `NOCOUNT`를 켰어도 수를 안다.
 async fn save(both: &mut Connections, sql: &str) -> Option<u64> {
-    let wrap = EditTransaction::new(MS, CommitMode::Auto);
+    let wrap = EditTransaction::new(MS, CommitMode::Auto).expect("트랜잭션이 있는 DB다");
     command(both.editor.as_mut(), wrap.begin).await;
     let affected = match both.editor.execute(sql).await {
         Ok(Execution::Command { rows_affected, .. }) => rows_affected,
@@ -727,7 +727,7 @@ async fn saves_are_wrapped(both: &mut Connections) {
     let expect = |a: i64, b: i64| vec![vec![Value::Int(a)], vec![Value::Int(b)]];
     let update = async |both: &mut Connections, sql: &str| command(both.editor.as_mut(), sql).await;
 
-    let auto = EditTransaction::new(MS, CommitMode::Auto);
+    let auto = EditTransaction::new(MS, CommitMode::Auto).expect("트랜잭션이 있는 DB다");
     both.setup(&[auto.begin]).await;
     // 같은 값으로 고쳐도 맞은 행 하나로 센다. 저장은 1이 아니면 되돌린다.
     assert_eq!(
@@ -773,7 +773,7 @@ async fn saves_are_wrapped(both: &mut Connections) {
         .set_commit_mode(CommitMode::Manual)
         .await
         .expect("수동 커밋으로 바꾼다");
-    let manual = EditTransaction::new(MS, CommitMode::Manual);
+    let manual = EditTransaction::new(MS, CommitMode::Manual).expect("트랜잭션이 있는 DB다");
     for (end, kept) in [("COMMIT", expect(7, 5)), ("ROLLBACK", expect(7, 5))] {
         both.setup(&[manual.begin]).await;
         assert_eq!(watch.get(), TransactionStatus::InTransaction);
@@ -814,7 +814,7 @@ async fn saves_are_wrapped(both: &mut Connections) {
 
 /// `XACT_ABORT`가 켜져 있으면 실패한 저장이 사용자의 트랜잭션까지 되돌린다. 화면이 그 사실을 알 수 있어야 한다.
 async fn failed_save_under_xact_abort(both: &mut Connections) {
-    let auto = EditTransaction::new(MS, CommitMode::Auto);
+    let auto = EditTransaction::new(MS, CommitMode::Auto).expect("트랜잭션이 있는 DB다");
     both.setup(&["SET XACT_ABORT ON", "BEGIN TRAN", auto.savepoint])
         .await;
     let failed = all_results(both.editor.as_mut(), "UPDATE app.w SET id = 2 WHERE id = 1").await;

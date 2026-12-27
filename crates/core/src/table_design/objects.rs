@@ -55,6 +55,9 @@ pub fn drop_sql(target: DropTarget<'_>, dialect: SqlDialect, cascade: bool) -> O
 
 fn relation_word(kind: RelationKind, dialect: SqlDialect) -> &'static str {
     match kind {
+        // 다른 곳의 값을 읽어 오는 딕셔너리를 외부 테이블로 보인다. `DROP TABLE`로는 지울 수 없다.
+        RelationKind::ForeignTable if dialect == SqlDialect::ClickHouse => "DICTIONARY",
+        RelationKind::MaterializedView if dialect == SqlDialect::ClickHouse => "VIEW",
         RelationKind::Table | RelationKind::PartitionedTable => "TABLE",
         RelationKind::View => "VIEW",
         RelationKind::MaterializedView => "MATERIALIZED VIEW",
@@ -85,6 +88,9 @@ fn drop_object(scope: ObjectScope<'_>, object: &ObjectInfo, dialect: SqlDialect)
             if dialect == SqlDialect::Postgres {
                 // 인자가 없는 집계 함수는 `AGGREGATE 이름(*)`으로 써야 하지만 `ROUTINE`은 모두 같은 꼴로 받는다.
                 format!("DROP ROUTINE {full_name}({arguments})")
+            } else if dialect == SqlDialect::ClickHouse {
+                // 함수는 데이터베이스에 들지 않는다.
+                format!("DROP {word} {}", ident(name, dialect))
             } else {
                 format!("DROP {word} {full_name}")
             }
@@ -103,6 +109,11 @@ fn drop_object(scope: ObjectScope<'_>, object: &ObjectInfo, dialect: SqlDialect)
                     )
                 }
                 (SqlDialect::Sqlite, _) if name.starts_with("sqlite_autoindex_") => return None,
+                // 기본 키는 테이블의 정렬 순서라 지울 수 없다.
+                (SqlDialect::ClickHouse, IndexKey::Primary) => return None,
+                (SqlDialect::ClickHouse, _) => {
+                    format!("ALTER TABLE {table} DROP INDEX {}", ident(name, dialect))
+                }
                 (SqlDialect::MySql | SqlDialect::SqlServer, _) => {
                     format!("DROP INDEX {} ON {table}", ident(name, dialect))
                 }
@@ -113,7 +124,7 @@ fn drop_object(scope: ObjectScope<'_>, object: &ObjectInfo, dialect: SqlDialect)
             let table = table?;
             match dialect {
                 SqlDialect::MySql => format!("ALTER TABLE {table} {}", drop_constraint(object)?),
-                SqlDialect::Postgres | SqlDialect::SqlServer => format!(
+                SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse => format!(
                     "ALTER TABLE {table} DROP CONSTRAINT {}",
                     ident(name, dialect)
                 ),
@@ -128,6 +139,7 @@ fn drop_object(scope: ObjectScope<'_>, object: &ObjectInfo, dialect: SqlDialect)
             SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => {
                 format!("DROP TRIGGER {full_name}")
             }
+            SqlDialect::ClickHouse => return None,
         },
     })
 }
@@ -151,7 +163,8 @@ pub fn rename_relation_sql(
             "ALTER {} {old} RENAME TO {new_name}",
             relation_word(kind, dialect)
         )),
-        SqlDialect::MySql => Some(format!(
+        // ClickHouse에서는 뷰와 딕셔너리도 이 문장이 바꾼다.
+        SqlDialect::MySql | SqlDialect::ClickHouse => Some(format!(
             "RENAME TABLE {old} TO {}",
             qualified_name(schema, new.trim(), dialect)
         )),

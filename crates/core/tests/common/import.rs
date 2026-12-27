@@ -95,7 +95,7 @@ async fn wrong_row_is_found(conn: &mut dyn Connection, plan: &ImportPlan) {
     };
     let guard = StatementGuard::new(plan.dialect);
     let watch = conn.transaction_watch();
-    let wrap = EditTransaction::new(plan.dialect, CommitMode::Auto);
+    let wrap = EditTransaction::new(plan.dialect, CommitMode::Auto).expect("트랜잭션이 있는 DB다");
     let count = format!("SELECT count(*) FROM {}.{}", plan.schema, plan.relation);
 
     command(conn, wrap.begin).await;
@@ -174,7 +174,9 @@ pub async fn import_time(
 ) -> String {
     let head = "id,name,price,made,at\n";
     let plan = plan(conn, dialect, (schema, "bring"), head).await;
-    let begin = EditTransaction::new(dialect, CommitMode::Auto).begin;
+    let begin = EditTransaction::new(dialect, CommitMode::Auto)
+        .expect("트랜잭션이 있는 DB다")
+        .begin;
     let guard = StatementGuard::new(dialect);
     let started = Instant::now();
     command(conn, begin).await;

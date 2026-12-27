@@ -386,3 +386,51 @@ async fn server_count_is_reported_apart() {
     let done = imported(&mut events).await.1.unwrap();
     assert_eq!((done.rows, done.inserted), (3, Some(2)));
 }
+
+/// 트랜잭션이 없는 DB(ClickHouse, #185)는 감싸지 않고 묶음만 보낸다. 실패하면 다시 넣어 보지 않고, 앞 묶음의 행이 남았는지를
+/// 알린다.
+#[tokio::test]
+async fn database_without_transactions_sends_only_the_rows() {
+    let plan = plan(SqlDialect::ClickHouse);
+    let run = async |parts: Vec<FeedStep>, refused: Option<&str>| {
+        let (session, mut events, state) =
+            connected_in(SqlDialect::ClickHouse, CommitMode::Auto).await;
+        *state.refused_insert.lock().unwrap() =
+            refused.map(|row| (row.into(), TransactionStatus::Idle));
+        let (job, batches) = job(&plan);
+        for part in parts {
+            batches.send(part).await.unwrap();
+        }
+        session.handle().import(IMPORT, job);
+        let result = imported(&mut events).await.1;
+        (result, executed(&state))
+    };
+
+    let steps = || vec![batch(&plan, 1, 1..=2), batch(&plan, 3, 3..=4)];
+    let whole = steps().into_iter().chain([FeedStep::End]).collect();
+    let (result, sent) = run(whole, None).await;
+    assert_eq!(
+        result.unwrap(),
+        Imported {
+            outcome: SaveOutcome::Committed,
+            rows: 4,
+            inserted: Some(4)
+        }
+    );
+    assert_eq!(sent, [insert("1,2"), insert("3,4")]);
+
+    for (refused, sent, kept) in [
+        ("(3)", vec![insert("1,2"), insert("3,4")], true),
+        ("(1)", vec![insert("1,2")], false),
+    ] {
+        let (result, executed) = run(steps(), Some(refused)).await;
+        assert_eq!(executed, sent);
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.failure, ImportFailure::Rows { lines: (first, last), .. } if last == first + 1),
+            "{error:?}"
+        );
+        assert_eq!(matches!(error.undo, Undo::NoTransaction), kept, "{error:?}");
+        assert_eq!(matches!(error.undo, Undo::Nothing), !kept, "{error:?}");
+    }
+}

@@ -5,6 +5,7 @@
 //!
 //! 바이트 단위로 읽지만 ASCII 문자에서만 자르므로 토큰 범위는 늘 UTF-8 글자 경계에 있다.
 
+mod clickhouse;
 mod mysql;
 mod sqlite;
 mod sqlserver;
@@ -20,10 +21,10 @@ pub(crate) enum TokenKind {
     /// 키워드나 따옴표 없는 식별자.
     Word,
     /// 따옴표 식별자. PostgreSQL 방언은 `"…"`, MySQL 방언은 `` `…` ``, SQLite 방언은 `"…"`, `` `…` ``, `[…]`, SQL Server
-    /// 방언은 `[…]`, `"…"`.
+    /// 방언은 `[…]`, `"…"`, ClickHouse 방언은 `` `…` ``, `"…"`.
     QuotedIdent,
     /// 문자열. PostgreSQL 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`, SQLite 방언은 `'…'`, SQL Server
-    /// 방언은 `'…'`, `N'…'`.
+    /// 방언은 `'…'`, `N'…'`, ClickHouse 방언은 `'…'`, `x'…'`, 달러 따옴표.
     /// `body`는 따옴표 안쪽 범위다.
     Str {
         body: Range<usize>,
@@ -97,6 +98,7 @@ pub(crate) fn lex(sql: &str, dialect: SqlDialect) -> Lexed {
         SqlDialect::MySql => mysql::lex_mysql(sql),
         SqlDialect::Sqlite => sqlite::lex_sqlite(sql),
         SqlDialect::SqlServer => sqlserver::lex_sqlserver(sql),
+        SqlDialect::ClickHouse => clickhouse::lex_clickhouse(sql),
     }
 }
 
@@ -112,7 +114,8 @@ fn is_word_continue(byte: u8) -> bool {
 /// 토큰이다.
 ///
 /// 이름이나 값에 붙은 `:`은 매개변수가 아니다: `a::text`, 라벨 `done:SELECT`, 배열의 일부 `a[1:n]`. 배열 첨자의 여는 괄호
-/// 바로 뒤도 `a[:n]`(처음부터 `n`까지)이라 아니다. 값을 늘어놓는 `ARRAY[:a, :b]`에서는 매개변수다.
+/// 바로 뒤도 `a[:n]`(처음부터 `n`까지)이라 아니다. 값을 늘어놓는 `ARRAY[:a, :b]`에서는 매개변수다. `ClickHouse`의 JSON 경로에
+/// 타입을 붙이는 `json.a.:String`도 아니다.
 fn starts_parameter(sql: &[u8], pos: usize, tokens: &[Token]) -> bool {
     if !sql.get(pos + 1).is_some_and(|&next| is_word_start(next)) {
         return false;
@@ -130,7 +133,7 @@ fn starts_parameter(sql: &[u8], pos: usize, tokens: &[Token]) -> bool {
     let Some((last, before)) = tokens.split_last() else {
         return true;
     };
-    if last.span.end == pos && (ends_value(last) || text(last) == b":") {
+    if last.span.end == pos && (ends_value(last) || matches!(text(last), b":" | b".")) {
         return false;
     }
     let subscript = last.kind == TokenKind::Other
@@ -318,8 +321,9 @@ impl Lexer<'_> {
 }
 
 /// 따옴표 식별자(`"…"`, `` `…` ``, `[…]`)가 닫는 따옴표로 끝나는지. 안의 겹친 따옴표는 따옴표 하나다. `[…]`는 SQL Server
-/// 방언에서만 `]]`가 `]` 하나이고, SQLite 방언의 토큰은 첫 `]`에서 끝나 `]`가 겹치지 않는다.
-pub(crate) fn quoted_ident_closed(text: &str) -> bool {
+/// 방언에서만 `]]`가 `]` 하나이고, SQLite 방언의 토큰은 첫 `]`에서 끝나 `]`가 겹치지 않는다. ClickHouse 방언은 `\` 뒤의 글자를
+/// 건너뛴다.
+pub(crate) fn quoted_ident_closed(text: &str, dialect: SqlDialect) -> bool {
     let bytes = text.as_bytes();
     let Some(&quote) = bytes.first() else {
         return false;
@@ -327,6 +331,10 @@ pub(crate) fn quoted_ident_closed(text: &str) -> bool {
     let quote = if quote == b'[' { b']' } else { quote };
     let mut at = 1;
     while at < bytes.len() {
+        if dialect == SqlDialect::ClickHouse && bytes[at] == b'\\' {
+            at += 2;
+            continue;
+        }
         if bytes[at] == quote {
             if bytes.get(at + 1) == Some(&quote) {
                 at += 2;
@@ -345,7 +353,7 @@ pub(crate) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> 
     let text = &sql[token.span.clone()];
     if token.kind == TokenKind::QuotedIdent {
         if let Some(inner) = text.strip_prefix('[') {
-            return if quoted_ident_closed(text) {
+            return if quoted_ident_closed(text, dialect) {
                 inner.strip_suffix(']').unwrap_or(inner)
             } else {
                 inner
@@ -355,16 +363,23 @@ pub(crate) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> 
         }
         let quote = &text[..1];
         let inner = &text[1..];
-        let inner = if quoted_ident_closed(text) {
+        let inner = if quoted_ident_closed(text, dialect) {
             inner.strip_suffix(quote).unwrap_or(inner)
         } else {
             inner
         };
+        if dialect == SqlDialect::ClickHouse {
+            let quote = if quote == "`" { '`' } else { '"' };
+            return clickhouse::unescaped(inner, quote).into();
+        }
         inner.replace(&quote.repeat(2), quote).into()
     } else {
         match dialect {
             SqlDialect::Postgres => text.to_ascii_lowercase().into(),
-            SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => text.into(),
+            SqlDialect::MySql
+            | SqlDialect::Sqlite
+            | SqlDialect::SqlServer
+            | SqlDialect::ClickHouse => text.into(),
         }
     }
 }

@@ -42,7 +42,7 @@ pub enum TargetValue {
 pub enum UndoSupport {
     /// 모두 되돌린다.
     Full,
-    /// 트랜잭션이 없는 저장 엔진(`MyISAM` 등)이라 넣은 행이 남는다. 엔진 이름이다.
+    /// 트랜잭션이 없는 저장 엔진(`MyISAM`, `ClickHouse`의 모든 엔진)이라 넣은 행이 남는다. 엔진 이름이다.
     None(Box<str>),
 }
 
@@ -75,6 +75,9 @@ impl ImportTarget {
         let undo = match &details.storage {
             Some(engine) if dialect == SqlDialect::MySql && !has_transactions(engine) => {
                 UndoSupport::None(engine.clone())
+            }
+            engine if !dialect.has_transactions() => {
+                UndoSupport::None(engine.clone().unwrap_or_else(|| dialect.label().into()))
             }
             _ => UndoSupport::Full,
         };
@@ -187,5 +190,12 @@ mod tests {
             UndoSupport::None("MyISAM".into())
         );
         assert_eq!(undo("heap", SqlDialect::Postgres), UndoSupport::Full);
+        // 엔진이 무엇이든 트랜잭션이 없다.
+        assert_eq!(
+            undo("MergeTree", SqlDialect::ClickHouse),
+            UndoSupport::None("MergeTree".into())
+        );
+        let unnamed = ImportTarget::new(&table(None, Vec::new()), &[], SqlDialect::ClickHouse);
+        assert_eq!(unnamed.undo, UndoSupport::None("ClickHouse".into()));
     }
 }

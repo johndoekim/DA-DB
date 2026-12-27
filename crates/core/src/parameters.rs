@@ -536,7 +536,7 @@ fn is_whole(sql: &str, dialect: SqlDialect) -> bool {
         let text = &sql[token.span.clone()];
         match &token.kind {
             TokenKind::Str { body } => body.end < token.span.end,
-            TokenKind::QuotedIdent => quoted_ident_closed(text),
+            TokenKind::QuotedIdent => quoted_ident_closed(text, dialect),
             TokenKind::LParen => {
                 depth += 1;
                 true

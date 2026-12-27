@@ -3806,11 +3806,14 @@ impl MainView {
         cx.notify();
     }
 
-    /// 고른 탭이 쓰는 연결의 트랜잭션 단추들(#63). 연결되지 않았으면 없다.
+    /// 고른 탭이 쓰는 연결의 트랜잭션 단추들(#63). 연결되지 않았거나 트랜잭션이 없는 DB(#185)면 없다.
     fn transaction_bar(&self, cx: &App) -> Option<TransactionBar> {
         let key = self.workspace.read(cx).active_connection()?;
         let live = self.live(key)?;
-        live.session.as_ref()?;
+        let dialect = live.session.as_ref()?.dialect();
+        if !dialect.has_transactions() {
+            return None;
+        }
         let Some(ConnectionStatus::Connected {
             transaction,
             commit,
@@ -5253,6 +5256,7 @@ mod tests {
     mod messages;
     mod multi;
     mod new_file;
+    mod no_transactions;
     mod object_panel;
     mod open_data;
     mod panel_actions;

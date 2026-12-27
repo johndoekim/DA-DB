@@ -541,6 +541,11 @@ fn key_gap_text(gap: &NotEditable) -> String {
              UNION, WITH or multiple statements)"
         )
         .to_owned(),
+        NotEditable::Unsupported => tr!(
+            "이 데이터베이스에는 행 하나를 가리키는 키가 없습니다",
+            "This database has no key that identifies a single row"
+        )
+        .to_owned(),
         NotEditable::NoTableColumns
         | NotEditable::OtherRelation
         | NotEditable::NoKey

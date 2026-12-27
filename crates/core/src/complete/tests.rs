@@ -1333,7 +1333,7 @@ fn more_from_and_update_rules() {
 }
 
 /// 내장 함수·타입 목록(#84): 비지 않고, 대문자이고, 바이트 순서로 정렬되어 겹침이 없다. 타입은 낱말 사이에 공백
-/// 하나만 둔다.
+/// 하나만 둔다. `ClickHouse`는 이름의 대소문자를 가려 서버가 쓰는 그대로 둔다.
 #[test]
 fn builtin_lists_are_sorted_uppercase() {
     use super::{builtin_functions, builtin_types};
@@ -1384,6 +1384,44 @@ fn builtin_lists_are_sorted_uppercase() {
             }
         }
     }
+}
+
+/// `ClickHouse`의 내장 함수와 타입은 서버의 이름 그대로 넣는다. 거의 모든 이름의 대소문자를 가린다.
+#[test]
+fn clickhouse_builtins_keep_the_server_spelling() {
+    use super::{KeywordCase, builtin_functions, builtin_name, builtin_types};
+    let clickhouse = SqlDialect::ClickHouse;
+    let functions: Vec<&str> = builtin_functions(clickhouse)
+        .iter()
+        .map(|function| function.name)
+        .collect();
+    let types: Vec<&str> = builtin_types(clickhouse, TypeSlot::Column).collect();
+    for list in [&functions, &types] {
+        assert!(list.len() > 30, "{}", list.len());
+        for pair in list.windows(2) {
+            assert!(pair[0] < pair[1], "{} < {}", pair[0], pair[1]);
+        }
+        for name in list {
+            assert!(
+                name.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "{name:?}"
+            );
+        }
+    }
+    for name in ["count", "toDate", "uniqExact", "arrayMap"] {
+        assert!(functions.contains(&name), "{name}");
+    }
+    for name in ["LowCardinality", "UInt64", "DateTime64", "Nullable"] {
+        assert!(types.contains(&name), "{name}");
+    }
+    for case in [KeywordCase::Upper, KeywordCase::Lower] {
+        assert_eq!(builtin_name("toDate", case, clickhouse), "toDate");
+    }
+    assert_eq!(
+        builtin_name("COUNT", KeywordCase::Lower, SqlDialect::Postgres),
+        "count"
+    );
 }
 
 /// 함수로만 쓰는 키워드는 키워드 목록과 내장 함수 목록에 모두 있고, 정렬되어 있다(이진 검색).
@@ -1652,4 +1690,83 @@ fn keyword_case_mode_overrides_site() {
         assert_eq!(KeywordCaseMode::Lower.resolve(auto), KeywordCase::Lower);
     }
     assert_eq!(KeywordCaseMode::default(), KeywordCaseMode::Auto);
+}
+
+fn clickhouse_site(marked: &str) -> CompletionSite {
+    let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+    let sql = marked.replacen('|', "", 1);
+    completion_site(&sql, cursor, SqlDialect::ClickHouse)
+}
+
+#[test]
+fn clickhouse_keywords_are_sorted_and_complete() {
+    let keywords = completion_keywords(SqlDialect::ClickHouse);
+    assert!(keywords.windows(2).all(|pair| pair[0] < pair[1]));
+    for word in ["SELECT", "PREWHERE", "FINAL", "SETTINGS", "OPTIMIZE"] {
+        assert!(keywords.binary_search(&word).is_ok(), "{word}");
+    }
+}
+
+/// `ClickHouse`의 타입 자리(#185). `::`과 `CAST`, 열 정의, 다른 타입을 적는 괄호 안이다.
+#[test]
+fn clickhouse_type_places() {
+    let place = |marked: &str| clickhouse_site(marked).place;
+    for marked in ["SELECT x::|", "SELECT CAST(x AS |"] {
+        assert_eq!(place(marked), Place::Type(TypeSlot::Conversion), "{marked}");
+    }
+    for marked in [
+        "CREATE TABLE t (a |",
+        "CREATE TABLE t (a Nullable(|",
+        "CREATE TABLE t (a LowCardinality(Nullable(St|",
+        "ALTER TABLE t ADD COLUMN a |",
+        "SELECT x::Array(|",
+    ] {
+        assert_eq!(place(marked), Place::Type(TypeSlot::Column), "{marked}");
+    }
+    for marked in ["SELECT array(|", "SELECT map(|", "SELECT a ? b : |"] {
+        assert!(!matches!(place(marked), Place::Type(_)), "{marked}");
+    }
+}
+
+/// `ClickHouse`의 문장이 읽는 관계(#185). 절의 이름을 별칭으로 읽지 않는다.
+#[test]
+fn clickhouse_statement_relations() {
+    let relations = |marked: &str| -> Vec<(String, Option<Box<str>>)> {
+        clickhouse_site(marked)
+            .relations
+            .into_iter()
+            .map(|relation| {
+                let schema = relation.schema.unwrap_or_default();
+                (format!("{schema}.{}", relation.name), relation.alias)
+            })
+            .collect()
+    };
+    let named = |name: &str, alias: Option<&str>| (name.to_owned(), alias.map(Into::into));
+    for marked in [
+        "SELECT | FROM db.events FINAL",
+        "SELECT | FROM db.events SAMPLE 0.1",
+        "SELECT a FROM db.events PREWHERE | WHERE b = 1",
+        "SELECT a FROM db.events ARRAY JOIN tags WHERE |",
+        "SELECT a FROM db.events LEFT ARRAY JOIN tags AS tag, names WHERE |",
+        "SELECT * FROM (FROM db.events SELECT |",
+        "SELECT a FROM db.events WHERE | SETTINGS max_threads = 1",
+        "FROM db.events SELECT |",
+        "WITH 1 AS x SELECT | FROM db.events",
+        "DELETE FROM db.events WHERE |",
+        "ALTER TABLE db.events DELETE WHERE |",
+        "ALTER TABLE db.events UPDATE a = 1 WHERE |",
+        "ALTER TABLE db.events UPDATE a = 1, b = | WHERE c = 2",
+        "UPDATE db.events SET a = 1 WHERE |",
+        "INSERT INTO db.events (|",
+    ] {
+        assert_eq!(relations(marked), [named("db.events", None)], "{marked}");
+    }
+    assert_eq!(
+        relations("SELECT e.| FROM db.events AS e FINAL"),
+        [named("db.events", Some("e"))]
+    );
+    assert_eq!(
+        relations("SELECT | FROM db.events e ASOF LEFT JOIN db.users AS u USING (id)"),
+        [named("db.events", Some("e")), named("db.users", Some("u"))]
+    );
 }

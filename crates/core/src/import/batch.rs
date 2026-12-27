@@ -200,6 +200,9 @@ impl ImportPlan {
 
 /// 한 묶음의 최대 행 수. SQL Server의 `VALUES`에 쓸 수 있는 행 수이기도 하다.
 const BATCH_ROWS: usize = 1_000;
+/// `ClickHouse`에 보내는 한 묶음의 최대 행 수. 문장마다 디스크에 조각을 만들어, 잘게 나누면 서버가 합치느라 느려지고 조각이 너무
+/// 많으면 거절한다. 글이 [`BATCH_BYTES`]를 넘으면 그 앞에서 끊는다.
+const CLICKHOUSE_ROWS: usize = 10_000;
 /// SQL Server에 보내는 한 문장의 최대 값 수. 넘으면 서버가 문장을 준비하는 시간이 행마다 다섯 배쯤 는다(#170에서 쟀다).
 const SQL_SERVER_VALUES: usize = 1_000;
 
@@ -207,6 +210,7 @@ const SQL_SERVER_VALUES: usize = 1_000;
 fn batch_rows(dialect: SqlDialect, columns: usize) -> usize {
     match dialect {
         SqlDialect::SqlServer => (SQL_SERVER_VALUES / columns.max(1)).clamp(1, BATCH_ROWS),
+        SqlDialect::ClickHouse => CLICKHOUSE_ROWS,
         SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => BATCH_ROWS,
     }
 }
