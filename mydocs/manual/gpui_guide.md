@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/gpui_guide.md
-last_verified: 2026-12-25
+last_verified: 2026-12-27
 ---
 
 # GPUI 작업 시 주의
@@ -41,6 +41,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
   - 메뉴 항목 이름은 `window.within("popup-menu").find_all_by_role(gpui_kit::Role::MenuItem)`의 `label()`로 읽는다. `within("popup-menu").click(번호)`의 번호는 구분선도 센다(#67).
   - `Select`의 펼친 목록 항목은 헤드리스 테스트의 id로도, UI Automation의 이름으로도 찾을 수 없다. 테스트는 선택 상자에 `set_selected_index`를 부르고 `SelectEvent::Confirm(Some(값))`을 `emit`해, 화면이 받는 구독을 그대로 지나게 한다(`ConnectionForm::set_driver`). 실제 앱에서는 선택 상자를 눌러 연 뒤 키보드(아래, Enter)로 고른다.
 - **반복해서 만드는 `Label`에는 `id`를 준다**(#147): GPUI Kit 1.1.0부터 `Label`의 처음 id는 만든 줄의 위치다. 반복문이나 `map`의 한 줄에서 여럿을 만들어 같은 부모에 두면 id가 겹친다. 디버그 빌드는 스크린 리더나 UI Automation이 붙으면 패닉하고(`Duplicate a11y node id`), 릴리스 빌드는 겹친 글을 접근성 트리에서 뺀다. 설정 창의 도움말과 저장 충돌 창의 머리글이 그랬다.
+- **`Label`은 부모의 글자색을 받지 않는다**(#210): 색을 정하지 않으면 테마의 본문색을 쓴다. 흐리게 보이려면 부모가 아니라 `Label`에 `text_color`를 준다. 화면 시험은 색을 보지 않아 잡지 못한다.
   - 앱의 화면 테스트는 창을 열 때 스크린 리더를 붙인다(`test_window::attach_screen_reader`). 겹치면 그 화면을 여는 테스트가 실패한다.
   - 스크린 리더가 붙으면 GPUI는 지난 프레임을 다시 쓰지 않는다. 다시 쓰기를 보는 테스트(`requested_frames`)는 창을 열기 전에 `without_screen_reader`를 부른다.
 - **창의 처음 크기는 직접 정한다**(#147): `WindowOptions`의 자리를 비우면 GPUI는 1536×1095를 화면에 맞추지 않고 가운데에 놓는다. 1080p 화면에서 제목 줄이 화면 위로 잘린다. 창 크기(`WindowBounds`)에는 제목 줄과 창틀이 들어 있지 않으므로 그만큼 남긴다(`window_place.rs`).
@@ -79,6 +80,7 @@ GPUI나 GPUI Kit 코드를 작성하거나 고치기 전에 읽는다.
 - **저장 창은 `cx.prompt_for_new_path(폴더, Some(기본 이름))`**(#23): 헤드리스 테스트는 `simulate_new_path_selection`으로 경로를 고른다(받은 인자는 폴더).
 - **가변 높이 가상 목록은 GPUI `list`와 `ListState`**(#24, `connection_panel.rs`)
   - 보이는 행만 그린다. 행 높이가 달라도 된다(연결 행 두 줄, 트리 행 한 줄). 모든 행 높이가 같으면 `uniform_list`가 더 단순하다.
+  - `uniform_list`의 행에는 `w_full()`을 준다(#210). 없으면 행이 내용만큼만 넓어, 남는 폭을 나눠 갖는 칸(`flex_1`)과 오른쪽 단추가 행마다 다른 자리에 놓인다. 화면 시험은 요소의 `bounds()`를 견줘야 잡는다.
   - `ListState::reset`은 스크롤을 맨 위로 돌린다. 행이 바뀌면 바뀐 구간만 `splice(옛 범위, 새 개수)`로 알린다(`panel_rows::changed_span`).
   - **재지 않은 행은 높이 0으로 친다.** 휠과 스크롤 막대가 잰 곳까지만 움직여, 1만 행에서 스크롤 막대 손잡이가 크고 끝까지 끌 수 없었다. `splice` 뒤에 `list.clone().with_uniform_item_height(높이)`로 재지 않은 행에 힌트를 넣는다(같은 상태를 바꾼다). 스크롤 자리는 그대로다.
   - 행 그리기 콜백은 `cx: &mut App`를 받는다. 뷰는 `entity.read(cx).render_row(ix, &entity, window, cx)`처럼 읽어 그리고, 누르기는 `window.listener_for(&entity, …)`로 받는다.

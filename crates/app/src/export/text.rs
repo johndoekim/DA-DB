@@ -67,8 +67,8 @@ impl<W: Write> TextBody<W> {
             ),
             ExportSpec::Xlsx => {
                 return Err(io::Error::other(tr!(
-                    "XLSX는 글자 몸통으로 쓰지 않는다",
-                    "XLSX is not written as text"
+                    "XLSX는 텍스트로 쓸 수 없습니다",
+                    "XLSX cannot be written as text"
                 )));
             }
         };

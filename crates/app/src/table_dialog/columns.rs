@@ -340,6 +340,7 @@ impl TableForm {
                 .ghost()
                 .w_full()
                 .h(px(ROW_HEIGHT))
+                .px_3()
                 .selected(self.columns.selected == Some(id))
                 .accessibility_label(label)
                 .child(row_text(
@@ -366,6 +367,7 @@ impl TableForm {
         let name = &shape.name;
         Some(
             h_flex()
+                .w_full()
                 .h(px(ROW_HEIGHT))
                 .px_3()
                 .gap_2()
@@ -548,7 +550,7 @@ impl TableForm {
 }
 
 /// 목록 한 줄의 글들: 이름, 타입, 속성, 표시.
-pub(super) fn row_text(
+fn row_text(
     (id, ix): (&'static str, usize),
     texts: [SharedString; 4],
     cx: &App,

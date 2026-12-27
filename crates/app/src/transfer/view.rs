@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_fl
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, Styled as _, Window, div, px, uniform_list,
+    Pixels, SharedString, Styled as _, Window, div, px, transparent_black, uniform_list,
 };
 
 use super::text::rows_text;
@@ -92,21 +92,28 @@ pub fn render_columns<F: TransferForm>(form: &F, cx: &mut Context<F>) -> Option<
     let details = F::DETAIL_HEADINGS.iter().enumerate().map(|(ix, heading)| {
         Label::new(heading.get())
             .id(("transfer-heading", ix))
+            .text_color(muted)
             .flex_1()
             .min_w_0()
     });
     let headings = h_flex()
+        // 아래 목록의 테두리(1px)만큼 더 들어가야 칸과 자리가 맞는다.
+        .border_x_1()
+        .border_color(transparent_black())
         .px_2()
         .gap_2()
         .text_xs()
-        .text_color(muted)
         .child(
             Label::new(tr!("테이블의 열", "Table column"))
+                .id("transfer-heading-name")
+                .text_color(muted)
                 .w(NAME_WIDTH)
                 .flex_none(),
         )
         .child(
             Label::new(F::FIELD_HEADING.get())
+                .id("transfer-heading-field")
+                .text_color(muted)
                 .w(FIELD_WIDTH)
                 .flex_none(),
         )
@@ -144,6 +151,7 @@ fn render_column<F: TransferForm>(form: &F, ix: usize, cx: &mut Context<F>) -> O
     Some(
         h_flex()
             .id(("transfer-column", ix))
+            .w_full()
             .h(px(ROW_HEIGHT))
             .px_2()
             .gap_2()
