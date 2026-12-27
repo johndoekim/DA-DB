@@ -9,6 +9,7 @@ mod client_cert;
 mod connection_test;
 mod jumps;
 mod login;
+mod proxy;
 mod ssh;
 mod ssh_server;
 
@@ -18,9 +19,8 @@ use std::sync::Arc;
 
 use dadb_config::{
     ClientCertInput, ConnectionId, ConnectionProfile, ConnectionTag, FieldError, FieldSection,
-    JumpSlot, NetworkProfile, PasswordStorage, ProfileInput, ProfileTarget, ProxyInput,
-    SecretChanges, SecretKind, Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile,
-    secret_changes,
+    JumpSlot, NetworkProfile, PasswordStorage, ProfileInput, ProfileTarget, SecretChanges,
+    SecretKind, Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile, secret_changes,
 };
 use dadb_core::{
     AccessMode, ClientCertSupport, CommitMode, CreateFileError, Driver, HostForm, LoginMethod,
@@ -59,6 +59,7 @@ use crate::tunnel::TunnelOpener;
 use self::client_cert::ClientCertForm;
 use self::connection_test::{TestOutcome, TestState};
 use self::login::{LoginField, WINDOWS_ACCOUNT_HELP};
+use self::proxy::ProxyForm;
 use self::ssh::SshForm;
 
 /// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자", "Connection name")가 들어간다.
@@ -147,6 +148,10 @@ pub enum FormField {
     SshKeyFile,
     SshPassword,
     SshPassphrase,
+    ProxyHost,
+    ProxyPort,
+    ProxyUser,
+    ProxyPassword,
     ClientCertFile,
     ClientKeyFile,
     ClientKeyPassphrase,
@@ -166,6 +171,7 @@ enum PasswordClear {
 enum FormTab {
     Connection,
     Ssh,
+    Proxy,
     /// 인증서를 받는 드라이버에만 있다(#182).
     ClientCert,
 }
@@ -175,6 +181,7 @@ impl FormTab {
         match self {
             Self::Connection => tr!("연결", "Connection"),
             Self::Ssh => tr!("SSH 터널", "SSH tunnel"),
+            Self::Proxy => tr!("프록시", "Proxy"),
             Self::ClientCert => tr!("클라이언트 인증서", "Client certificate"),
         }
     }
@@ -247,6 +254,8 @@ pub struct ConnectionForm {
     commit: CommitMode,
     /// SSH 터널 탭.
     ssh: Entity<SshForm>,
+    /// 프록시 탭(#184).
+    proxy: Entity<ProxyForm>,
     /// 클라이언트 인증서 탭(#182).
     client_cert: Entity<ClientCertForm>,
     /// 네트워크 DB에서 보이는 탭.
@@ -401,6 +410,7 @@ impl ConnectionForm {
             tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
             commit: profile.map_or(CommitMode::Auto, |p| p.commit),
             ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
+            proxy: cx.new(|cx| ProxyForm::new(profile, keychain_supported, window, cx)),
             client_cert: cx.new(|cx| ClientCertForm::new(profile, keychain_supported, window, cx)),
             tab: FormTab::Connection,
             error: None,
@@ -441,7 +451,7 @@ impl ConnectionForm {
             tag: self.tag,
             commit: self.commit,
             ssh: self.ssh.read(cx).input(cx),
-            proxy: ProxyInput::off(),
+            proxy: self.proxy.read(cx).input(cx),
         }
     }
 
@@ -524,7 +534,7 @@ impl ConnectionForm {
 
     /// 보이는 탭. 순서대로다.
     fn tabs(&self) -> Vec<FormTab> {
-        let mut tabs = vec![FormTab::Connection, FormTab::Ssh];
+        let mut tabs = vec![FormTab::Connection, FormTab::Ssh, FormTab::Proxy];
         if self.takes_client_cert() {
             tabs.push(FormTab::ClientCert);
         }
@@ -609,6 +619,9 @@ impl ConnectionForm {
         if let Some(state) = self.ssh.read(cx).field_state(field, cx) {
             return state;
         }
+        if let Some(state) = self.proxy.read(cx).field_state(field) {
+            return state.clone();
+        }
         if let Some(state) = self.client_cert.read(cx).field_state(field) {
             return state.clone();
         }
@@ -627,6 +640,10 @@ impl ConnectionForm {
             | FormField::SshKeyFile
             | FormField::SshPassword
             | FormField::SshPassphrase
+            | FormField::ProxyHost
+            | FormField::ProxyPort
+            | FormField::ProxyUser
+            | FormField::ProxyPassword
             | FormField::ClientCertFile
             | FormField::ClientKeyFile
             | FormField::ClientKeyPassphrase => panic!("다른 탭의 칸은 위에서 찾는다"),
@@ -666,7 +683,7 @@ impl ConnectionForm {
         let jumps = ssh.typed_jumps();
         let typed = TypedSecrets {
             password: self.typed_password_change(&password),
-            proxy_password: "",
+            proxy_password: &self.proxy.read(cx).typed_password(cx),
             ssh_password: &ssh.typed_password(cx),
             ssh_passphrase: &ssh.typed_passphrase(cx),
             client_key_passphrase: &self.client_cert.read(cx).typed_passphrase(cx),
@@ -689,8 +706,9 @@ impl ConnectionForm {
         self.error = error;
         if let Some(error) = error {
             self.tab = match error.section() {
-                FieldSection::Server | FieldSection::Proxy => FormTab::Connection,
+                FieldSection::Server => FormTab::Connection,
                 FieldSection::Ssh => FormTab::Ssh,
+                FieldSection::Proxy => FormTab::Proxy,
                 FieldSection::ClientCert => FormTab::ClientCert,
             };
         }
@@ -1470,6 +1488,9 @@ impl Render for ConnectionForm {
                 .child(self.render_tls(cx)),
             (TargetKind::Network, FormTab::Ssh) => {
                 form.child(self.render_tabs(cx)).child(self.ssh.clone())
+            }
+            (TargetKind::Network, FormTab::Proxy) => {
+                form.child(self.render_tabs(cx)).child(self.proxy.clone())
             }
             (TargetKind::Network, FormTab::ClientCert) => form
                 .child(self.render_tabs(cx))

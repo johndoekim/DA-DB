@@ -5261,6 +5261,7 @@ mod tests {
     mod paste;
     mod pinned;
     mod plan;
+    mod proxy;
     mod range;
     mod release;
     mod reuse;

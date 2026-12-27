@@ -91,6 +91,7 @@ impl ConnectionForm {
             self.clearing_password(),
             ssh.typed_password(cx).as_ref(),
             ssh.typed_passphrase(cx).as_ref(),
+            self.proxy.read(cx).typed_password(cx).as_ref(),
             self.client_cert.read(cx).typed_passphrase(cx).as_ref(),
         )
             .hash(&mut hasher);
@@ -145,6 +146,7 @@ impl ConnectionForm {
             .flatten();
         password
             .into_iter()
+            .chain(self.proxy.read(cx).asked_kind(cx))
             .chain(self.ssh.read(cx).asked_kinds(cx))
             .chain(client_cert)
             .collect()

@@ -22,7 +22,7 @@ const CERT_FILE: &str = "conn-form-cert-file";
 const SAVE_SECRET: &str = "conn-form-cert-save-secret";
 const ERROR: &str = "conn-form-error";
 /// 인증서 탭의 자리.
-const TAB: usize = 2;
+const TAB: usize = 3;
 const PASSPHRASE: &str = "key-pass";
 
 struct Screen {
