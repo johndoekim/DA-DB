@@ -7,7 +7,7 @@ use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
     DdlTarget, Execution, FoundName, GroupParent, NameQuery, NameScope, ObjectGroup, ObjectInfo,
     ObjectScope, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk,
-    ResultStream, SchemaInfo, SqlDialect, TableShape, TransactionWatch, Transport,
+    ResultStream, SchemaInfo, SchemaMap, SqlDialect, TableShape, TransactionWatch, Transport,
     begins_implicitly,
 };
 use tokio::sync::oneshot;
@@ -220,6 +220,12 @@ impl Connection for SqliteConnection {
     ) -> Result<Option<TableShape>, QueryError> {
         let (schema, table) = (schema.to_owned(), table.to_owned());
         self.lookup(move |conn| ddl::table_shape(conn, &schema, &table))
+            .await
+    }
+
+    async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError> {
+        let schema = schema.to_owned();
+        self.lookup(move |conn| catalog::schema_map(conn, &schema))
             .await
     }
 }

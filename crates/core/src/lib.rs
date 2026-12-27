@@ -11,6 +11,7 @@ mod complete;
 mod connection;
 mod copy_out;
 mod database;
+pub mod diagram;
 mod driver;
 mod edit;
 mod error;
@@ -29,6 +30,7 @@ mod parameters;
 mod paste;
 mod plan;
 mod result;
+mod schema_map;
 mod sql_check;
 mod stats;
 mod table_design;
@@ -120,6 +122,7 @@ pub use result::{
     ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
     ResultRows, SortDirection,
 };
+pub use schema_map::{LinkRow, MappedTable, SchemaMap, TableLink, links_of};
 pub use sql_check::{
     ClientCopy, ColumnClauses, CountScope, MASKED_VALUE, Risk, RiskKind, ServerMatching, ServerSql,
     ServerView, ServerViewGap, SqlDialect, StatementInsertion, begins_implicitly,

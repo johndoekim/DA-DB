@@ -5,9 +5,10 @@
 
 use dadb_core::{
     ColumnFill, ColumnKey, ColumnMeta, ConstraintKind, ForeignTarget, FoundKind, FoundName,
-    GroupParent, IndexKey, NameQuery, NameScope, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, ReferencingKey, RelationInfo, RelationKind, SchemaInfo, SqlDialect, TriggerTiming,
-    create_index_terms, create_trigger_shape, rank_names, sort_objects,
+    GroupParent, IndexKey, MappedTable, NameQuery, NameScope, Nullability, ObjectDetail,
+    ObjectGroup, ObjectInfo, ReferencingKey, RelationInfo, RelationKind, SchemaInfo, SchemaMap,
+    SqlDialect, TableLink, TriggerTiming, create_index_terms, create_trigger_shape, rank_names,
+    sort_objects,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OptionalExtension as _, Row};
@@ -359,6 +360,100 @@ fn primary_key(
     conn.prepare(PRIMARY_KEY_SQL)?
         .query_map([schema, relation], |row| name(row, 0))?
         .collect()
+}
+
+/// 스키마의 모든 외래 키의 열(#173). 순서는 [`FOREIGN_KEYS_SQL`]과 같다.
+const MAP_LINKS_SQL: &str = "SELECT t.name, f.id, f.\"table\", f.\"from\", f.\"to\" \
+     FROM pragma_table_list t JOIN pragma_foreign_key_list(t.name, t.schema) f \
+     WHERE t.schema = ?1 COLLATE NOCASE AND t.type = 'table' \
+     ORDER BY t.name COLLATE NOCASE, t.name, f.id DESC, f.seq";
+
+/// 모으는 중인 외래 키: 번호, 두 테이블, 열, 대상 열.
+type OpenLink = (i64, TableLink, Vec<Box<str>>, Vec<Box<str>>);
+
+/// 스키마의 테이블과 외래 키 전체(#173). 파일을 읽는 것이라 테이블마다 읽는다.
+///
+/// 외래 키에 적은 이름은 대소문자가 실제와 다를 수 있고 없는 테이블일 수도 있다. 있는 테이블이면 실제 이름으로 바꾼다.
+///
+/// 테이블 목록을 읽는 문장을 연 채로 열을 읽는다. 취소는 도는 문장이 있는 동안에만 남는다([`find_names`]와 같다).
+pub(crate) fn schema_map(conn: &Connection, schema: &str) -> rusqlite::Result<SchemaMap> {
+    let mut statement = conn.prepare(RELATIONS_SQL)?;
+    let mut rows = statement.query([schema])?;
+    let mut tables: Vec<MappedTable> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let kind = relation_kind(row.get_ref(1)?.as_str()?);
+        if kind == RelationKind::View {
+            continue;
+        }
+        let name = name(row, 0)?;
+        let columns = match columns(conn, schema, &name) {
+            Ok(columns) => columns,
+            Err(err) if err.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
+                return Err(err);
+            }
+            // 이 앱에 없는 모듈로 만든 가상 테이블은 열을 읽지 못한다. 이름은 보인다.
+            Err(_) => Vec::new(),
+        };
+        tables.push(MappedTable {
+            name,
+            kind,
+            columns,
+        });
+    }
+
+    let mut statement = conn.prepare(MAP_LINKS_SQL)?;
+    let mut rows = statement.query([schema])?;
+    let mut keys: Vec<OpenLink> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (table, id) = (name(row, 0)?, row.get(1)?);
+        let (from, to) = (name(row, 3)?, text(row, 4)?);
+        match keys.last_mut() {
+            Some((last, link, columns, targets)) if *last == id && link.table == table => {
+                columns.push(from);
+                targets.extend(to);
+            }
+            _ => {
+                let link = TableLink {
+                    schema: schema.into(),
+                    table,
+                    columns: Box::default(),
+                    target: ForeignTarget {
+                        schema: schema.into(),
+                        relation: name(row, 2)?,
+                        columns: Box::default(),
+                    },
+                };
+                keys.push((id, link, vec![from], to.into_iter().collect()));
+            }
+        }
+    }
+    let links = keys
+        .into_iter()
+        .map(|(_, mut link, columns, mut targets)| {
+            link.columns = columns.into();
+            let target = tables
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&link.target.relation));
+            if let Some(table) = target {
+                link.target.relation = table.name.clone();
+                if targets.is_empty() {
+                    targets = primary_key(conn, schema, &table.name)?.into_vec();
+                }
+                for column in &mut targets {
+                    let actual = table
+                        .columns
+                        .iter()
+                        .find(|found| found.name.eq_ignore_ascii_case(column));
+                    if let Some(actual) = actual {
+                        column.clone_from(&actual.name);
+                    }
+                }
+            }
+            link.target.columns = targets.into();
+            Ok(link)
+        })
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(SchemaMap { tables, links })
 }
 
 /// 외래 키 하나: `pragma_foreign_key_list`의 번호, 테이블(가리키는 쪽이나 가진 쪽), 열, 대상 열.

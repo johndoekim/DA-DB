@@ -75,6 +75,7 @@ pub trait Connection: Send {
     fn name_scope(&self, group: ObjectGroup) -> NameScope;                                 // 이름 범위: 스키마 안, 관계 안(#69)
     async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
     async fn table_shape(&mut self, schema: &str, table: &str) -> Result<Option<TableShape>, QueryError>;  // 구조 바꾸기가 다시 적을 열(#172)
+    async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError>;  // 스키마의 테이블, 열, 외래 키 전체(#173)
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
     async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
@@ -864,6 +865,17 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **창**: `alter_dialog`가 확인, 실행, 취소, 결과 알림을 맡는다. `object_dialog`(이름 바꾸기, 삭제)와 `table_dialog`(만들기, 구조 바꾸기)가 `AlterForm`으로 그 길을 쓴다. Enter로는 실행되지 않는다. 읽기 전용 연결에서는 메뉴가 꺼진다. 새 탭에 SQL만 열 수도 있다.
 - **트리**: 구조를 바꾸면 그 연결의 트리를 새로 읽는다. 트랜잭션에 남은 변경은 트리의 연결에 보이지 않으므로 그 트랜잭션이 끝난 뒤에 읽는다(`TreeState::Behind`).
 - **시험**: 드라이버의 `tests/table_design.rs`가 공통 본문(`crates/core/tests/common/table_design.rs`)을 실제 서버에서 돌린다. 문장이 실행되는지만 보지 않고, 다시 읽은 구조에 외래 키와 바꾸지 않은 속성이 남았는지 본다. 문장의 모양을 고쳤으면 꼭 돌린다.
+
+## ER 다이어그램
+
+트리의 스키마와 테이블 메뉴에 있는 `다이어그램 보기`가 테이블 상자와 외래 키 선을 그린다(#173). 검토한 안은 [Task #173 수행계획서](../plans/task_173.md) 3절에 있다.
+
+- **드라이버 `schema_map`**: 스키마의 테이블, 열, 외래 키를 한꺼번에 읽는다. 테이블이 몇 개든 서버에 묻는 횟수는 같다(SQLite는 파일이라 테이블마다 읽는다). 결과는 테이블마다 `columns`와 제약을 읽은 것과 같아야 하고, 드라이버의 `tests/schema_map.rs`가 실제 서버에서 견준다. 조회문을 고쳤으면 꼭 돌린다.
+- **core `diagram`**(순수): 보일 테이블을 고르고(`DiagramScope`, `ShownColumns`) 상자의 크기와 자리, 선이 지나는 점을 정한다. 가리켜지는 테이블이 왼쪽이다. 같은 구조면 늘 같은 배치다. 글자의 너비는 글꼴을 모른 채 어림한다. SVG도 여기서 쓴다. 화면과 파일이 같은 자리와 선을 쓴다.
+- **app `diagram_view`**: 구조는 한 번만 묻고, 보일 테이블이나 열을 바꾸면 받아 둔 것으로 다시 배치한다. 배치는 백그라운드에서 한다. `paint`가 테이블마다 요소를 만들지 않고 화면에 드는 상자, 선, 글만 직접 그린다. 배율이 50%보다 작으면 열을 그리지 않는다. 배율은 정해진 단계만 있다. 글자 크기마다 글자 그림을 메모리에 두기 때문이다.
+- **화면 읽기**: 직접 그린 글은 읽을 수 없어, 화면 읽기가 켜진 동안에만 테이블마다 이름과 이어진 수를 담은 보이지 않는 상자를 겹친다. 화면 시험도 이것으로 테이블을 찾는다.
+- **탭**(`main_view/diagram.rs`): 편집 탭들의 오른쪽에 하나만 두고 파일에 남기지 않는다. 보이는 동안 실행, 저장, 커밋 같은 에디터의 동작을 받지 않는다(`with_editor_actions`). 에디터의 동작을 더할 때는 여기에 넣는다. 다른 편집 탭이 앞으로 나오면 물러난다.
+- **연결을 끊으면** 그림은 남고, 새로고침과 테이블 열기만 꺼진다. 불러오는 중에 닫으면 서버에 취소를 보낸다.
 
 ## 실행 계획
 

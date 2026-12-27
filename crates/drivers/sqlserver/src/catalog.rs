@@ -12,10 +12,11 @@ use std::sync::Arc;
 use dadb_core::{
     ChunkLimit, ColumnFill, ColumnInfo, ColumnKey, ColumnMeta, ColumnOrigin, Connection as _,
     ConstraintKind, DatabaseInfo, DescribedStatement, Execution, ForeignTarget, FoundKind,
-    FoundName, GroupParent, IndexKey, NameQuery, NameScope, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey, RelationInfo, RelationKind,
-    RoutineKind, SchemaInfo, ServerError, SqlDialect, TriggerEvent, TriggerTiming, Value,
-    quote_identifier, rank_names, sort_objects, source_relation, tr,
+    FoundName, GroupParent, IndexKey, LinkRow, NameQuery, NameScope, Nullability, ObjectDetail,
+    ObjectGroup, ObjectInfo, ObjectScope, OriginName, QueryError, ReferencingKey, RelationInfo,
+    RelationKind, RoutineKind, SchemaInfo, SchemaMap, ServerError, SqlDialect, TriggerEvent,
+    TriggerTiming, Value, links_of, quote_identifier, rank_names, sort_objects, source_relation,
+    tr,
 };
 
 use crate::connection::SqlServerConnection;
@@ -254,7 +255,9 @@ pub(crate) fn type_text(row: &TextRow, first: usize) -> String {
 /// 서버가 값을 정하는 열은 `IDENTITY`, 계산 열, `rowversion`(시스템 타입 189), 시스템 버전 테이블의 기간 열이다(#157).
 /// 기간 열의 표시는 2016부터 있어 [`relations_sql`]처럼 없으면 바깥(`missing`)의 이름을 쓴다. `COLUMNPROPERTY`로 물으면 격리
 /// 수준과 상관없이 스키마 잠금을 기다려, 다른 연결이 고치고 커밋하지 않은 테이블에서 멈춘다.
-fn columns_sql(schema: &str, relation: &str) -> String {
+///
+/// `filter`는 `o`(`sys.objects`)와 `s`(`sys.schemas`)를 고르는 조건이다. 마지막 칸은 관계의 이름이다.
+fn columns_sql(filter: &str) -> String {
     format!(
         "SELECT c.name, c.is_nullable, \
                 CASE WHEN EXISTS (SELECT 1 FROM sys.indexes i \
@@ -263,16 +266,15 @@ fn columns_sql(schema: &str, relation: &str) -> String {
                        AND ic.column_id = c.column_id AND ic.key_ordinal > 0) THEN 1 ELSE 0 END, \
                 CASE WHEN c.is_identity = 1 OR c.is_computed = 1 OR c.system_type_id = 189 \
                        OR period.kind > 0 THEN 1 ELSE 0 END, \
-                {} \
+                {}, o.name \
          FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id \
          JOIN sys.schemas s ON s.schema_id = o.schema_id {} \
          CROSS JOIN (SELECT 0) missing (generated_always_type) \
          OUTER APPLY (SELECT generated_always_type AS kind FROM sys.columns p \
                       WHERE p.object_id = c.object_id AND p.column_id = c.column_id) period \
-         WHERE {} AND o.type IN ('U', 'V', 'ET') ORDER BY c.column_id",
+         WHERE {filter} AND o.type IN ('U', 'V', 'ET') ORDER BY c.column_id",
         type_cells("c"),
         type_joins("c"),
-        object_filter(schema, relation)
     )
 }
 
@@ -281,11 +283,13 @@ pub(crate) async fn columns(
     schema: &str,
     relation: &str,
 ) -> Result<Vec<ColumnMeta>, QueryError> {
-    Ok(text_rows(conn, &columns_sql(schema, relation))
-        .await?
-        .iter()
-        .filter_map(column_meta)
-        .collect())
+    Ok(
+        text_rows(conn, &columns_sql(&object_filter(schema, relation)))
+            .await?
+            .iter()
+            .filter_map(column_meta)
+            .collect(),
+    )
 }
 
 fn column_meta(row: &TextRow) -> Option<ColumnMeta> {
@@ -711,6 +715,52 @@ pub(crate) async fn referencing_keys(
             })
         })
         .collect())
+}
+
+/// 한쪽이 그 스키마에 있는 외래 키의 열(#173).
+fn map_links_sql(schema: &str) -> String {
+    format!(
+        "SELECT f.object_id, ps.name, p.name, c.name, s.name, o.name, rc.name \
+         FROM sys.foreign_keys f JOIN sys.objects o ON o.object_id = f.referenced_object_id \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         JOIN sys.objects p ON p.object_id = f.parent_object_id \
+         JOIN sys.schemas ps ON ps.schema_id = p.schema_id \
+         JOIN sys.foreign_key_columns fc ON fc.constraint_object_id = f.object_id \
+         JOIN sys.columns c ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id \
+         JOIN sys.columns rc ON rc.object_id = fc.referenced_object_id \
+          AND rc.column_id = fc.referenced_column_id \
+         WHERE s.name = {schema} OR ps.name = {schema} \
+         ORDER BY ps.name, p.name, f.name, f.object_id, fc.constraint_column_id",
+        schema = text_literal(schema)
+    )
+}
+
+pub(crate) async fn schema_map(
+    conn: &mut SqlServerConnection,
+    schema: &str,
+) -> Result<SchemaMap, QueryError> {
+    let relations = relations(conn, schema).await?;
+    let filter = format!("s.name = {}", text_literal(schema));
+    let columns = text_rows(conn, &columns_sql(&filter)).await?;
+    let columns = columns
+        .iter()
+        .filter_map(|row| Some((cell(row, 10)?.into(), column_meta(row)?)));
+    let links = text_rows(conn, &map_links_sql(schema)).await?;
+    let links = links_of(links.iter().filter_map(|row| {
+        let end = |first: usize| -> Option<[Box<str>; 3]> {
+            Some([
+                cell(row, first)?.into(),
+                cell(row, first + 1)?.into(),
+                cell(row, first + 2)?.into(),
+            ])
+        };
+        Some(LinkRow {
+            key: number(row, 0),
+            from: end(1)?,
+            to: end(4)?,
+        })
+    }));
+    Ok(SchemaMap::of(relations, columns, links))
 }
 
 /// 결과 열마다 출처를 묻는 조회: 에러 번호와 글, DB, 스키마, 테이블, 열.

@@ -670,6 +670,7 @@ impl CatalogTree {
             | Loaded::RowCount(_)
             | Loaded::ImportTarget(_)
             | Loaded::TableDesign(_)
+            | Loaded::SchemaMap(_)
             | Loaded::ReadColumns(_) => {
                 return;
             }

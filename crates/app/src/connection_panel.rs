@@ -39,6 +39,7 @@ use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_session::InspectTarget;
 use crate::catalog_tree::{CatalogTree, LoadState, Naming, NodeId, NodeKind, Parent};
 use crate::connection_store::{ConnectionStore, StoreState};
+use crate::diagram_view::DiagramRequest;
 use crate::driver_choice::{DriverChoice, DriverMatch, match_driver, row_target_text};
 #[cfg(test)]
 use crate::folder_dialog::FolderForm;
@@ -137,6 +138,8 @@ const MENU_DELETE: Text = Text::new("삭제", "Delete");
 const MENU_DISCONNECT: Text = Text::new("끊기", "Disconnect");
 const MENU_NEW_FOLDER: Text = Text::new("새 폴더…", "New folder…");
 const MENU_RENAME_FOLDER: Text = Text::new("이름 바꾸기…", "Rename…");
+/// 스키마나 테이블의 ER 다이어그램(#173).
+pub const MENU_DIAGRAM: Text = Text::new("다이어그램 보기", "View diagram");
 /// 테이블을 만드는 창(#172).
 pub const MENU_CREATE_TABLE: Text = Text::new("테이블 만들기…", "Create table…");
 /// 테이블의 구조를 바꾸는 창(#172).
@@ -240,6 +243,8 @@ pub enum PanelEvent {
     AlterObject(ObjectRequest),
     /// 테이블을 만들거나 구조를 바꾼다(#172).
     DesignTable(DesignRequest),
+    /// 스키마나 테이블의 ER 다이어그램을 연다(#173).
+    Diagram(DiagramRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -2074,6 +2079,35 @@ impl ConnectionPanel {
         self.backup_items(live, &scope, unit)
     }
 
+    /// 스키마 행과 테이블 행의 다이어그램 보기(#173). 뷰는 외래 키가 없어 넣지 않는다.
+    fn diagram_item(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Option<(Text, Result<PanelEvent, ReadOnly>)> {
+        let tree = self.tree(live, cx)?;
+        let node = tree.node(id);
+        let (schema, table) = match (&node.kind, tree.parent(id)) {
+            (NodeKind::Schema, _) => (&node.name, None),
+            (
+                NodeKind::Relation(
+                    RelationKind::Table
+                    | RelationKind::PartitionedTable
+                    | RelationKind::ForeignTable,
+                ),
+                Parent::Node(schema),
+            ) => (&tree.node(schema).name, Some(Arc::from(&*node.name))),
+            _ => return None,
+        };
+        let request = DiagramRequest {
+            live,
+            schema: Arc::from(&**schema),
+            table,
+        };
+        Some((MENU_DIAGRAM, Ok(PanelEvent::Diagram(request))))
+    }
+
     /// 스키마 행의 테이블 만들기, 테이블 행의 구조 바꾸기(#172). 외부 테이블은 다른 서버의 것이라 바꾸지 않는다.
     fn design_items(
         &self,
@@ -2880,9 +2914,10 @@ fn toggle_space() -> AnyElement {
 struct ReadOnly;
 
 /// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, SQL 넣기(하위 메뉴), CSV 가져오기(테이블), 정보
-/// 보기, DDL 보기, 데이터 찾기, 구조 바꾸기(테이블), 이름 바꾸기와 삭제(#172), 새로고침. 다른 DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 테이블 만들기, 새로고침. 폴더: 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼
-/// 둔다), DDL 보기, 삭제. 메뉴를 열면 그 행을 고른다. 데이터 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나
-/// 복사하거나 보이기만 한다.
+/// 보기, DDL 보기, 데이터 찾기, 다이어그램 보기(테이블, #173), 구조 바꾸기(테이블), 이름 바꾸기와 삭제(#172), 새로고침. 다른
+/// DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 다이어그램 보기, 테이블 만들기, 새로고침. 폴더:
+/// 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼 둔다), DDL 보기, 삭제. 메뉴를 열면 그 행을 고른다. 데이터
+/// 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나 복사하거나 보이기만 한다.
 fn node_menu(
     menu: PopupMenu,
     panel: &WeakEntity<ConnectionPanel>,
@@ -2911,8 +2946,9 @@ fn node_menu(
             view.inspect_request(live, id, cx),
             view.find_data_request(live, id, cx),
             view.node_backup(live, id, cx),
-            view.design_items(live, id, cx)
+            view.diagram_item(live, id, cx)
                 .into_iter()
+                .chain(view.design_items(live, id, cx))
                 .chain(view.object_items(live, id, cx)),
         )
     };

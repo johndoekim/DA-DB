@@ -16,8 +16,8 @@ use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
     EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation, NameQuery,
     NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError,
-    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SqlDialect, TableDesign, Tunnel,
-    Value, ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation,
+    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap, SqlDialect, TableDesign,
+    Tunnel, Value, ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation,
     relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
@@ -98,6 +98,8 @@ pub enum LoadTarget {
         schema: Arc<str>,
         relation: Arc<str>,
     },
+    /// 스키마의 테이블과 외래 키 전체(ER 다이어그램, #173).
+    SchemaMap { schema: Arc<str> },
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns {
         schema: Arc<str>,
@@ -185,6 +187,8 @@ pub enum Loaded {
     ImportTarget(Option<Box<ImportTarget>>),
     /// 화면에서 고칠 테이블의 지금 구조(#172). 테이블이 없으면 `None`이다.
     TableDesign(Option<Box<TableDesign>>),
+    /// 스키마의 테이블과 외래 키 전체(#173).
+    SchemaMap(Box<SchemaMap>),
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns(Arc<[ColumnInfo]>),
 }
@@ -475,6 +479,10 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
         } => fetch_import_target(connection, (schema, relation), *dialect)
             .await
             .map(Loaded::ImportTarget),
+        LoadTarget::SchemaMap { schema } => {
+            let map = connection.schema_map(schema).await?;
+            Ok(Loaded::SchemaMap(Box::new(map)))
+        }
         LoadTarget::TableDesign { schema, relation } => {
             let design = read_design(connection, (schema, relation)).await?;
             Ok(Loaded::TableDesign(design.map(Box::new)))
