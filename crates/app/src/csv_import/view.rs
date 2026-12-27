@@ -98,7 +98,7 @@ impl CsvImportForm {
                     ),
             )
             .child(
-                h_flex().child(form_label("")).child(
+                h_flex().gap_2().child(form_label("")).child(
                     Checkbox::new("csv-header")
                         .label(tr!(
                             "첫 줄은 열 이름",

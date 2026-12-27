@@ -176,7 +176,9 @@ fn an_export_that_cannot_run_is_not_saved(cx: &mut TestAppContext) {
         "{problem}"
     );
 
+    // 고치면 옛 오류가 사라진다.
     fill(cx, handle, "output-name", "ab");
+    assert!(!exists(cx, handle, "transfer-problem"));
     fill(cx, handle, "task-form-sql", "delete from t");
     click(cx, handle, "task-form-save");
     assert_eq!(

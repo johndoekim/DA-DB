@@ -10,12 +10,13 @@ use dadb_core::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::{InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, TestSupportExt as _,
+    Window, div, px,
 };
 
 use crate::choice::{form_label, value_line};
@@ -109,6 +110,7 @@ pub struct TaskForm {
     problem: Option<SharedString>,
     /// 파일에 쓰는 중이다.
     saving: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl TaskForm {
@@ -133,6 +135,14 @@ impl TaskForm {
             .map(|(output, extension)| {
                 cx.new(|cx| OutputFields::new(output, extension, window, cx))
             });
+        // 고친 뒤에도 남아 있는 오류는 지금 값이 틀렸다는 말로 읽힌다.
+        let mut subscriptions = vec![cx.subscribe(&name, Self::typed)];
+        subscriptions.extend(sql.iter().map(|sql| cx.subscribe(sql, Self::typed)));
+        subscriptions.extend(
+            output
+                .iter()
+                .map(|fields| cx.observe(fields, |form, _, cx| form.clear_problem(cx))),
+        );
         Self {
             task,
             place,
@@ -141,6 +151,19 @@ impl TaskForm {
             output,
             problem: None,
             saving: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn typed<T: 'static>(&mut self, _: Entity<T>, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Change) {
+            self.clear_problem(cx);
+        }
+    }
+
+    fn clear_problem(&mut self, cx: &mut Context<Self>) {
+        if self.problem.take().is_some() {
+            cx.notify();
         }
     }
 
