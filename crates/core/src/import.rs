@@ -11,8 +11,8 @@ mod target;
 mod value;
 
 pub use batch::{
-    EmptyFields, IdentityValues, ImportBatch, ImportColumn, ImportPlan, ImportWriter, RowError,
-    RowProblem,
+    EmptyFields, FileEncoding, FirstLine, IdentityValues, ImportBatch, ImportColumn, ImportPlan,
+    ImportWriter, RowError, RowProblem,
 };
 pub use convert::{CopyBlock, CopyFit, CopyValueError, copy_value, kind_fit};
 pub use copy::{CopyColumns, CopyField, copy_select};

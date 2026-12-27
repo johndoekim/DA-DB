@@ -18,6 +18,7 @@ mod profile;
 mod recent;
 mod settings;
 mod ssh;
+mod tasks;
 mod workspace;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -68,6 +69,11 @@ pub use settings::{
     SETTINGS_VERSION, Settings, SettingsProblem, UpdateSettings, read_settings, write_settings,
 };
 pub use ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshAuthProfile, SshInput, SshProfile};
+pub use tasks::{
+    BackupTask, ExportTask, FileNaming, ImportTask, LoadedTasks, OutputFile, SavedField,
+    SavedOption, SavedTask, ScriptTask, TASKS_FILE, TASKS_VERSION, TaskChange, TaskId, TaskJob,
+    TaskPlace, TasksError, change_tasks, read_tasks,
+};
 pub use workspace::{
     LOCK_FILE, LoadedTab, LoadedWorkspace, LockError, SavedTab, SavedWorkspace, TabId,
     WORKSPACE_DIR, WORKSPACE_FILE, WORKSPACE_VERSION, WorkspaceError, WorkspaceLock,

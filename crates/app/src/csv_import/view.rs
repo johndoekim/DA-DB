@@ -14,7 +14,6 @@ use gpui_kit::{
 
 use super::{CsvImportForm, SAMPLES, Sample};
 use crate::choice::{LABEL_WIDTH, select_row};
-use crate::csv_file::FirstLine;
 use crate::dialog_style::dialog_body;
 use crate::object_panel::bytes_text;
 use crate::single_line::single_line_input;
@@ -22,6 +21,7 @@ use crate::transfer::{
     Stage, Tone, place_line, render_columns, render_notes, render_problem, render_stage,
     setup_notes,
 };
+use dadb_core::FirstLine;
 
 impl CsvImportForm {
     /// 넣을 곳: 연결과 테이블.

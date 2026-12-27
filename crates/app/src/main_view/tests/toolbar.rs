@@ -62,7 +62,9 @@ fn run_button_runs_statement_and_menu_runs_all(cx: &mut TestAppContext) {
             "문장 실행",
             "전체 실행",
             "실행 계획 보기",
-            "실제로 실행해 계획 보기"
+            "실제로 실행해 계획 보기",
+            "저장한 작업…",
+            "작업으로 저장…"
         ]
     );
     pick(cx, handle, 1);

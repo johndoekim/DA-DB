@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use dadb_config::ConnectionTag;
 use dadb_core::{
-    CsvRecord, CsvSeparator, EmptyFields, IdentityValues, ImportColumn, ImportPlan, ImportTarget,
-    SqlDialect, TargetValue, Text, Value, csv_sample, guess_header, guess_separator, match_fields,
-    tr_format,
+    CsvRecord, CsvSeparator, EmptyFields, FileEncoding, FirstLine, IdentityValues, ImportColumn,
+    ImportPlan, ImportTarget, SqlDialect, TargetValue, Text, Value, csv_sample, guess_header,
+    guess_separator, match_fields, tr_format,
 };
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -26,7 +26,7 @@ pub use self::text::file_unreadable;
 use crate::catalog_model::CatalogModel;
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::choice::{LabelSelect, choice_select};
-use crate::csv_file::{CsvSource, FileEncoding, FileHead, FirstLine, read_head};
+use crate::csv_file::{CsvSource, FileHead, read_head};
 use crate::export::separator_label;
 use crate::inquiry::Answer;
 use crate::live::LiveKey;

@@ -91,6 +91,8 @@ mod sql_workspace;
 mod startup_probe;
 mod tab_item;
 mod table_dialog;
+mod task_dialog;
+mod task_list;
 #[cfg(test)]
 mod test_window;
 mod theme;

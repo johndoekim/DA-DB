@@ -9,7 +9,8 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use dadb_core::{
-    CsvError, CsvReader, CsvSeparator, ImportPlan, ImportWriter, RowError, tr, tr_format,
+    CsvError, CsvReader, CsvSeparator, FileEncoding, FirstLine, ImportPlan, ImportWriter, RowError,
+    tr, tr_format,
 };
 use encoding_rs::{Decoder, DecoderResult, EUC_KR, Encoding, UTF_8, UTF_16BE, UTF_16LE};
 
@@ -22,43 +23,14 @@ const HEAD_BYTES: u64 = 256 * 1024;
 /// 한 번에 읽는 조각.
 const CHUNK_BYTES: usize = 64 * 1024;
 
-/// 가져올 파일의 인코딩.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FileEncoding {
-    /// UTF-8. 맨 앞의 BOM은 있어도 없어도 된다.
-    #[default]
-    Utf8,
-    /// CP949(windows-949, EUC-KR 확장).
-    Cp949,
-    /// UTF-16 LE. 엑셀의 `유니코드 텍스트`가 쓴다.
-    Utf16Le,
-    /// UTF-16 BE.
-    Utf16Be,
-}
-
-impl FileEncoding {
-    /// 모든 인코딩(고르는 창의 순서).
-    pub const ALL: [Self; 4] = [Self::Utf8, Self::Cp949, Self::Utf16Le, Self::Utf16Be];
-
-    /// 고르는 창의 이름.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Utf8 => "UTF-8",
-            Self::Cp949 => dadb_core::CsvEncoding::Cp949.label(),
-            Self::Utf16Le => "UTF-16 LE",
-            Self::Utf16Be => "UTF-16 BE",
-        }
-    }
-
-    fn decoder(self) -> Decoder {
-        let encoding: &'static Encoding = match self {
-            Self::Utf8 => UTF_8,
-            Self::Cp949 => EUC_KR,
-            Self::Utf16Le => UTF_16LE,
-            Self::Utf16Be => UTF_16BE,
-        };
-        encoding.new_decoder_with_bom_removal()
-    }
+fn decoder(encoding: FileEncoding) -> Decoder {
+    let encoding: &'static Encoding = match encoding {
+        FileEncoding::Utf8 => UTF_8,
+        FileEncoding::Cp949 => EUC_KR,
+        FileEncoding::Utf16Le => UTF_16LE,
+        FileEncoding::Utf16Be => UTF_16BE,
+    };
+    encoding.new_decoder_with_bom_removal()
 }
 
 /// 파일의 앞부분.
@@ -98,7 +70,7 @@ impl FileHead {
 
     /// 앞부분의 글. 읽을 수 없는 글자는 `�`로 보인다.
     pub fn text(&self, encoding: FileEncoding) -> String {
-        let mut decoder = encoding.decoder();
+        let mut decoder = decoder(encoding);
         let mut text = String::with_capacity(
             decoder
                 .max_utf8_buffer_length(self.bytes.len())
@@ -123,13 +95,6 @@ pub fn read_head(path: &Path) -> io::Result<FileHead> {
         bytes,
         stamp: file_stamp(path)?,
     })
-}
-
-/// 첫 줄이 머리글인지. 머리글이면 넣지 않는다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FirstLine {
-    Header,
-    Data,
 }
 
 /// 읽을 파일과 읽는 방법.
@@ -255,7 +220,7 @@ fn feed(source: &CsvSource, plan: ImportPlan, batches: &FeedSender) -> Result<()
         return Err(FileError::Changed);
     }
     let zone = pc_time_zone();
-    let mut decoder = source.encoding.decoder();
+    let mut decoder = decoder(source.encoding);
     let mut reader = CsvReader::new(source.separator);
     let mut writer = ImportWriter::new(plan);
     let mut skip_header = source.first_line == FirstLine::Header;
