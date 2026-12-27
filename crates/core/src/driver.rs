@@ -19,6 +19,7 @@ use crate::database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
 use crate::find_name::{FoundName, NameQuery};
 use crate::links::ReferencingKey;
+use crate::maintenance::MaintenanceTool;
 use crate::message::MessageLog;
 use crate::outline::SchemaOutline;
 use crate::plan::PlanMode;
@@ -441,6 +442,11 @@ pub trait Connection: Send {
             taken: Instant::now(),
             values: Vec::new(),
         })
+    }
+
+    /// 이 서버에서 되는 유지보수 작업(#177). 메뉴에 보일 순서다. 연결을 맺은 뒤 바뀌지 않는다. 기본값은 없음이다.
+    fn maintenance(&self) -> Vec<MaintenanceTool> {
+        Vec::new()
     }
 
     /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은

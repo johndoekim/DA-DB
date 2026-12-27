@@ -52,6 +52,7 @@ mod linked_rows;
 mod live;
 mod local_zone;
 mod main_view;
+mod maintenance_dialog;
 mod note;
 mod object_dialog;
 mod object_panel;

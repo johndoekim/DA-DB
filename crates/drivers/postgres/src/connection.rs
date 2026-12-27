@@ -7,12 +7,12 @@ use std::sync::Arc;
 use dadb_core::{
     Activity, BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
-    FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
-    OriginName, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SchemaOutline,
-    SessionKey, SessionStop, SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome,
-    TableShape, Text, TransactionStatus, TransactionWatch, Transport, begins_implicitly,
-    client_copy, is_commit, is_undoable_read, tr, tr_format,
+    FoundName, GroupParent, MaintenanceTool, MessageLog, NameQuery, NameScope, ObjectGroup,
+    ObjectInfo, ObjectScope, OriginName, OtherDatabases, PlanMode, ProductVersion, QueryError,
+    ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    SchemaMap, SchemaOutline, SessionKey, SessionStop, SessionTools, SqlDialect, StatusGraph,
+    StatusSample, StopOutcome, TableShape, Text, TransactionStatus, TransactionWatch, Transport,
+    begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -27,6 +27,7 @@ use crate::copy_out;
 use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::{Heard, query_error};
+use crate::maintenance;
 use crate::outline;
 use crate::read_point::{Prelude, ReadPoint, prelude};
 use crate::ready::ReadyLog;
@@ -429,6 +430,10 @@ impl Connection for PgConnection {
 
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::search_path(&self.client, &self.cancel).await
+    }
+
+    fn maintenance(&self) -> Vec<MaintenanceTool> {
+        maintenance::tools(self.server)
     }
 
     fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {

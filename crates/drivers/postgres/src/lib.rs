@@ -11,6 +11,7 @@ mod copy_out;
 mod ddl;
 mod decode;
 mod error;
+mod maintenance;
 mod outline;
 mod read_point;
 mod ready;

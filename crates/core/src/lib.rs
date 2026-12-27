@@ -26,6 +26,7 @@ mod ident;
 mod import;
 mod lang;
 mod links;
+mod maintenance;
 mod make_sql;
 mod message;
 mod outline;
@@ -119,6 +120,10 @@ pub use lang::{Language, Text, language, plural, set_language};
 pub use links::{
     Link, LinkColumn, LinkDirection, LinkGap, LinkedRelation, ReferencingKey, linked_relation,
     relation_links,
+};
+pub use maintenance::{
+    MaintenanceEffect, MaintenanceOption, MaintenanceSql, MaintenanceTarget, MaintenanceTool,
+    RelationTarget,
 };
 pub use make_sql::{InList, StatementKind, in_list, statement_template};
 pub use message::{

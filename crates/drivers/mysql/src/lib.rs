@@ -18,6 +18,7 @@ mod ddl;
 mod decode;
 mod error;
 mod handshake;
+mod maintenance;
 mod outline;
 mod packet;
 mod status;

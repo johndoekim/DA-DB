@@ -17,6 +17,7 @@ mod decode;
 mod error;
 mod handshake;
 mod login;
+mod maintenance;
 mod packet;
 mod prelogin;
 mod read_only;

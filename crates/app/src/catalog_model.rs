@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use dadb_core::{QueryError, SessionTools, SqlDialect, StatusGraph};
+use dadb_core::{MaintenanceTool, QueryError, SessionTools, SqlDialect, StatusGraph};
 use gpui_kit::{Context, EventEmitter, Task};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -158,6 +158,14 @@ impl CatalogModel {
                 Some(session.status_graphs()).filter(|graphs| !graphs.is_empty())
             }
             CatalogLink::Connecting(_) | CatalogLink::Unavailable(_) => None,
+        }
+    }
+
+    /// 이 서버에서 되는 유지보수 작업(#177). 트리 연결이 열리기 전이면 비어 있다.
+    pub fn maintenance(&self) -> &[MaintenanceTool] {
+        match &self.link {
+            CatalogLink::Open(session) => session.maintenance(),
+            CatalogLink::Connecting(_) | CatalogLink::Unavailable(_) => &[],
         }
     }
 
