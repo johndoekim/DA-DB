@@ -1,4 +1,4 @@
-//! 도구 탭(#173, #174, #175): ER 다이어그램처럼 SQL을 편집하지 않는 화면. 편집 탭들의 오른쪽에 종류마다 하나씩 연 순서로 둔다. 작업
+//! 도구 탭(#173~#176): ER 다이어그램처럼 SQL을 편집하지 않는 화면. 편집 탭들의 오른쪽에 종류마다 하나씩 연 순서로 둔다. 작업
 //! 공간의 탭이 아니라서 파일에 남지 않는다.
 //!
 //! 도구가 보이는 동안 작업 영역은 에디터와 결과 대신 그 도구다. 에디터에 하는 동작(실행, 저장, 커밋 등)은 받지 않는다. 보이지
@@ -14,6 +14,7 @@ use super::MainView;
 use crate::compare_view::{CompareEvent, ComparePlace, CompareRequest, CompareView};
 use crate::diagram_view::{DiagramEvent, DiagramRequest, DiagramView};
 use crate::live::LiveKey;
+use crate::server_status_view::{ServerStatusView, StatusEvent, StatusPlace};
 use crate::sessions_view::{SessionsEvent, SessionsPlace, SessionsView, Visibility};
 use crate::sql_tab::TabKey;
 use crate::sql_workspace::window_title;
@@ -26,6 +27,7 @@ pub(super) enum ToolKind {
     Diagram,
     Compare,
     Sessions,
+    Status,
 }
 
 impl ToolKind {
@@ -35,6 +37,7 @@ impl ToolKind {
             Self::Diagram => "diagram-close",
             Self::Compare => "compare-close",
             Self::Sessions => "sessions-close",
+            Self::Status => "status-close",
         }
     }
 
@@ -44,6 +47,7 @@ impl ToolKind {
             Self::Diagram => tr!("다이어그램 닫기", "Close the diagram"),
             Self::Compare => tr!("구조 비교 닫기", "Close the comparison"),
             Self::Sessions => tr!("세션과 락 닫기", "Close sessions and locks"),
+            Self::Status => tr!("서버 상태 닫기", "Close the server status"),
         }
     }
 }
@@ -54,6 +58,7 @@ pub(super) enum ToolView {
     Diagram(Entity<DiagramView>),
     Compare(Entity<CompareView>),
     Sessions(Entity<SessionsView>),
+    Status(Entity<ServerStatusView>),
 }
 
 impl ToolView {
@@ -62,6 +67,7 @@ impl ToolView {
             Self::Diagram(_) => ToolKind::Diagram,
             Self::Compare(_) => ToolKind::Compare,
             Self::Sessions(_) => ToolKind::Sessions,
+            Self::Status(_) => ToolKind::Status,
         }
     }
 
@@ -71,6 +77,7 @@ impl ToolView {
             Self::Diagram(view) => view.read(cx).label(),
             Self::Compare(view) => view.read(cx).label(),
             Self::Sessions(view) => view.read(cx).label(),
+            Self::Status(view) => view.read(cx).label(),
         }
     }
 
@@ -80,6 +87,7 @@ impl ToolView {
             Self::Diagram(view) => vec![view.read(cx).live()],
             Self::Compare(view) => view.read(cx).lives(),
             Self::Sessions(view) => vec![view.read(cx).live()],
+            Self::Status(view) => vec![view.read(cx).live()],
         }
     }
 
@@ -88,6 +96,7 @@ impl ToolView {
             Self::Diagram(view) => view.focus_handle(cx),
             Self::Compare(view) => view.focus_handle(cx),
             Self::Sessions(view) => view.focus_handle(cx),
+            Self::Status(view) => view.focus_handle(cx),
         };
         focus.focus(window, cx);
     }
@@ -98,6 +107,7 @@ impl ToolView {
             Self::Diagram(view) => view.update(cx, DiagramView::withdraw),
             Self::Compare(view) => view.update(cx, CompareView::withdraw),
             Self::Sessions(view) => view.update(cx, SessionsView::withdraw),
+            Self::Status(view) => view.update(cx, ServerStatusView::withdraw),
         }
     }
 
@@ -106,6 +116,7 @@ impl ToolView {
             Self::Diagram(view) => reuse_unchanged(view, window),
             Self::Compare(view) => reuse_unchanged(view, window),
             Self::Sessions(view) => reuse_unchanged(view, window),
+            Self::Status(view) => reuse_unchanged(view, window),
         }
     }
 }
@@ -316,6 +327,55 @@ impl MainView {
             .update(cx, |view, cx| view.set_visibility(visibility, window, cx));
     }
 
+    /// 서버 상태의 그래프를 연다(#176). 이미 열려 있으면 그 탭에 보인다.
+    pub(super) fn open_status(
+        &mut self,
+        live: LiveKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(place) = self.status_place(live, cx) else {
+            return;
+        };
+        if let Some(ToolView::Status(view)) = self.tools.get(ToolKind::Status) {
+            view.clone()
+                .update(cx, |view, cx| view.open(place, window, cx));
+        } else {
+            let view = cx.new(|cx| ServerStatusView::new(place, window, cx));
+            let events = vec![
+                cx.subscribe_in(&view, window, |main, _, event, window, cx| match event {
+                    StatusEvent::Changed => {
+                        main.retitle(window, cx);
+                        cx.notify();
+                    }
+                }),
+                // 연결을 끊거나 다시 맺으면 물을 곳이 달라진다.
+                cx.observe_in(&self.panel, window, |main, _, window, cx| {
+                    if let Some(ToolView::Status(view)) = main.tools.get(ToolKind::Status) {
+                        let view = view.clone();
+                        let place = main.status_place(view.read(cx).live(), cx);
+                        view.update(cx, |view, cx| view.set_place(place, window, cx));
+                    }
+                }),
+            ];
+            self.tools.add(ToolView::Status(view), events);
+        }
+        self.show_tool(ToolKind::Status, window, cx);
+    }
+
+    /// `live`가 연결되어 있고 그릴 상태가 있으면 그 연결.
+    fn status_place(&self, live: LiveKey, cx: &App) -> Option<StatusPlace> {
+        let live = self.lives.iter().find(|found| found.key == live)?;
+        let catalog = live.catalog.clone().filter(|_| live.session.is_some())?;
+        let graphs = catalog.read(cx).status_graphs().cloned()?;
+        Some(StatusPlace {
+            live: live.key,
+            connection: live.shown_name(),
+            graphs,
+            catalog,
+        })
+    }
+
     /// 도구 탭을 앞으로 낸다. 열려 있지 않으면 아무것도 하지 않는다.
     pub(super) fn show_tool(
         &mut self,
@@ -379,7 +439,7 @@ impl MainView {
     pub(super) fn shown_diagram(&self, cx: &App) -> Option<&Entity<DiagramView>> {
         match self.shown_tool(cx)? {
             ToolView::Diagram(view) => Some(view),
-            ToolView::Compare(_) | ToolView::Sessions(_) => None,
+            ToolView::Compare(_) | ToolView::Sessions(_) | ToolView::Status(_) => None,
         }
     }
 
@@ -388,7 +448,7 @@ impl MainView {
     pub(super) fn shown_compare(&self, cx: &App) -> Option<&Entity<CompareView>> {
         match self.shown_tool(cx)? {
             ToolView::Compare(view) => Some(view),
-            ToolView::Diagram(_) | ToolView::Sessions(_) => None,
+            ToolView::Diagram(_) | ToolView::Sessions(_) | ToolView::Status(_) => None,
         }
     }
 
@@ -397,7 +457,7 @@ impl MainView {
     pub(super) fn shown_sessions(&self, cx: &App) -> Option<&Entity<SessionsView>> {
         match self.shown_tool(cx)? {
             ToolView::Sessions(view) => Some(view),
-            ToolView::Diagram(_) | ToolView::Compare(_) => None,
+            ToolView::Diagram(_) | ToolView::Compare(_) | ToolView::Status(_) => None,
         }
     }
 

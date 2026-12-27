@@ -27,6 +27,7 @@ use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::choice::{LabelSelect, choice_select};
 use crate::inquiry::{Answer, InquiryError};
 use crate::live::LiveKey;
+use crate::refresh_interval::{INTERVALS, Interval};
 use crate::transfer::Asked;
 
 mod stop;
@@ -41,40 +42,6 @@ const REREAD_TEXT: Text = Text::new(
     "다시 연결해 세션을 새로 읽고 있습니다",
     "Reading the sessions again after reconnecting",
 );
-
-/// 자동 새로고침의 주기.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Interval {
-    Off,
-    Seconds(u8),
-}
-
-pub(crate) const INTERVALS: [Interval; 5] = [
-    Interval::Off,
-    Interval::Seconds(2),
-    Interval::Seconds(5),
-    Interval::Seconds(10),
-    Interval::Seconds(30),
-];
-
-impl Interval {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Off => tr!("자동 새로고침 끔", "Auto-refresh off"),
-            Self::Seconds(2) => tr!("2초마다", "Every 2 s"),
-            Self::Seconds(5) => tr!("5초마다", "Every 5 s"),
-            Self::Seconds(10) => tr!("10초마다", "Every 10 s"),
-            Self::Seconds(_) => tr!("30초마다", "Every 30 s"),
-        }
-    }
-
-    fn duration(self) -> Option<Duration> {
-        match self {
-            Self::Off => None,
-            Self::Seconds(seconds) => Some(Duration::from_secs(seconds.into())),
-        }
-    }
-}
 
 pub(crate) const FILTERS: [SessionFilter; 3] = [
     SessionFilter::All,

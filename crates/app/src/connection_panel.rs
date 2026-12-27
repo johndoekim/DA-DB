@@ -143,6 +143,8 @@ const MENU_RENAME_FOLDER: Text = Text::new("이름 바꾸기…", "Rename…");
 pub const MENU_DIAGRAM: Text = Text::new("다이어그램 보기", "View diagram");
 /// 서버의 세션과 락(#175).
 pub const MENU_SESSIONS: Text = Text::new("세션과 락", "Sessions and locks");
+/// 서버 상태의 그래프(#176).
+pub const MENU_STATUS: Text = Text::new("서버 상태", "Server status");
 /// 스키마와 테이블, 뷰의 구조 비교(#174).
 pub const MENU_COMPARE: Text = Text::new("구조 비교…", "Compare structure…");
 /// 테이블을 만드는 창(#172).
@@ -254,6 +256,8 @@ pub enum PanelEvent {
     Compare(CompareRequest),
     /// 서버의 세션과 락을 연다(#175).
     Sessions(LiveKey),
+    /// 서버 상태의 그래프를 연다(#176).
+    ServerStatus(LiveKey),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -2123,6 +2127,12 @@ impl ConnectionPanel {
             .is_some_and(|model| model.read(cx).session_tools() != SessionTools::None)
     }
 
+    /// 그릴 서버 상태가 있는지(#176).
+    fn has_status(&self, live: LiveKey, cx: &App) -> bool {
+        self.catalog(live)
+            .is_some_and(|model| model.read(cx).status_graphs().is_some())
+    }
+
     /// 스키마 행과 테이블, 뷰 행의 구조 비교(#174).
     fn compare_item(
         &self,
@@ -3134,12 +3144,18 @@ fn connection_menu(
         entity.read(cx).database_backup(LiveKey::Saved(id), cx)
     });
     menu = menu.item(PopupMenuItem::new(MENU_FIND.get()).on_click(find));
-    let sessions = panel
-        .upgrade()
-        .is_some_and(|entity| entity.read(cx).has_sessions(LiveKey::Saved(id), cx));
+    let live = LiveKey::Saved(id);
+    let (sessions, status) = panel.upgrade().map_or((false, false), |entity| {
+        let panel = entity.read(cx);
+        (panel.has_sessions(live, cx), panel.has_status(live, cx))
+    });
     if sessions {
-        let open = emit(PanelEvent::Sessions(LiveKey::Saved(id)));
+        let open = emit(PanelEvent::Sessions(live));
         menu = menu.item(PopupMenuItem::new(MENU_SESSIONS.get()).on_click(open));
+    }
+    if status {
+        let open = emit(PanelEvent::ServerStatus(live));
+        menu = menu.item(PopupMenuItem::new(MENU_STATUS.get()).on_click(open));
     }
     menu = with_backup_items(menu, panel, backup);
     let panel = panel.clone();

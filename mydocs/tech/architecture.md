@@ -80,6 +80,8 @@ pub trait Connection: Send {
     fn session_tools(&self) -> SessionTools;                                    // 다른 세션에 할 수 있는 일(#175). 기본은 없음
     async fn activity(&mut self) -> Result<Activity, QueryError>;               // 서버의 세션과 락(#175)
     async fn stop_session(&mut self, key: &SessionKey, stop: SessionStop) -> Result<StopOutcome, QueryError>;
+    fn status_graphs(&self) -> Vec<StatusGraph>;                                // 서버 상태로 그릴 것(#176). 기본은 없음
+    async fn status_sample(&mut self) -> Result<StatusSample, QueryError>;      // 지금의 값
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
     async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
@@ -901,9 +903,19 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **다른 사용자의 SQL**에는 비밀번호가 들어 있을 수 있다. 화면에만 보이고, `ServerSession`의 `Debug`는 SQL을 가린다. 로그나 파일에 남기는 코드를 더하지 않는다.
 - **시험**: 드라이버의 `tests/activity.rs`가 공통 본문(`crates/core/tests/common/activity.rs`)으로 실제 서버에서 락 대기를 만들어 누가 누구를 막는지 보고, 멈춘다.
 
+## 서버 상태
+
+연결 메뉴의 `서버 상태`가 세션 수, 초당 트랜잭션이나 쿼리, 입출력을 시간 그래프로 보인다(#176). 검토한 안은 [Task #176 수행계획서](../plans/task_176.md) 3절에 있다.
+
+- **드라이버가 정한다**: `status_graphs`가 그래프의 제목, 단위, 선을 주고 `status_sample`이 선의 순서로 값을 준다. app은 받은 대로 그리므로, 다른 DB에 더하거나 그래프를 바꿀 때 app을 고치지 않는다. 되풀이해 부르므로 가벼운 조회만 한다. 선은 색으로 가려지게 그래프마다 셋까지다.
+- **합계와 초당 값**: 서버가 켜진 뒤의 합계(`StatusSource::Total`)는 core의 `status_values`가 두 표본의 차이를 지난 시간으로 나눈다. 합계가 줄었으면(서버가 다시 켜졌다) 그 구간은 비운다. 알 수 없는 값은 0이 아니라 `None`이다.
+- **app `server_status_view`**: 탭이 열려 있는 동안 트리 연결로 읽는다. 세션과 락과 달리 다른 탭을 보는 동안에도 읽는다. 쿼리를 실행하고 돌아왔을 때 그사이가 비면 쓸모가 없다. 창을 최소화하면 쉬고, 쉰 앞뒤는 선으로 잇지 않는다. 표본은 최근 10분만 둔다.
+- **그래프 `chart`**: GPUI Kit의 꺾은선 차트는 선이 하나이고 가로축이 표본의 순서라, 같은 틀(`Plot`)로 선 여럿과 시간 축을 그린다. 선의 색은 `theme::chart_colors`다. 테마의 차트 색은 모두 파랑이라 쓰지 않는다.
+- **시험**: 드라이버의 `tests/server_status.rs`가 실제 서버에서 정해진 만큼 넣고 고치고 지운 뒤 값이 그만큼 느는지 본다. 읽는 변수나 조회를 바꿨으면 꼭 돌린다.
+
 ## 도구 탭
 
-다이어그램, 구조 비교, 세션과 락은 편집 탭들의 오른쪽에 있는 도구 탭에 보인다(`main_view/tool_tabs.rs`).
+다이어그램, 구조 비교, 세션과 락, 서버 상태는 편집 탭들의 오른쪽에 있는 도구 탭에 보인다(`main_view/tool_tabs.rs`).
 
 - 종류(`ToolKind`)마다 탭 하나다. 다시 열면 그 탭의 내용이 바뀐다. 파일에 남기지 않는다.
 - 보이는 동안 실행, 저장, 커밋 같은 에디터의 동작을 받지 않는다(`with_editor_actions`). 에디터의 동작을 더할 때는 여기에 넣는다. 편집 탭이 앞으로 나오면 물러난다.
