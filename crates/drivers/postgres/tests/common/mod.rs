@@ -56,6 +56,11 @@ pub async fn config_for(container: &ContainerAsync<Postgres>) -> ConnectionConfi
         .get_host_port_ipv4(5432)
         .await
         .expect("5432 포트가 열려 있어야 한다");
+    config_at(host, port)
+}
+
+/// 컨테이너의 기본 사용자로 `host`의 `port`에 붙는 설정.
+pub fn config_at(host: String, port: u16) -> ConnectionConfig {
     ConnectionConfig {
         target: Target::Network(NetworkTarget {
             host,
@@ -66,6 +71,7 @@ pub async fn config_for(container: &ContainerAsync<Postgres>) -> ConnectionConfi
             database: "postgres".into(),
             tls: TlsMode::Prefer,
             route: Route::Direct,
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,

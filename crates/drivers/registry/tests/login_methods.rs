@@ -33,6 +33,7 @@ async fn unlisted_login_methods_are_refused_before_connecting() {
                     database: String::new(),
                     tls: TlsMode::Disable,
                     route: Route::Direct,
+                    client_cert: None,
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: ConnectionPurpose::Editor,

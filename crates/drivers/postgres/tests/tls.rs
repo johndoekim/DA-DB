@@ -7,7 +7,7 @@ use common::NetConfig as _;
 
 use std::time::Duration;
 
-use common::tls::{ServerCert, TestCa, TlsProtocol, Validity, ssl_in_use, start_tls_postgres};
+use common::tls::{TestCa, TestCert, TlsProtocol, Validity, ssl_in_use, start_tls_postgres};
 use common::{backend_pid, cancel_during, connect, first_chunk, observer, start_postgres};
 use dadb_core::{
     ConnectError, ConnectionConfig, Driver, Password, QueryError, TlsFailure, TlsMode, Transport,
@@ -32,7 +32,7 @@ async fn connect_err(config: &mut ConnectionConfig) -> ConnectError {
 }
 
 /// `localhost`와 `127.0.0.1` 어느 쪽으로 붙어도 이름이 맞는 인증서.
-fn local_cert(ca: &TestCa) -> ServerCert {
+fn local_cert(ca: &TestCa) -> TestCert {
     ca.issue(&["localhost", "127.0.0.1"], Validity::Current)
 }
 

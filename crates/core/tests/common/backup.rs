@@ -36,6 +36,7 @@ pub fn inside(host: &str, port: u16, (user, password): (&str, &str)) -> NetworkT
         database: String::new(),
         tls: TlsMode::Prefer,
         route: Route::Direct,
+        client_cert: None,
     }
 }
 

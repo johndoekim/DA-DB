@@ -21,15 +21,10 @@ use gpui_kit::{
 use crate::single_line::single_line_input;
 
 use super::{
-    KEEP_PASSWORD_HINT, KEYCHAIN_UNSUPPORTED, NameSelect, NameSelectEvent, PORT_WIDTH, browse_file,
-    field, form_label_width, indent, input,
+    KEEP_PASSWORD_HINT, KEYCHAIN_UNSUPPORTED, NO_PASSPHRASE_HINT, NameSelect, NameSelectEvent,
+    PORT_WIDTH, browse_file, field, form_label_width, indent, input,
 };
 
-/// 새 키 암호 칸의 안내.
-const NO_PASSPHRASE_HINT: Text = Text::new(
-    "암호가 없는 키면 비워 두세요",
-    "Leave empty if the key has no passphrase",
-);
 const TARGET_HELP: Text = Text::new(
     "\"연결\" 탭의 호스트와 포트에는 SSH 서버 기준 DB 주소를 입력하세요",
     "In the \"Connection\" tab, enter the database host and port as seen from the SSH server",

@@ -87,6 +87,7 @@ impl Driver for SqlServerDriver {
             database: "",
             logins: LOGINS,
             host: HostForm::AddressOrInstance,
+            client_cert: dadb_core::ClientCertSupport::Unsupported,
         })
     }
 
@@ -202,6 +203,7 @@ mod tests {
             database: String::new(),
             tls: TlsMode::Prefer,
             route,
+            client_cert: None,
         }
     }
 

@@ -79,6 +79,7 @@ fn save_ssh_profile(
             database: "app".into(),
             password,
             tls: TlsMode::Prefer,
+            client_cert: None,
             ssh: Some(SshProfile {
                 host: "bastion.example.com".into(),
                 port: 2222,
@@ -96,6 +97,7 @@ fn save_ssh_profile(
         password: TypedPassword::Typed(DB_PASSWORD),
         ssh_password: SSH_SECRET,
         ssh_passphrase: SSH_SECRET,
+        client_key_passphrase: "",
     };
     let secrets = secret_changes(None, &profile, &typed);
     store.update(cx, |store, cx| store.upsert(profile, secrets, cx));

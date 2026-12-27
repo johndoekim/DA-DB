@@ -127,7 +127,9 @@ async fn start_tls(
     target: &NetworkTarget,
 ) -> Result<TlsStream<PreloginIo<NetStream>>, ConnectError> {
     let failed = |failure: TlsFailure| ConnectError::Tls(failure);
-    let config = dadb_driver_net::client_config(&target.tls).map_err(failed)?;
+    let config = dadb_driver_net::client_config(&target.tls, None)
+        .await
+        .map_err(failed)?;
     let name = ServerName::try_from(target.host.clone())
         .map_err(|err| failed(dadb_driver_net::other_failure(err, &target.tls)))?;
     let mut tls = TlsConnector::from(Arc::new(config))

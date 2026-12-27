@@ -40,6 +40,8 @@ pub(crate) const SETTLE_LIMIT: Duration = Duration::from_secs(1);
 
 /// `ReadyForQuery` 메시지의 종류 바이트.
 const READY_FOR_QUERY: u8 = b'Z';
+/// `Authentication…` 메시지의 종류 바이트. 서버가 로그인에 처음 답하는 메시지다.
+const AUTHENTICATION: u8 = b'R';
 /// `ErrorResponse` 메시지의 종류 바이트.
 const ERROR_RESPONSE: u8 = b'E';
 /// `CommandComplete` 메시지의 종류 바이트.
@@ -81,6 +83,8 @@ enum State {
 /// [`Frames`]가 알리는 메시지.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Event {
+    /// 로그인에 답하는 메시지(`Authentication…`)의 머리를 읽었다.
+    Login,
     /// `ErrorResponse`의 머리를 읽었다.
     Error,
     /// `ReadyForQuery`를 다 읽었다. 본문의 상태 바이트다.
@@ -144,8 +148,10 @@ impl Frames {
                     bytes = &bytes[take..];
                     if *got == HEADER_LEN {
                         let [kind, len @ ..] = *buf;
-                        if kind == ERROR_RESPONSE {
-                            on_event(Event::Error);
+                        match kind {
+                            AUTHENTICATION => on_event(Event::Login),
+                            ERROR_RESPONSE => on_event(Event::Error),
+                            _ => {}
                         }
                         self.state = match usize::try_from(u32::from_be_bytes(len)) {
                             Ok(len)
@@ -250,6 +256,8 @@ pub(crate) struct ReadyLog {
     abandoned: AtomicBool,
     /// 실행 앞에 끼운 준비가 알린 결과 열이 처음 준비할 때와 다르다(`unnamed.rs`, #117).
     columns_changed: AtomicBool,
+    /// 서버가 로그인에 답하기 시작했다(#182).
+    login_answered: AtomicBool,
 }
 
 impl ReadyLog {
@@ -269,7 +277,13 @@ impl ReadyLog {
             closed: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
             columns_changed: AtomicBool::new(false),
+            login_answered: AtomicBool::new(false),
         }
+    }
+
+    /// 서버가 로그인에 답하기 시작했는지. 그 뒤에 끊긴 것은 클라이언트 인증서를 받지 않은 것이 아니다(#182).
+    pub(crate) fn login_answered(&self) -> bool {
+        self.login_answered.load(Ordering::SeqCst)
     }
 
     /// 준비한 뒤 실행하기 전에 결과 열이 바뀌었다.
@@ -469,6 +483,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
         let log = &this.log;
         this.frames
             .feed(&buf.filled()[before..], |event| match event {
+                Event::Login => log.login_answered.store(true, Ordering::SeqCst),
                 Event::Error => log.record_error(),
                 Event::Ready(status) => log.record(status),
                 Event::Rollback => log.record_rollback(),
@@ -559,7 +574,7 @@ mod tests {
         msg(b'C', &[tag.as_bytes(), b"\0"].concat())
     }
 
-    /// 먹인 바이트에서 알린 것. `ReadyForQuery`는 상태 바이트, 에러 응답은 `!`, `ROLLBACK` 태그는 `R`.
+    /// 먹인 바이트에서 알린 것. `ReadyForQuery`는 상태 바이트, 에러 응답은 `!`, `ROLLBACK` 태그는 `R`, 로그인에 답한 것은 `L`.
     fn reported(frames: &mut Frames, reads: &[&[u8]]) -> Vec<u8> {
         let mut seen = Vec::new();
         for bytes in reads {
@@ -568,6 +583,7 @@ mod tests {
                     Event::Ready(status) => Some(status),
                     Event::Error => Some(b'!'),
                     Event::Rollback => Some(b'R'),
+                    Event::Login => Some(b'L'),
                     Event::Uncounted => None,
                 });
             });

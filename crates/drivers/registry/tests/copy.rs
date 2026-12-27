@@ -67,6 +67,7 @@ async fn postgres() -> (ContainerAsync<Postgres>, Place) {
             database: "postgres".into(),
             tls: TlsMode::Prefer,
             route: Route::Direct,
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: ConnectionPurpose::Editor,

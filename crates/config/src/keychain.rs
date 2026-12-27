@@ -1,4 +1,4 @@
-//! OS 키체인에 둔 연결의 비밀값: DB 비밀번호, SSH 비밀번호, SSH 키 암호.
+//! OS 키체인에 둔 연결의 비밀값: DB 비밀번호, SSH 비밀번호, SSH 키 암호, 클라이언트 인증서의 키 암호.
 //!
 //! 항목 이름은 서비스 [`KEYCHAIN_SERVICE`], 사용자 `connection/{id}/{종류}`다([`SecretKind`]). 이름을 바꿔도
 //! 비밀값이 따라가게 연결 id를 쓴다.
@@ -26,14 +26,17 @@ pub enum SecretKind {
     SshPassword,
     /// SSH 개인 키의 암호.
     SshPassphrase,
+    /// 클라이언트 인증서 개인 키의 암호(#182).
+    ClientKeyPassphrase,
 }
 
 impl SecretKind {
     /// 모든 종류. 연결을 지울 때 모두 지운다.
-    pub const ALL: [SecretKind; 3] = [
+    pub const ALL: [SecretKind; 4] = [
         SecretKind::Password,
         SecretKind::SshPassword,
         SecretKind::SshPassphrase,
+        SecretKind::ClientKeyPassphrase,
     ];
 
     /// 화면에 보일 이름.
@@ -43,6 +46,12 @@ impl SecretKind {
             Self::Password => tr!("비밀번호", "password"),
             Self::SshPassword => tr!("SSH 비밀번호", "SSH password"),
             Self::SshPassphrase => tr!("SSH 키 암호", "SSH key passphrase"),
+            Self::ClientKeyPassphrase => {
+                tr!(
+                    "클라이언트 인증서 키 암호",
+                    "client certificate key passphrase"
+                )
+            }
         }
     }
 
@@ -52,8 +61,63 @@ impl SecretKind {
             Self::Password => "password",
             Self::SshPassword => "ssh-password",
             Self::SshPassphrase => "ssh-passphrase",
+            Self::ClientKeyPassphrase => "client-key-passphrase",
         };
         format!("connection/{id}/{name}")
+    }
+}
+
+/// 연결 하나의 비밀값. 종류마다 많아야 하나다. 비밀값을 모으는 곳과 쓰는 곳이 종류로만 주고받는다.
+#[derive(Debug, Clone, Default)]
+pub struct Secrets([Option<Password>; SecretKind::ALL.len()]);
+
+impl Secrets {
+    /// DB 비밀번호 하나만 있는 것.
+    #[must_use]
+    pub fn password(password: Password) -> Self {
+        Self::from_iter([(SecretKind::Password, password)])
+    }
+
+    /// `kind`의 비밀값을 넣는다. 있던 것은 바꾼다.
+    pub fn set(&mut self, kind: SecretKind, secret: Password) {
+        self.0[kind as usize] = Some(secret);
+    }
+
+    /// `kind`의 비밀값. 모으지 못했거나 그 연결이 쓰지 않으면 `None`이다.
+    #[must_use]
+    pub fn get(&self, kind: SecretKind) -> Option<&Password> {
+        self.0[kind as usize].as_ref()
+    }
+
+    /// `other`를 더한다. 같은 종류가 둘 다 있으면 `other`의 것이다.
+    #[must_use]
+    pub fn merged(mut self, other: Self) -> Self {
+        for (ours, theirs) in self.0.iter_mut().zip(other.0) {
+            if theirs.is_some() {
+                *ours = theirs;
+            }
+        }
+        self
+    }
+
+    /// `kind`의 비밀값의 사본. 없으면 빈 값이다. 서버나 키가 빈 값을 거절하면 그 까닭이 화면에 나온다.
+    pub(crate) fn or_empty(&self, kind: SecretKind) -> Password {
+        self.get(kind).cloned().unwrap_or_else(|| Password::new(""))
+    }
+
+    /// 종류마다 하나씩. 순서는 [`SecretKind::ALL`]과 같다.
+    pub(crate) fn into_each(self) -> [Option<Password>; SecretKind::ALL.len()] {
+        self.0
+    }
+}
+
+impl FromIterator<(SecretKind, Password)> for Secrets {
+    fn from_iter<I: IntoIterator<Item = (SecretKind, Password)>>(secrets: I) -> Self {
+        let mut all = Self::default();
+        for (kind, secret) in secrets {
+            all.set(kind, secret);
+        }
+        all
     }
 }
 
@@ -326,7 +390,7 @@ fn keychain_error(err: Error) -> KeychainError {
 mod tests {
     use dadb_core::Password;
 
-    use super::{InjectedFailure, KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
+    use super::{InjectedFailure, KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind, Secrets};
     use crate::profile::ConnectionId;
 
     const ID: ConnectionId = ConnectionId(7);
@@ -336,6 +400,29 @@ mod tests {
             .get_secret(id, SecretKind::Password)
             .unwrap()
             .map(|password| password.expose().to_owned())
+    }
+
+    /// 키체인에서 얻은 것과 물어서 얻은 것을 합친다. 한쪽에만 있는 종류는 그대로다.
+    #[test]
+    fn merged_secrets_keep_their_kind() {
+        let secrets = |all: &[(SecretKind, &str)]| -> Secrets {
+            all.iter()
+                .map(|(kind, text)| (*kind, Password::new(*text)))
+                .collect()
+        };
+        let stored = secrets(&[
+            (SecretKind::Password, "db"),
+            (SecretKind::SshPassphrase, "ssh"),
+        ]);
+        let typed = secrets(&[
+            (SecretKind::SshPassphrase, "ssh 2"),
+            (SecretKind::ClientKeyPassphrase, "cert"),
+        ]);
+
+        let all = stored.merged(typed);
+
+        let shown = SecretKind::ALL.map(|kind| all.get(kind).map(Password::expose));
+        assert_eq!(shown, [Some("db"), None, Some("ssh 2"), Some("cert")]);
     }
 
     #[test]

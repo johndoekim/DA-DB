@@ -223,6 +223,7 @@ mod tests {
             database: String::new(),
             tls: TlsMode::Disable,
             route,
+            client_cert: None,
         }
     }
 

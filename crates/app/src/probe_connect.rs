@@ -51,6 +51,7 @@ pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig
             database: database.to_owned(),
             tls: TlsMode::Disable,
             route: Route::Direct,
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,

@@ -1,4 +1,4 @@
-//! 경로 칸(CA 파일, SSH 키 파일, 파일 DB) 다듬기와 풀기(#72).
+//! 경로 칸(CA 파일, 클라이언트 인증서와 키, SSH 키 파일, 파일 DB) 다듬기와 풀기(#72).
 //!
 //! 폼과 연결 파일 읽기가 같은 규칙을 쓴다. 앞의 `~`는 저장한 글 그대로 두고 연결할 때 사용자 폴더로 바꾼다.
 //! 설정 폴더를 다른 PC와 맞춰 쓰는 사람의 `~`가 남는다.
@@ -82,6 +82,10 @@ pub fn resolve_path(path: &Path, home: Option<&Path>) -> Result<PathBuf, PathPro
 pub enum PathField {
     /// TLS CA 파일.
     CaFile,
+    /// TLS 클라이언트 인증서 파일.
+    ClientCert,
+    /// TLS 클라이언트 인증서의 개인 키 파일.
+    ClientKey,
     /// SSH 개인 키 파일.
     KeyFile,
     /// 파일 DB.
@@ -94,6 +98,8 @@ impl PathField {
     pub fn label(self) -> &'static str {
         match self {
             Self::CaFile => tr!("CA 파일", "CA file"),
+            Self::ClientCert => tr!("클라이언트 인증서", "client certificate"),
+            Self::ClientKey => tr!("클라이언트 인증서 키", "client certificate key"),
             Self::KeyFile => tr!("SSH 키 파일", "SSH key file"),
             Self::DbFile => tr!("DB 파일", "Database file"),
         }

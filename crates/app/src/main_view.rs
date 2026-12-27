@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, ExportSettings, FolderId, Keychain,
-    LoadedLayout, PanelFold, PasswordStorage, SavedTask, SecretKind, Settings, UiLayout,
+    LoadedLayout, PanelFold, PasswordStorage, SavedTask, SecretKind, Secrets, Settings, UiLayout,
     WindowLayout, connection_label,
 };
 use dadb_core::{
@@ -48,8 +48,8 @@ use crate::confirm_dialog::{
 };
 use crate::conflict_dialog::{ConflictChoices, open_conflict_dialog};
 use crate::connection_dialog::{
-    ConnectionForm, FormTools, MissingSecret, OnConfirm, SecretPrompt, Secrets,
-    open_connection_dialog, open_delete_confirm, open_secret_prompt,
+    ConnectionForm, FormTools, MissingSecret, OnConfirm, SecretPrompt, open_connection_dialog,
+    open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
     ConnectionPanel, ConnectionStatus, MENU_IMPORT, PANEL_DEFAULT_WIDTH, PANEL_KEY,
@@ -393,21 +393,12 @@ impl ConnectRequest {
         key: LiveKey,
         profile: &ConnectionProfile,
         driver: Arc<dyn Driver>,
-        secrets: Secrets,
+        secrets: &Secrets,
     ) -> Self {
-        let mut password = None;
-        let mut ssh_secret = None;
-        for (kind, secret) in secrets {
-            match kind {
-                SecretKind::Password => password = Some(secret),
-                // 프로필이 쓰는 종류 하나만 얻는다.
-                SecretKind::SshPassword | SecretKind::SshPassphrase => ssh_secret = Some(secret),
-            }
-        }
         Self {
             driver,
-            config: profile.config(password),
-            ssh: profile.ssh_config(ssh_secret),
+            config: profile.config(secrets),
+            ssh: profile.ssh_config(secrets),
             label: ConnectLabel::of(key, profile),
             key,
             tab: None,
@@ -2710,7 +2701,7 @@ impl MainView {
         let profile = match profile.with_home(self.home.as_deref()) {
             Ok(resolved) => resolved,
             Err(err) => {
-                let request = ConnectRequest::saved(key, &profile, driver, Vec::new());
+                let request = ConnectRequest::saved(key, &profile, driver, &Secrets::default());
                 then(
                     self,
                     Prepared::BadPath(request, err.to_string()),
@@ -2732,7 +2723,7 @@ impl MainView {
             .collect();
         let kept = stored_in(PasswordStorage::Keychain);
         if kept.is_empty() {
-            let secrets = (Vec::new(), asked);
+            let secrets = (Secrets::default(), asked);
             self.request_or_ask(waiting, (profile, driver), secrets, then, window, cx);
             return;
         }
@@ -2741,11 +2732,11 @@ impl MainView {
             let read = read.await;
             this.update_in(cx, |view, window, cx| {
                 view.set_waiting(waiting, None);
-                let mut found = Vec::new();
+                let mut found = Secrets::default();
                 let mut missing: Vec<MissingSecret> = asked;
                 for (kind, result) in read {
                     match result {
-                        Ok(Some(secret)) => found.push((kind, secret)),
+                        Ok(Some(secret)) => found.set(kind, secret),
                         Ok(None) => missing.push(MissingSecret { kind, reason: None }),
                         Err(err) => missing.push(MissingSecret {
                             kind,
@@ -2792,18 +2783,18 @@ impl MainView {
     ) {
         let key = waiting.key();
         if missing.is_empty() {
-            let request = ConnectRequest::saved(key, &profile, driver, found);
+            let request = ConnectRequest::saved(key, &profile, driver, &found);
             then(self, Prepared::Ready(request), window, cx);
             return;
         }
         // 비밀값을 얻는 사이 다른 대화상자(연결 편집 등)가 떴으면 그 위에 묻는 창을 띄우지 않는다(18-14).
         if window.has_active_dialog(cx) {
-            let request = ConnectRequest::saved(key, &profile, driver, found);
+            let request = ConnectRequest::saved(key, &profile, driver, &found);
             then(self, Prepared::DialogOpen(request), window, cx);
             return;
         }
-        // 화면의 순서는 DB 비밀번호, SSH 비밀값이다.
-        missing.sort_by_key(|missing| missing.kind != SecretKind::Password);
+        // 화면의 순서는 DB 비밀번호, SSH 비밀값, 인증서의 키 암호다.
+        missing.sort_by_key(|missing| missing.kind as usize);
         let name = ConnectLabel::of(key, &profile).shown(None);
         let prompt = cx.new(|cx| SecretPrompt::new((name, waiting.note()), missing, window, cx));
         self.prompt = Some(prompt.downgrade());
@@ -2813,8 +2804,8 @@ impl MainView {
             cx,
             &prompt,
             Rc::new(move |typed, window, cx| {
-                let secrets = found.iter().cloned().chain(typed).collect();
-                let request = ConnectRequest::saved(key, &profile, Arc::clone(&driver), secrets);
+                let secrets = found.clone().merged(typed);
+                let request = ConnectRequest::saved(key, &profile, Arc::clone(&driver), &secrets);
                 view.update(cx, |view, cx| {
                     then(view, Prepared::Ready(request), window, cx);
                 })
@@ -5224,6 +5215,7 @@ mod tests {
     mod add_row_save;
     mod alter;
     mod backup;
+    mod client_cert;
     mod commit;
     mod compare;
     mod confirm_keys;
@@ -5632,6 +5624,7 @@ mod tests {
                     database: "postgres".into(),
                     password: PasswordStorage::Keychain,
                     tls: TlsMode::Prefer,
+                    client_cert: None,
                     ssh: None,
                 }),
                 access: AccessMode::ReadWrite,
@@ -5878,6 +5871,7 @@ mod tests {
                 tls: TlsMode::VerifyFull {
                     ca_file: Some("certs/ca.pem".into()),
                 },
+                client_cert: None,
                 ssh: None,
             }),
             access: AccessMode::ReadWrite,
@@ -9826,6 +9820,7 @@ mod tests {
                 database: "postgres".into(),
                 password: storage,
                 tls: TlsMode::Prefer,
+                client_cert: None,
                 ssh: None,
             }),
             access: AccessMode::ReadWrite,
@@ -10254,6 +10249,7 @@ mod tests {
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
                     route: Route::Direct,
+                    client_cert: None,
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
@@ -10795,6 +10791,7 @@ mod tests {
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
                     route: Route::Direct,
+                    client_cert: None,
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
@@ -10833,6 +10830,7 @@ mod tests {
                 database: database.into(),
                 tls: TlsMode::Disable,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
@@ -10888,6 +10886,7 @@ mod tests {
                 database: "",
                 logins: LoginMethod::PASSWORD_ONLY,
                 host: HostForm::Address,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             })
         };
         for (id, expected) in [
@@ -11675,6 +11674,7 @@ mod tests {
                     database: "postgres",
                     logins: LoginMethod::PASSWORD_ONLY,
                     host: HostForm::Address,
+                    client_cert: dadb_core::ClientCertSupport::Unsupported,
                 }),
             ),
             FakeDriver::with_form(
@@ -11686,6 +11686,7 @@ mod tests {
                     database: "",
                     logins: LoginMethod::PASSWORD_ONLY,
                     host: HostForm::Address,
+                    client_cert: dadb_core::ClientCertSupport::Unsupported,
                 }),
             ),
             FakeDriver::with_form("fake-file", "가짜 파일", TargetForm::File),

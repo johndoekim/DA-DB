@@ -3,7 +3,7 @@
 use std::io;
 
 use dadb_core::{BoxError, ConnectError, QueryError, ServerError, TlsFailure, TlsMode};
-use dadb_driver_net::{certificate_failure, other_failure};
+use dadb_driver_net::{CertificateOffer, certificate_failure, other_failure};
 use mysql_common::constants::CapabilityFlags;
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::ErrPacket;
@@ -66,14 +66,34 @@ pub(crate) fn unreachable(err: impl Into<BoxError>) -> ConnectError {
     ConnectError::Unreachable(err.into())
 }
 
-/// TLS 핸드셰이크 실패. 인증서 검증 실패는 화면이 안내할 갈래로 바꾼다.
-pub(crate) fn tls_failure(err: &io::Error, host: &str, mode: &TlsMode) -> TlsFailure {
-    let rustls_error = err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
-    rustls_error
+/// TLS 핸드셰이크 실패. 인증서 때문에 실패한 것은 화면이 안내할 갈래로 바꾼다.
+pub(crate) fn tls_failure(
+    err: &io::Error,
+    host: &str,
+    mode: &TlsMode,
+    offer: &CertificateOffer,
+) -> TlsFailure {
+    certificate_problem(err, host, offer).unwrap_or_else(|| other_failure(err.to_string(), mode))
+}
+
+/// 핸드셰이크를 마치고 로그인을 보낸 뒤, 서버의 첫 응답을 기다리다 난 소켓 에러. TLS 1.3에서는 서버가 우리 인증서를 받지
+/// 않았다는 경고가 이때 온다(#182).
+pub(crate) fn no_answer(err: io::Error, host: &str, offer: &CertificateOffer) -> ConnectError {
+    match certificate_problem(&err, host, offer) {
+        Some(failure) => ConnectError::Tls(failure),
+        None => unreachable(err),
+    }
+}
+
+fn certificate_problem(
+    err: &io::Error,
+    host: &str,
+    offer: &CertificateOffer,
+) -> Option<TlsFailure> {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
         .and_then(|tls| certificate_failure(tls, host))
-        .unwrap_or_else(|| other_failure(err.to_string(), mode))
+        .or_else(|| offer.closed(err.kind()))
 }
 
 #[cfg(test)]

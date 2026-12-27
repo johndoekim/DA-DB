@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+mod client_cert;
 mod dbeaver;
 mod file;
 mod folder;
@@ -21,6 +22,7 @@ mod ssh;
 mod tasks;
 mod workspace;
 
+pub use client_cert::{ClientCertInput, ClientCertProfile};
 #[cfg(any(test, feature = "test-support"))]
 pub use dbeaver::write_dbeaver_fixture;
 pub use dbeaver::{
@@ -44,7 +46,7 @@ pub use history::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use keychain::InjectedFailure;
-pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind};
+pub use keychain::{KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind, Secrets};
 pub use known_hosts::{
     KNOWN_HOSTS_FILE, KnownHostsError, read_known_hosts, trust_host, user_known_hosts,
 };
@@ -56,9 +58,9 @@ pub use path::{
     PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
 };
 pub use profile::{
-    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,
-    ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedPassword, TypedSecrets,
-    build_profile, connection_label, secret_change, secret_changes,
+    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, FieldSection, NetworkProfile,
+    PasswordStorage, ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind,
+    TypedPassword, TypedSecrets, build_profile, connection_label, secret_change, secret_changes,
 };
 pub use recent::{
     LoadedRecent, MAX_RECENT_FILES, RECENT_FILE, RECENT_VERSION, RecentFiles, read_recent_files,

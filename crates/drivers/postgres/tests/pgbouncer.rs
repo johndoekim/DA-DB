@@ -91,6 +91,7 @@ async fn start_pooled(max_prepared_statements: Option<u32>) -> Pooled {
             database: "postgres".into(),
             tls: TlsMode::Prefer,
             route: Route::Direct,
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: ConnectionPurpose::Catalog,

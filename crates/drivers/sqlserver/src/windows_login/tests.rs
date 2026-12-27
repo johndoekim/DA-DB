@@ -176,6 +176,7 @@ async fn log_in_to(reply: Reply) -> (Result<Transport, ConnectError>, Seen) {
         database: "shop".into(),
         tls: TlsMode::Disable,
         route: Route::Direct,
+        client_cert: None,
     };
     let server = tokio::spawn(serve(listener, reply));
     let result = establish(&target, "DA-DB").await;

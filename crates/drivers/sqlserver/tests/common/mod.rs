@@ -83,6 +83,7 @@ impl Running {
                 database: String::new(),
                 tls: TlsMode::Prefer,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: ConnectionPurpose::Editor,

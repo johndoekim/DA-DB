@@ -6,8 +6,8 @@ use std::error::Error;
 use std::{fmt, io};
 
 use dadb_core::{
-    AuthFailure, BoxError, ConnectError, KeyFileProblem, QueryError, ServerError, SshFailure,
-    TlsFailure,
+    AuthFailure, BoxError, ClientCertRefusal, ClientKeyProblem, ConnectError, KeyFileProblem,
+    QueryError, ServerError, SshFailure, TlsFailure,
 };
 
 use crate::csv_file::FileError;
@@ -122,6 +122,23 @@ impl ErrorKind {
             TlsFailure::NotYetValid { .. } => "tls-not-yet-valid",
             TlsFailure::Revoked => "tls-revoked",
             TlsFailure::CaFile { .. } => "tls-ca-file",
+            TlsFailure::ClientCertFile { .. } => "tls-client-cert-file",
+            TlsFailure::ClientKeyFile { problem, .. } => match problem {
+                ClientKeyProblem::Unreadable(_) => "tls-client-key-unreadable",
+                ClientKeyProblem::BadFormat => "tls-client-key-format",
+                ClientKeyProblem::PassphraseNeeded => "tls-client-key-passphrase-needed",
+                ClientKeyProblem::WrongPassphrase => "tls-client-key-wrong-passphrase",
+                ClientKeyProblem::UnsupportedEncryption => "tls-client-key-encryption",
+                ClientKeyProblem::WrongCertificate => "tls-client-key-mismatch",
+            },
+            TlsFailure::ClientCertRefused(refusal) => match refusal {
+                ClientCertRefusal::Required => "tls-client-cert-required",
+                ClientCertRefusal::UnknownIssuer => "tls-client-cert-unknown-issuer",
+                ClientCertRefusal::Expired => "tls-client-cert-expired",
+                ClientCertRefusal::Revoked => "tls-client-cert-revoked",
+                ClientCertRefusal::Other => "tls-client-cert-refused",
+                ClientCertRefusal::Closed => "tls-client-cert-closed",
+            },
             TlsFailure::Other { source, .. } => return Self::caused("tls", source),
         })
     }
@@ -231,8 +248,8 @@ mod tests {
     use std::io;
 
     use dadb_core::{
-        AuthFailure, ConnectError, HostKey, KeyFileProblem, QueryError, ServerClosed, ServerError,
-        SshFailure, TlsFailure, TlsMode,
+        AuthFailure, ClientKeyProblem, ConnectError, HostKey, KeyFileProblem, QueryError,
+        ServerClosed, ServerError, SshFailure, TlsFailure, TlsMode,
     };
 
     use super::ErrorKind;
@@ -355,6 +372,30 @@ mod tests {
             ),
         ];
         for (error, expected) in cases {
+            assert_eq!(ErrorKind::of_connect(&error).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn client_certificate_errors_keep_only_kind() {
+        let cases = [
+            (
+                TlsFailure::ClientCertFile {
+                    path: SECRET.into(),
+                    reason: SECRET.into(),
+                },
+                "error=tls-client-cert-file",
+            ),
+            (
+                TlsFailure::ClientKeyFile {
+                    path: SECRET.into(),
+                    problem: ClientKeyProblem::Unreadable(SECRET.into()),
+                },
+                "error=tls-client-key-unreadable",
+            ),
+        ];
+        for (failure, expected) in cases {
+            let error = ConnectError::Tls(failure);
             assert_eq!(ErrorKind::of_connect(&error).to_string(), expected);
         }
     }

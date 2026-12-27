@@ -91,6 +91,7 @@ impl Running {
                 database: DATABASE.into(),
                 tls: TlsMode::Disable,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,

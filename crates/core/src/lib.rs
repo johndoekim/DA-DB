@@ -75,14 +75,14 @@ pub use complete::{
     rank_candidates, same_name, suggest_alias, type_may_be_omitted,
 };
 pub use connection::{
-    AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, LoginMethod, NetworkTarget,
-    Password, Route, Target, TargetKind, TlsMode, split_instance,
+    AccessMode, ClientCert, ConnectionConfig, ConnectionPurpose, FileTarget, LoginMethod,
+    NetworkTarget, Password, Route, Target, TargetKind, TlsMode, split_instance,
 };
 pub use copy_out::{CopyFormat, CopyLayout, CopyOptions, decode_copy_line};
 pub use database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 pub use driver::{
-    CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, HostForm,
-    NetworkDefaults, ResultStream, TargetForm, Transport,
+    CancelHandle, ChunkLimit, ClientCertSupport, CommandOutcome, Connection, Driver, Execution,
+    HostForm, NetworkDefaults, ResultStream, TargetForm, Transport,
 };
 pub use edit::{
     EditRelation, EditSqlError, EditTarget, EditValueError, InsertSql, NotEditable, Reread,
@@ -90,8 +90,8 @@ pub use edit::{
     sameness, shows_type_only,
 };
 pub use error::{
-    AuthFailure, BoxError, CancelError, ConnectError, CreateFileError, QueryError, ServerClosed,
-    ServerError, TlsFailure,
+    AuthFailure, BoxError, CancelError, ClientCertRefusal, ClientKeyProblem, ConnectError,
+    CreateFileError, QueryError, ServerClosed, ServerError, TlsFailure,
 };
 pub use export::{
     CSV_BOM, CsvEncoding, CsvSeparator, ExportFormat, TextTable, XLSX_CONTENT_TYPES,

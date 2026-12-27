@@ -129,6 +129,22 @@ pub enum TlsFailure {
         /// 읽지 못한 이유.
         reason: String,
     },
+    /// 클라이언트 인증서 파일을 읽지 못했다(#182).
+    ClientCertFile {
+        /// 연결 설정의 인증서 파일 경로.
+        path: PathBuf,
+        /// 읽지 못한 이유.
+        reason: String,
+    },
+    /// 클라이언트 인증서의 개인 키를 쓰지 못했다.
+    ClientKeyFile {
+        /// 연결 설정의 개인 키 파일 경로.
+        path: PathBuf,
+        /// 쓰지 못한 이유.
+        problem: ClientKeyProblem,
+    },
+    /// 서버가 클라이언트 인증서를 요구했거나, 내민 인증서를 받지 않았다.
+    ClientCertRefused(ClientCertRefusal),
     /// 그 밖의 TLS 실패(핸드셰이크 실패 등).
     Other {
         /// 원인.
@@ -136,6 +152,41 @@ pub enum TlsFailure {
         /// 연결에 쓴 모드. 화면은 평문을 이미 받아들인 모드("가능하면")에만 암호화를 끄라고 안내한다.
         mode: TlsMode,
     },
+}
+
+/// 클라이언트 인증서의 개인 키를 쓰지 못한 까닭. 키의 내용과 암호는 담지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientKeyProblem {
+    /// 파일을 읽지 못했다(없는 파일, 권한 등). OS가 알려 준 까닭을 담는다.
+    Unreadable(String),
+    /// 개인 키가 들어 있지 않거나, 읽을 수 있는 형식이 아니다.
+    BadFormat,
+    /// 암호가 걸린 키인데 암호가 비어 있다.
+    PassphraseNeeded,
+    /// 암호가 틀렸다.
+    WrongPassphrase,
+    /// 읽지 못하는 방식으로 암호가 걸렸다(옛 PEM 암호화, PKCS#5 v1.5).
+    UnsupportedEncryption,
+    /// 인증서의 키가 아니다.
+    WrongCertificate,
+}
+
+/// 서버가 클라이언트 인증서를 받지 않은 까닭. [`ClientCertRefusal::Closed`] 말고는 서버가 TLS 경고로 알린 것이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCertRefusal {
+    /// 인증서를 요구하는데 내밀지 않았다.
+    Required,
+    /// 발급한 기관을 서버가 모른다.
+    UnknownIssuer,
+    /// 유효 기간이 끝났다.
+    Expired,
+    /// 폐기되었다.
+    Revoked,
+    /// 그 밖의 까닭으로 받지 않았다. 서버는 자세한 것을 서버 로그에만 남긴다.
+    Other,
+    /// 인증서를 내민 뒤 서버의 첫 응답을 받기 전에 끊겼다. TLS 1.3 서버는 우리가 로그인을 보낸 뒤에 거절하므로, 거절한 까닭이
+    /// 끊김에 가려질 수 있다.
+    Closed,
 }
 
 /// 쿼리를 실행하거나 결과를 받을 때의 에러.

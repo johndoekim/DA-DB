@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dadb_config::{PasswordStorage, SecretKind};
+use dadb_config::{PasswordStorage, Secrets};
 use dadb_core::Password;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
@@ -270,9 +270,9 @@ fn start_connect_now(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &En
         view.update(cx, |view, cx| {
             let profile = view.store.read(cx).profiles()[0].clone();
             let driver = Arc::clone(&view.drivers[0]);
-            let secrets = vec![(SecretKind::Password, Password::new("pw"))];
+            let secrets = Secrets::password(Password::new("pw"));
             let request =
-                ConnectRequest::saved(LiveKey::Saved(profile.id), &profile, driver, secrets);
+                ConnectRequest::saved(LiveKey::Saved(profile.id), &profile, driver, &secrets);
             view.start_connect(request, window, cx);
         });
     })

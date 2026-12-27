@@ -5,6 +5,7 @@
 //! 화면에 보이는 문자열(이름, 연결 대상, 상태, 에러)에는 비밀번호가 들어가지 않는다.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use dadb_config::{
@@ -12,11 +13,11 @@ use dadb_config::{
     MoveTarget, ProfileTarget, TargetState,
 };
 use dadb_core::{
-    AccessMode, AuthFailure, BackupScope, BackupUnit, CommitMode, ConnectError, MaintenanceTarget,
-    ObjectDetail, ObjectGroup, ObjectInfo, RelationKind, RelationTarget, SessionTools, SqlDialect,
-    StatementKind, Text, TlsFailure, TlsMode, TransactionStatus, Transport, can_drop,
-    display_label, plural, preview_select, qualified_name, quote_identifier, scoped_name,
-    table_select, tr, tr_format,
+    AccessMode, AuthFailure, BackupScope, BackupUnit, ClientCertRefusal, ClientKeyProblem,
+    CommitMode, ConnectError, MaintenanceTarget, ObjectDetail, ObjectGroup, ObjectInfo,
+    RelationKind, RelationTarget, SessionTools, SqlDialect, StatementKind, Text, TlsFailure,
+    TlsMode, TransactionStatus, Transport, can_drop, display_label, plural, preview_select,
+    qualified_name, quote_identifier, scoped_name, table_select, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -415,6 +416,13 @@ fn tls_failure_text(failure: &TlsFailure) -> String {
                 path.display()
             )
         }
+        TlsFailure::ClientCertFile { path, reason } => tr_format!(
+            "클라이언트 인증서 파일을 읽지 못했습니다: {}: {reason}",
+            "Could not read the client certificate file: {}: {reason}",
+            path.display()
+        ),
+        TlsFailure::ClientKeyFile { path, problem } => client_key_text(path, problem),
+        TlsFailure::ClientCertRefused(refusal) => client_refusal_text(*refusal).to_owned(),
         // 암호화를 요구한 연결(운영 DB일 수 있다)에는 암호화를 끄라고 안내하지 않는다. "가능하면"은 이미
         // 평문을 받아들인 모드다.
         TlsFailure::Other { source, mode } => match mode {
@@ -438,6 +446,79 @@ fn tls_failure_text(failure: &TlsFailure) -> String {
                 )
             }
         },
+    }
+}
+
+/// 클라이언트 인증서의 키를 쓰지 못한 까닭과 할 일(#182).
+fn client_key_text(path: &Path, problem: &ClientKeyProblem) -> String {
+    let path = path.display();
+    match problem {
+        ClientKeyProblem::Unreadable(reason) => tr_format!(
+            "클라이언트 개인 키 파일을 읽지 못했습니다: {path}: {reason}",
+            "Could not read the client private key file: {path}: {reason}"
+        ),
+        ClientKeyProblem::BadFormat => tr_format!(
+            "클라이언트 개인 키 파일이 아니거나 지원하지 않는 형식입니다: {path}. PEM이나 DER 형식의 키를 \
+             지정하세요",
+            "This is not a client private key file, or its format is not supported: {path}. \
+             Choose a key in PEM or DER format"
+        ),
+        ClientKeyProblem::PassphraseNeeded => tr_format!(
+            "클라이언트 개인 키에 암호가 있습니다: {path}. 연결 설정에 키 암호를 입력하세요",
+            "The client private key has a passphrase: {path}. Enter the key passphrase in the \
+             connection settings"
+        ),
+        ClientKeyProblem::WrongPassphrase => tr_format!(
+            "클라이언트 개인 키의 암호가 맞지 않습니다: {path}",
+            "The passphrase of the client private key is wrong: {path}"
+        ),
+        ClientKeyProblem::UnsupportedEncryption => tr_format!(
+            "클라이언트 개인 키의 암호화 방식을 지원하지 않습니다: {path}. \"openssl pkcs8 -topk8 -in <기존 키> \
+             -out <새 키>\" 명령으로 바꾼 키를 지정하세요",
+            "The encryption of the client private key is not supported: {path}. Convert the key \
+             with \"openssl pkcs8 -topk8 -in <old key> -out <new key>\" and choose the new file"
+        ),
+        ClientKeyProblem::WrongCertificate => tr_format!(
+            "클라이언트 인증서와 개인 키가 서로 맞지 않습니다: {path}. 인증서를 만들 때 쓴 키를 지정하세요",
+            "The client certificate and the private key do not match: {path}. Choose the key that \
+             the certificate was made with"
+        ),
+    }
+}
+
+/// 서버가 클라이언트 인증서를 받지 않은 까닭과 할 일(#182).
+fn client_refusal_text(refusal: ClientCertRefusal) -> &'static str {
+    match refusal {
+        ClientCertRefusal::Required => tr!(
+            "서버가 클라이언트 인증서를 요구합니다. 연결 설정에서 클라이언트 인증서를 지정하세요",
+            "The server requires a client certificate. Choose one in the connection settings"
+        ),
+        ClientCertRefusal::UnknownIssuer => tr!(
+            "서버가 클라이언트 인증서를 발급한 기관을 신뢰하지 않습니다. 서버가 신뢰하는 CA에서 발급한 인증서를 \
+             지정하세요",
+            "The server does not trust the authority that issued the client certificate. Choose a \
+             certificate issued by a CA that the server trusts"
+        ),
+        ClientCertRefusal::Expired => tr!(
+            "클라이언트 인증서의 유효 기간이 끝나 서버가 거부했습니다. 새로 발급한 인증서를 지정하세요",
+            "The server rejected the client certificate because it has expired. Choose a newly \
+             issued certificate"
+        ),
+        ClientCertRefusal::Revoked => tr!(
+            "클라이언트 인증서가 폐기되어 서버가 거부했습니다. 새로 발급한 인증서를 지정하세요",
+            "The server rejected the client certificate because it was revoked. Choose a newly \
+             issued certificate"
+        ),
+        ClientCertRefusal::Other => tr!(
+            "서버가 클라이언트 인증서를 거부했습니다. 자세한 이유는 서버 로그에 있습니다",
+            "The server rejected the client certificate. See the server log for the reason"
+        ),
+        ClientCertRefusal::Closed => tr!(
+            "서버가 클라이언트 인증서를 받은 뒤 연결을 끊었습니다. 서버가 신뢰하는 CA에서 발급한 인증서인지 \
+             확인하세요. 자세한 이유는 서버 로그에 있습니다",
+            "The server closed the connection after receiving the client certificate. Check that it \
+             was issued by a CA that the server trusts. See the server log for the reason"
+        ),
     }
 }
 
@@ -4284,6 +4365,7 @@ mod tests {
                 database: "app".into(),
                 password: PasswordStorage::Ask,
                 tls: TlsMode::Prefer,
+                client_cert: None,
                 ssh: None,
             }),
             access: AccessMode::ReadOnly,
@@ -4407,6 +4489,57 @@ mod tests {
                 "TLS 연결에 실패했습니다: handshake failure. 서버의 TLS 설정을 확인하세요",
                 "{mode:?}"
             );
+        }
+    }
+
+    /// 파일의 문제와 서버의 거절을 나눠 알리고, 할 일이 있으면 함께 보인다(#182).
+    #[test]
+    fn client_certificate_failure_texts() {
+        use dadb_core::{ClientCertRefusal as Refusal, ClientKeyProblem as Problem, TlsFailure};
+
+        let text = |failure| connect_error_text(&ConnectError::Tls(failure));
+        let key = |problem| {
+            text(TlsFailure::ClientKeyFile {
+                path: "client.key".into(),
+                problem,
+            })
+        };
+
+        assert_eq!(
+            text(TlsFailure::ClientCertFile {
+                path: "client.crt".into(),
+                reason: "파일이 없습니다".into(),
+            }),
+            "클라이언트 인증서 파일을 읽지 못했습니다: client.crt: 파일이 없습니다"
+        );
+        for (problem, told) in [
+            (
+                Problem::Unreadable("파일이 없습니다".into()),
+                "파일이 없습니다",
+            ),
+            (Problem::BadFormat, "PEM이나 DER 형식의 키를 지정하세요"),
+            (Problem::PassphraseNeeded, "키 암호를 입력하세요"),
+            (Problem::WrongPassphrase, "암호가 맞지 않습니다"),
+            (Problem::UnsupportedEncryption, "openssl pkcs8 -topk8"),
+            (
+                Problem::WrongCertificate,
+                "인증서를 만들 때 쓴 키를 지정하세요",
+            ),
+        ] {
+            let shown = key(problem);
+            assert!(shown.contains(told), "{shown}");
+            assert!(shown.contains("client.key"), "{shown}");
+        }
+        for (refusal, told) in [
+            (Refusal::Required, "서버가 클라이언트 인증서를 요구합니다"),
+            (Refusal::UnknownIssuer, "발급한 기관을 신뢰하지 않습니다"),
+            (Refusal::Expired, "유효 기간이 끝나"),
+            (Refusal::Revoked, "폐기되어"),
+            (Refusal::Other, "서버 로그에 있습니다"),
+            (Refusal::Closed, "인증서를 받은 뒤 연결을 끊었습니다"),
+        ] {
+            let shown = text(TlsFailure::ClientCertRefused(refusal));
+            assert!(shown.contains(told), "{shown}");
         }
     }
 

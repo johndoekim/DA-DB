@@ -8,7 +8,7 @@ use dadb_core::{
     AuthFailure, BoxError, CancelError, ConnectError, MessageLog, QueryError, ServerClosed,
     ServerError, ServerMessage, TlsFailure, TlsMode,
 };
-use dadb_driver_net::{certificate_failure, other_failure};
+use dadb_driver_net::{CertificateOffer, certificate_failure, other_failure};
 use tokio_postgres::error::{DbError, ErrorPosition, Severity, SqlState};
 
 use crate::cancel::PgCancelHandle;
@@ -65,14 +65,19 @@ pub(crate) fn server_error(db: &DbError) -> ServerError {
 
 /// 연결 실패를 나눈다. TLS 실패는 화면이 할 일을 안내할 수 있게 [`ConnectError::Tls`]로 보낸다.
 ///
-/// `handshake`는 이 연결의 TLS 핸드셰이크가 어디까지 갔는지, `host`는 연결한 호스트다.
+/// `handshake`는 이 연결의 TLS 핸드셰이크가 어디까지 갔는지, `host`는 연결한 호스트다. `offer`는 클라이언트 인증서를
+/// 내밀었는지의 기록이고, 서버가 로그인에 답하기 시작했으면 `None`이다(#182).
 pub(crate) fn connect_failure(
     err: tokio_postgres::Error,
     mode: &TlsMode,
     handshake: Handshake,
     host: &str,
+    offer: Option<&CertificateOffer>,
 ) -> ConnectError {
-    if let Some(failure) = rustls_error(&err).and_then(|tls| certificate_failure(tls, host)) {
+    let certificate = rustls_error(&err)
+        .and_then(|tls| certificate_failure(tls, host))
+        .or_else(|| offer?.closed(socket_error(&err)?));
+    if let Some(failure) = certificate {
         return ConnectError::Tls(failure);
     }
     let cause = err.source().map(ToString::to_string);
@@ -237,14 +242,28 @@ pub(crate) fn is_connection_failure(severity: Option<Severity>, code: &SqlState)
 }
 
 fn has_io_source(err: &tokio_postgres::Error) -> bool {
+    io_kind(err).is_some()
+}
+
+/// 원인 체인에 있는 소켓 에러의 종류.
+fn io_kind(err: &tokio_postgres::Error) -> Option<io::ErrorKind> {
     let mut source = err.source();
     while let Some(cause) = source {
-        if cause.is::<std::io::Error>() {
-            return true;
+        if let Some(err) = cause.downcast_ref::<io::Error>() {
+            return Some(err.kind());
         }
         source = cause.source();
     }
-    false
+    None
+}
+
+/// 소켓이 끊기거나 실패한 까닭. 서버가 조용히 닫은 것은 `tokio-postgres`가 소켓 에러 없이 알린다.
+fn socket_error(err: &tokio_postgres::Error) -> Option<io::ErrorKind> {
+    if err.is_closed() {
+        Some(io::ErrorKind::UnexpectedEof)
+    } else {
+        io_kind(err)
+    }
 }
 
 #[cfg(test)]

@@ -4945,6 +4945,7 @@ mod tests {
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,

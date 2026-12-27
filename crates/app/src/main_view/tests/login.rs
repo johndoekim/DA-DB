@@ -34,6 +34,7 @@ impl Screen {
                 database: "",
                 logins,
                 host,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             })
         };
         let drivers = vec![

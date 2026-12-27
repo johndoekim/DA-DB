@@ -64,6 +64,17 @@ pub enum TlsMode {
     },
 }
 
+/// 서버에 내미는 클라이언트 인증서(#182). `Debug`에 키 암호는 나오지 않는다(`Password`가 가린다).
+#[derive(Debug, Clone)]
+pub struct ClientCert {
+    /// 인증서 파일. 중간 인증서를 이어 붙인 묶음이면 모두 보낸다.
+    pub cert_file: PathBuf,
+    /// 개인 키 파일.
+    pub key_file: PathBuf,
+    /// 키의 암호. 암호가 없는 키면 쓰지 않는다.
+    pub passphrase: Password,
+}
+
 /// 연결에서 쓰기를 허용하는지.
 ///
 /// `ReadOnly`는 실수를 막는 장치다. 드라이버는 DB가 쓰기를 거절하게 건다. 의도적인 우회까지 막지는
@@ -158,6 +169,9 @@ pub struct NetworkTarget {
     pub database: String,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
+    /// 서버가 요구하면 내밀 인증서(#182). TLS를 쓰지 않으면 쓰지 않는다. 받는 드라이버만 쓴다
+    /// ([`NetworkDefaults::client_cert`](crate::NetworkDefaults::client_cert)).
+    pub client_cert: Option<Box<ClientCert>>,
     /// 서버까지 가는 길. 본 연결과 취소 연결이 모두 이 길로 간다.
     pub route: Route,
 }
@@ -256,6 +270,7 @@ mod tests {
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: crate::ConnectionPurpose::Editor,

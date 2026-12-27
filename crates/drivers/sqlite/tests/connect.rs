@@ -111,6 +111,7 @@ async fn network_target_is_unsupported() {
             database: String::new(),
             tls: TlsMode::Disable,
             route: Route::Direct,
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,

@@ -453,6 +453,8 @@ pub struct FakeState {
     pub hold_connects: AtomicBool,
     /// 마지막 네트워크 연결 시도가 받은 비밀번호(#85 연결 테스트). 가짜 드라이버만 남긴다.
     pub last_password: Mutex<Option<String>>,
+    /// 마지막 네트워크 연결 시도가 받은 클라이언트 인증서(#182): 인증서 경로, 키 경로, 키 암호. 가짜 드라이버만 남긴다.
+    pub last_client_cert: Mutex<Option<[String; 3]>>,
     /// 맺기를 마친 네트워크 연결 수(닫은 것 포함). 연결 시도를 도중에 버리면 늘지 않는다.
     pub opened: AtomicUsize,
     /// 끝 인사(`Connection::close`)를 받은 연결 수(#75).
@@ -561,6 +563,7 @@ impl Default for FakeDriver {
                 database: "postgres",
                 logins: LoginMethod::PASSWORD_ONLY,
                 host: HostForm::Address,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             }),
         )
     }
@@ -741,7 +744,7 @@ impl FakeState {
             ));
     }
 
-    /// 네트워크 연결 시도의 접근 방식, DB 이름, TLS 모드, 비밀번호를 남긴다.
+    /// 네트워크 연결 시도의 접근 방식, DB 이름, TLS 모드, 비밀번호, 클라이언트 인증서를 남긴다.
     fn note_attempt(&self, config: &ConnectionConfig, target: &dadb_core::NetworkTarget) {
         const HELD: &str = "가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다";
         self.connect_accesses
@@ -755,6 +758,13 @@ impl FakeState {
         *self.last_tls.lock().expect(HELD) = Some(target.tls.clone());
         *self.last_access.lock().expect(HELD) = Some(config.access);
         *self.last_password.lock().expect(HELD) = Some(target.password.expose().to_owned());
+        *self.last_client_cert.lock().expect(HELD) = target.client_cert.as_deref().map(|client| {
+            [
+                client.cert_file.display().to_string(),
+                client.key_file.display().to_string(),
+                client.passphrase.expose().to_owned(),
+            ]
+        });
     }
 
     /// 거절하기로 한 `INSERT`([`FakeState::refused_insert`])면 그 뒤의 트랜잭션 상태.
@@ -2427,6 +2437,7 @@ mod tests {
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,

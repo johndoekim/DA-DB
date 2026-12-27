@@ -68,6 +68,7 @@ impl Running {
             database: DATABASE.into(),
             tls: TlsMode::Disable,
             route: Route::Direct,
+            client_cert: None,
         }
     }
 }
