@@ -49,7 +49,10 @@ use crate::export::{
 use crate::export_dialog::{
     ExportChoice, ExportForm, ExportScope, RerunChoice, open_export_dialog,
 };
-use crate::live::{RerunExport, RerunExportRequested, RunOrigin, ServerRun, ServerRunRequested};
+use crate::live::{
+    RerunExport, RerunExportRequested, RunOrigin, SaveExportRequested, ServerRun,
+    ServerRunRequested,
+};
 use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::query_state::{
     CHUNK, CHUNK_ROWS, COPY_TO_LABEL, COPYING_TEXT, Copied, EARLIER_TABS, EDIT_PANEL_DROPPED_TEXT,
@@ -59,7 +62,7 @@ use crate::query_state::{
     closed_export_text, connection_switched_text, copied_text, dropped_text, earlier_tab_text,
     export_cancelled_text, export_failed_text, filtered_text, finished_export_text,
     partial_sort_text, pinned_label, pinned_tab_text, rerun_columns_changed_text,
-    rerun_not_exported_text, result_changed_text, result_label, tab_label,
+    rerun_not_exported_text, result_changed_text, result_label, tab_label, written_to_text,
 };
 use crate::result_budget::{BUDGET_HELD_TEXT, BudgetShare, PinnedShare, ResultBudget};
 use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, chip_text};
@@ -1591,12 +1594,41 @@ struct FinishingExport {
 pub struct RerunFile {
     path: PathBuf,
     spec: ExportSpec,
+    /// 표에서 보던 대로 쓸 것. 저장한 작업(#179)은 표가 없으므로 없고, 모든 열과 행을 받은 순서로 쓴다.
+    layout: Option<FileLayout>,
+}
+
+/// 파일에 반영할 표의 모양.
+#[derive(Debug, PartialEq)]
+struct FileLayout {
     /// 저장 위치를 고른 때의 열 이름. 다시 실행한 결과의 열 이름이 다르면 열 순서와 거르기가 맞지 않으므로 쓰지 않는다.
     names: Box<[Box<str>]>,
     col_order: Vec<usize>,
     filters: Arc<[RowFilter]>,
     /// 표를 정렬했으면 파일에는 반영하지 않는다고 알린다.
     sort: FileSort,
+}
+
+impl RerunFile {
+    /// 결과의 모든 열과 행을 받은 순서로 쓴다.
+    pub fn whole(path: PathBuf, spec: ExportSpec) -> Self {
+        Self {
+            path,
+            spec,
+            layout: None,
+        }
+    }
+}
+
+impl FileLayout {
+    /// 이 열들의 결과에 그대로 쓸 수 있는지.
+    fn fits(&self, columns: &[ColumnInfo]) -> bool {
+        columns.len() == self.names.len()
+            && columns
+                .iter()
+                .zip(&self.names)
+                .all(|(column, name)| column.name == *name)
+    }
 }
 
 /// 이어 받으며 내보내는 결과의 다음 묶음.
@@ -1721,6 +1753,8 @@ impl EventEmitter<RunRequested> for ResultPanel {}
 impl EventEmitter<ServerRunRequested> for ResultPanel {}
 
 impl EventEmitter<RerunExportRequested> for ResultPanel {}
+
+impl EventEmitter<SaveExportRequested> for ResultPanel {}
 
 impl EventEmitter<EditTargetNeeded> for ResultPanel {}
 
@@ -2100,6 +2134,7 @@ impl ResultPanel {
             self.export_form = Some(form.downgrade());
         }
         let panel = cx.entity().downgrade();
+        let saving = panel.clone();
         open_export_dialog(
             window,
             cx,
@@ -2111,9 +2146,44 @@ impl ResultPanel {
                     })
                     .ok();
             }),
+            Rc::new(move |choice, _, cx| {
+                saving
+                    .update(cx, |panel, cx| {
+                        panel.save_export_task(choice, generation, cx);
+                    })
+                    .ok();
+            }),
         );
         self.menu = None;
         cx.notify();
+    }
+
+    /// 내보내기 창에서 `작업으로 저장…`을 눌렀다(#179). 결과를 낸 글과 고른 것을 화면에 넘긴다. 서버에서 정렬하고 필터했으면 감싼
+    /// 글을, 비밀번호 이름의 매개변수가 있었으면 값 대신 이름을 둔 글을 저장한다.
+    fn save_export_task(&mut self, choice: ExportChoice, generation: u64, cx: &mut Context<Self>) {
+        let base = self
+            .result_base
+            .as_ref()
+            .filter(|_| generation == self.generation && self.can_rerun());
+        let sql = base.and_then(ResultBase::rerun_sql);
+        let Some(sql) = sql else {
+            self.notice = Some(Notice::problem(result_changed_text(choice.format)));
+            cx.notify();
+            return;
+        };
+        cx.emit(SaveExportRequested {
+            sql,
+            choice,
+            folder: self.export_folder(),
+        });
+    }
+
+    /// 저장 창이 열릴 폴더: 이번 실행 중 마지막으로 내보낸 폴더, 없으면 홈 폴더.
+    fn export_folder(&self) -> PathBuf {
+        self.export_dir
+            .clone()
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// 내보내기 창에서 `저장 위치 고르기…`를 눌렀다. 고른 것을 기억하고(범위는 빼고, 형식·구분자·인코딩은
@@ -2169,11 +2239,7 @@ impl ResultPanel {
             cx.notify();
             return;
         }
-        let folder = self
-            .export_dir
-            .clone()
-            .or_else(std::env::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let folder = self.export_folder();
         let name = default_file_name(chrono::Local::now().naive_local(), format);
         let chosen = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn(async move |panel, cx| {
@@ -2224,9 +2290,7 @@ impl ResultPanel {
             // 서버에서 정렬·필터한 결과면 감싼 글이다. 다시 실행해도 같은 행을 같은 순서로 받는다.
             let sql = self.run_statements.last()?.clone();
             let delegate = self.live.read(cx).delegate();
-            let file = RerunFile {
-                path,
-                spec,
+            let layout = FileLayout {
                 names: delegate
                     .rows
                     .columns()
@@ -2245,7 +2309,11 @@ impl ResultPanel {
                 sql,
                 export: RerunExport {
                     source: base.run.clone(),
-                    file: Arc::new(file),
+                    file: Arc::new(RerunFile {
+                        path,
+                        spec,
+                        layout: Some(layout),
+                    }),
                 },
             })
         })
@@ -2280,22 +2348,40 @@ impl ResultPanel {
             }
         };
         let columns = delegate.rows.columns();
-        let same = columns.len() == file.names.len()
-            && columns
-                .iter()
-                .zip(&file.names)
-                .all(|(column, name)| column.name == *name);
-        if !same {
+        if file
+            .layout
+            .as_ref()
+            .is_some_and(|layout| !layout.fits(columns))
+        {
             self.notice = Some(Notice::problem(rerun_columns_changed_text(format)));
             cx.notify();
             return;
         }
+        let (col_order, filters, sort, source) = match &file.layout {
+            Some(layout) => (
+                layout.col_order.clone(),
+                Arc::clone(&layout.filters),
+                layout.sort,
+                FileSource::Rerun,
+            ),
+            None => (
+                (0..columns.len()).collect(),
+                Arc::from([]),
+                FileSort::Unsorted,
+                FileSource::Task,
+            ),
+        };
+        let filter = if filters.is_empty() {
+            FileFilter::All
+        } else {
+            FileFilter::Matching
+        };
         let Writer { to, from, part } = export::start(
             file.path.clone(),
             file.spec.clone(),
             Arc::from(columns),
-            file.col_order.clone(),
-            Arc::clone(&file.filters),
+            col_order,
+            filters,
             cx.background_executor(),
         );
         self.exports += 1;
@@ -2308,13 +2394,9 @@ impl ResultPanel {
             next: NextChunk::Requested,
             file: FileRows {
                 format,
-                source: FileSource::Rerun,
-                sort: file.sort,
-                filter: if file.filters.is_empty() {
-                    FileFilter::All
-                } else {
-                    FileFilter::Matching
-                },
+                source,
+                sort,
+                filter,
                 notes: WriteNotes::default(),
             },
         });
@@ -2512,6 +2594,10 @@ impl ResultPanel {
                 };
                 self.export = None;
                 self.export_dir = path.parent().map(Path::to_owned);
+                if file.source == FileSource::Task {
+                    // 저장 창에서 고른 파일이 아니므로 어디에 썼는지 알린다.
+                    self.notice = Some(written_to_text(&path).into());
+                }
                 self.live.update(cx, |table, cx| {
                     let delegate = table.delegate_mut();
                     delegate.state = std::mem::replace(&mut delegate.state, QueryState::Idle)
@@ -2735,6 +2821,10 @@ impl ResultPanel {
         let mut plan = None;
         let source = match origin {
             RunOrigin::Editor => statements.last().cloned().map(ServerRun::plain),
+            RunOrigin::File(file) => {
+                self.pending_rerun = Some((run, file));
+                statements.last().cloned().map(ServerRun::plain)
+            }
             RunOrigin::Server(source) => Some(source),
             RunOrigin::Export(RerunExport { source, file }) => {
                 self.pending_rerun = Some((run, file));

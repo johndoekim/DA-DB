@@ -12,7 +12,7 @@ use super::convert::{CopyValueError, copy_value};
 use super::csv::{CsvField, CsvRecord, Quoting};
 use super::value::read_import_value;
 use crate::edit::EditValueError;
-use crate::export::{Escapes, insert_prefix, write_literal};
+use crate::export::{CsvEncoding, Escapes, insert_prefix, write_literal};
 use crate::ident::qualified_name;
 use crate::result::ColumnKind;
 use crate::sql_check::SqlDialect;
@@ -25,6 +25,45 @@ const BATCH_BYTES: usize = 1024 * 1024;
 
 /// 오류에 보일 칸의 글자 수.
 const SHOWN_CHARS: usize = 40;
+
+/// 가져올 파일의 인코딩.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileEncoding {
+    /// UTF-8. 맨 앞의 BOM은 있어도 없어도 된다.
+    #[default]
+    Utf8,
+    /// CP949(windows-949, EUC-KR 확장).
+    Cp949,
+    /// UTF-16 LE. 엑셀의 `유니코드 텍스트`가 쓴다.
+    Utf16Le,
+    /// UTF-16 BE.
+    Utf16Be,
+}
+
+impl FileEncoding {
+    /// 모든 인코딩(고르는 창의 순서).
+    pub const ALL: [Self; 4] = [Self::Utf8, Self::Cp949, Self::Utf16Le, Self::Utf16Be];
+
+    /// 고르는 창의 이름.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Cp949 => CsvEncoding::Cp949.label(),
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// 첫 줄이 머리글인지. 머리글이면 넣지 않는다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstLine {
+    /// 칸의 이름
+    Header,
+    /// 넣을 값
+    Data,
+}
 
 /// 빈 칸을 무엇으로 넣을지. 글자가 아닌 열의 빈 칸은 늘 NULL이다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

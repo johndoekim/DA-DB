@@ -171,7 +171,7 @@ last_verified: 2026-12-24
 - [#176](https://github.com/johndoekim/DA-DB/issues/176) 서버 상태 대시보드(끝)
 - [#177](https://github.com/johndoekim/DA-DB/issues/177) 테이블 유지보수 메뉴(끝)
 - [#178](https://github.com/johndoekim/DA-DB/issues/178) SQL 템플릿(끝)
-- [#179](https://github.com/johndoekim/DA-DB/issues/179) 작업 저장과 다시 실행
+- [#179](https://github.com/johndoekim/DA-DB/issues/179) 작업 저장과 다시 실행(끝)
 - [#180](https://github.com/johndoekim/DA-DB/issues/180) AI 도우미
 - [#181](https://github.com/johndoekim/DA-DB/issues/181) SQL Server Windows 인증과 Active Directory
 - [#182](https://github.com/johndoekim/DA-DB/issues/182) TLS 클라이언트 인증서

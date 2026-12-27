@@ -1,6 +1,6 @@
 //! CSV 가져오기 창의 그리기(#169).
 
-use dadb_core::tr;
+use dadb_core::{tr, tr_format};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
@@ -13,8 +13,7 @@ use gpui_kit::{
 };
 
 use super::{CsvImportForm, SAMPLES, Sample};
-use crate::choice::{LABEL_WIDTH, select_row};
-use crate::csv_file::FirstLine;
+use crate::choice::{form_label, select_row};
 use crate::dialog_style::dialog_body;
 use crate::object_panel::bytes_text;
 use crate::single_line::single_line_input;
@@ -22,6 +21,7 @@ use crate::transfer::{
     Stage, Tone, place_line, render_columns, render_notes, render_problem, render_stage,
     setup_notes,
 };
+use dadb_core::FirstLine;
 
 impl CsvImportForm {
     /// 넣을 곳: 연결과 테이블.
@@ -98,7 +98,7 @@ impl CsvImportForm {
                     ),
             )
             .child(
-                h_flex().child(form_label("")).child(
+                h_flex().gap_2().child(form_label("")).child(
                     Checkbox::new("csv-header")
                         .label(tr!(
                             "첫 줄은 열 이름",
@@ -152,6 +152,17 @@ impl CsvImportForm {
                 .to_owned(),
             ));
         }
+        if !self.lost.is_empty() {
+            let lost = self.lost.join(", ");
+            notes.push((
+                Tone::Warning,
+                tr_format!(
+                    "저장한 작업과 파일이나 테이블이 달라 칸을 고르지 못한 열: {lost}",
+                    "Columns left without a field because the file or table differs from the saved \
+                     task: {lost}"
+                ),
+            ));
+        }
         notes.extend(setup_notes(
             self,
             self.place.stays_open,
@@ -168,11 +179,6 @@ impl CsvImportForm {
             .children(render_problem(self.problem.as_ref(), cx))
             .into_any_element()
     }
-}
-
-/// 왼쪽의 이름표 칸.
-fn form_label(label: &'static str) -> impl IntoElement {
-    div().w(LABEL_WIDTH).flex_none().child(label)
 }
 
 /// 앞줄의 값 하나.

@@ -29,7 +29,7 @@ use gpui_kit::{
 use crate::catalog_model::CatalogModel;
 use crate::diagnostics::{self, SavedFile};
 use crate::io_worker::IoWorker;
-use crate::live::{LiveKey, RerunExportRequested, ServerRunRequested};
+use crate::live::{LiveKey, RerunExportRequested, SaveExportRequested, ServerRunRequested};
 use crate::result_panel::{
     CopyKeyNeeded, CopyResultRequested, EditSaveRequested, EditTargetNeeded, ExportChosen,
     LinkedRowsRequested, ResultPanel, TotalNeeded,
@@ -192,6 +192,8 @@ pub enum WorkspaceEvent {
     ServerRun(TabKey, ServerRunRequested),
     /// 결과 패널이 다시 실행해 내보내 달라고 했다(#83).
     RerunExport(TabKey, RerunExportRequested),
+    /// 결과 패널이 내보내기를 작업으로 저장해 달라고 했다(#179).
+    SaveExport(TabKey, SaveExportRequested),
     /// 결과 패널이 고칠 대상을 물어 달라고 했다(#71).
     EditTarget(TabKey),
     /// 결과 패널이 복사할 행의 키를 물어 달라고 했다(#164).
@@ -1037,6 +1039,9 @@ impl SqlWorkspace {
             }),
             cx.subscribe(&results, move |_, _, request: &RerunExportRequested, cx| {
                 cx.emit(WorkspaceEvent::RerunExport(key, request.clone()));
+            }),
+            cx.subscribe(&results, move |_, _, request: &SaveExportRequested, cx| {
+                cx.emit(WorkspaceEvent::SaveExport(key, request.clone()));
             }),
             cx.subscribe(&results, move |_, _, _: &EditTargetNeeded, cx| {
                 cx.emit(WorkspaceEvent::EditTarget(key));

@@ -106,7 +106,7 @@ impl MainView {
         let on_start: OnStart<CopyForm> = Rc::new(move |form, _, cx| {
             view.update(cx, |view, cx| view.start_copy(form, cx)).ok();
         });
-        open_transfer(&form, on_start, window, cx);
+        open_transfer(&form, on_start, None, window, cx);
         true
     }
 

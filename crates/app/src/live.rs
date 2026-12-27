@@ -3,6 +3,7 @@
 //! 연결은 `MainView`가 목록으로 들고, 에디터 탭마다 쓸 연결을 고른다([`LiveKey`]). 여기에는 연결 하나의 상태와,
 //! 화면과 상관없는 판단(연결 버튼에 할 일, 탭이 쓰는 연결 수)을 둔다.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -12,6 +13,7 @@ use gpui_kit::{Entity, SharedString, Task};
 
 use crate::alter_dialog::ShownAlter;
 use crate::catalog_model::CatalogModel;
+use crate::export_dialog::ExportChoice;
 use crate::result_panel::RerunFile;
 use crate::run_text::RunText;
 use crate::session::{RunId, Session};
@@ -131,6 +133,9 @@ pub enum RunOrigin {
     /// 결과의 `다시 실행해 모든 행` 내보내기(#83). 실행한 글은 마지막 결과를 낸 글(서버에서 정렬·필터했으면 감싼 글)이라
     /// 에러 위치가 에디터 글의 위치가 아니다.
     Export(RerunExport),
+    /// 에디터 글을 실행하고 결과를 표 대신 파일에 쓴다(저장한 내보내기 작업, #179). 매개변수를 묻고, 에러 위치는 에디터
+    /// 글의 위치다.
+    File(Arc<RerunFile>),
     /// 에디터 글의 실행 계획(#163). 에러 위치는 에디터 글의 위치다.
     Plan(PlanMode),
 }
@@ -139,6 +144,11 @@ impl RunOrigin {
     /// 문장을 실행하지 않고 예상한 계획만 묻는지.
     pub fn only_estimates(&self) -> bool {
         matches!(self, Self::Plan(PlanMode::Estimate))
+    }
+
+    /// 실행한 글이 에디터에 있는 글인지. 결과를 낸 글을 다시 보낸 실행이 아니다.
+    pub fn is_editor_text(&self) -> bool {
+        matches!(self, Self::Editor | Self::File(_) | Self::Plan(_))
     }
 }
 
@@ -149,6 +159,16 @@ pub struct RerunExport {
     pub source: ServerRun,
     /// 쓸 파일과 방법. 결과 패널만 읽는다.
     pub file: Arc<RerunFile>,
+}
+
+/// 결과 패널이 보이는 결과의 내보내기를 작업으로 저장해 달라고 한다(#179).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveExportRequested {
+    /// 결과를 낸 문장. 서버에서 정렬하고 필터했으면 감싼 글이고, 비밀번호 이름의 매개변수는 값 대신 이름이다.
+    pub sql: String,
+    pub choice: ExportChoice,
+    /// 저장 창이 열릴 폴더.
+    pub folder: PathBuf,
 }
 
 /// 결과 패널이 다시 실행해 내보내 달라고 한다(#83). `sql`은 마지막 결과를 낸 글이다.

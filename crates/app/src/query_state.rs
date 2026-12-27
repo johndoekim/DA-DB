@@ -3,6 +3,7 @@
 //! 세션 이벤트가 오면 [`QueryState::on_event`]로 다음 상태를 정한다. 지금 실행이 아닌 이벤트(다시
 //! 실행하기 전에 보낸 실행의 늦은 응답)는 상태를 바꾸지 않는다.
 
+use std::path::Path;
 use std::time::Duration;
 
 use dadb_core::{
@@ -503,7 +504,17 @@ fn exported_text(shown: usize, written: usize, file: FileRows) -> String {
             "다시 실행해 {to} {rows}행을 내보냈습니다",
             "Ran it again and exported {rows} {rows_en} to {to}"
         ),
+        FileSource::Task => tr_format!(
+            "{to} {rows}행을 내보냈습니다",
+            "Exported {rows} {rows_en} to {to}"
+        ),
     })
+}
+
+/// 저장한 작업(#179)이 만든 파일의 알림 문구.
+pub fn written_to_text(path: &Path) -> String {
+    let path = path.display();
+    tr_format!("파일: {path}", "File: {path}")
 }
 
 /// 다시 실행하거나 연결을 바꾼 뒤에 앞 결과의 내보내기가 파일을 끝냈을 때의 알림 문구(36-1). 결과를 끝까지
@@ -535,6 +546,8 @@ pub enum FileSource {
     Table,
     /// 마지막 문장을 다시 실행해 받은 행. 표에는 붙이지 않았다.
     Rerun,
+    /// 저장한 작업(#179)이 받은 행. 표에는 붙이지 않았다.
+    Task,
 }
 
 impl FileRows {
@@ -646,8 +659,8 @@ pub const VIEW_PENDING_TEXT: Text = Text::new(
 /// 상태 줄에 보인다.
 pub fn rerun_not_exported_text(format: ExportFormat) -> String {
     tr_format!(
-        "다시 실행한 결과를 받지 못해 {} 내보내지 않았습니다",
-        "Not exported to {} because running it again returned no result",
+        "결과를 받지 못해 {} 내보내지 않았습니다",
+        "Not exported to {} because no result was returned",
         format.with_ro()
     )
 }
@@ -3342,7 +3355,7 @@ mod export_tests {
         );
         assert_eq!(
             rerun_not_exported_text(ExportFormat::Json),
-            "다시 실행한 결과를 받지 못해 JSON으로 내보내지 않았습니다"
+            "결과를 받지 못해 JSON으로 내보내지 않았습니다"
         );
         assert_eq!(
             rerun_columns_changed_text(ExportFormat::Sql),

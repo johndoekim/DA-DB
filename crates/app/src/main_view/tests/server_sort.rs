@@ -18,12 +18,12 @@ use crate::main_view::MainView;
 /// 감쌀 수 있는 가짜 결과(`id`는 행 번호 + 1).
 const ROWS: &str = "select fake rows 2500";
 
-fn wrapped(base: &str, order: &str) -> String {
+pub(super) fn wrapped(base: &str, order: &str) -> String {
     format!("SELECT * FROM (\n{base}\n) AS dadb_result ORDER BY {order}")
 }
 
 /// `서버에서 정렬`을 누르고, 감싼 글을 보내 첫 응답을 받을 때까지 돌린다.
-fn server_sort(
+pub(super) fn server_sort(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,

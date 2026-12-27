@@ -67,7 +67,7 @@ fn wait_ended(cx: &mut TestAppContext, view: &Entity<MainView>) {
 }
 
 /// `실행` 단추 옆 메뉴에서 `name`을 고른다.
-fn pick_run_menu(cx: &mut TestAppContext, handle: AnyWindowHandle, name: &str) {
+pub(super) fn pick_run_menu(cx: &mut TestAppContext, handle: AnyWindowHandle, name: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.within("run-split").click("popup", cx);
@@ -77,8 +77,9 @@ fn pick_run_menu(cx: &mut TestAppContext, handle: AnyWindowHandle, name: &str) {
         .iter()
         .position(|item| item == name)
         .expect("메뉴에 항목이 있다");
-    // 앞의 두 항목 뒤에 나누는 선이 있다.
-    pick(cx, handle, if index > 1 { index + 1 } else { index });
+    // 두 번째와 네 번째 항목 뒤에 나누는 선이 있다.
+    let lines = usize::from(index > 1) + usize::from(index > 3);
+    pick(cx, handle, index + lines);
 }
 
 /// 키를 누르면 문장을 실행하지 않고 단계 표를 보인다. 비중이 가장 큰 단계를 골라 두고, 서버가 준 결과는 옆 탭에 있다.

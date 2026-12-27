@@ -51,7 +51,7 @@ pub fn confirm_footer(footer: DialogFooter) -> impl IntoElement {
 }
 
 /// 운영 연결임을 알리는 표시. 연결 이름 앞에 둔다.
-pub fn production_tag(id: &'static str, cx: &App) -> impl IntoElement {
+pub fn production_tag<I: Into<ElementId>>(id: I, cx: &App) -> impl IntoElement + use<I> {
     let theme = cx.theme();
     Label::new(tr!("운영", "Production"))
         .id(id)

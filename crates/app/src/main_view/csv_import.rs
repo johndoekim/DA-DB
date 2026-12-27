@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use dadb_config::{ImportTask, TaskJob};
 use dadb_core::{CommitMode, Text, TransactionStatus};
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Window};
@@ -11,8 +12,10 @@ use super::transfer::CONNECTION_CHANGED_TEXT;
 use crate::catalog_model::CatalogModel;
 use crate::connection_panel::TableRequest;
 use crate::csv_file::{self, FileHead};
-use crate::csv_import::{CsvImportForm, ImportPlace, ask_file, file_unreadable, open_csv_import};
-use crate::live::{TransferCommand, TransferRole};
+use crate::csv_import::{
+    CsvImportForm, ImportPlace, ask_file, file_unreadable, load_file, open_csv_import,
+};
+use crate::live::{LiveKey, TransferCommand, TransferRole};
 use crate::note::push_note;
 use crate::session::{ImportJob, RunId};
 use crate::transfer::{OnStart, TransferForm as _};
@@ -36,14 +39,40 @@ impl MainView {
                 return;
             };
             view.update_in(cx, |view, window, cx| match head {
-                Ok(head) => view.open_csv(&request, head, window, cx),
-                Err(reason) => push_note(
-                    NotificationType::Error,
-                    "csv-unreadable",
-                    reason.to_string(),
-                    window,
-                    cx,
-                ),
+                Ok(head) => view.open_csv(&request, head, None, window, cx),
+                Err(reason) => unreadable(reason.to_string(), window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 저장한 가져오기(#179)를 채운 창을 연다. 파일은 저장할 때의 경로에서 읽는다.
+    pub(super) fn open_saved_import(
+        &mut self,
+        key: LiveKey,
+        task: ImportTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = TableRequest {
+            live: key,
+            schema: task.schema.as_str().into(),
+            relation: task.relation.as_str().into(),
+        };
+        let place = self.live(key).map(|live| (key, live.generation));
+        if let Some(Err(reason)) = place.map(|place| self.target_check(place, cx).map(|_| ())) {
+            return unreadable(reason.get().to_owned(), window, cx);
+        }
+        let head = load_file(task.file.clone(), cx);
+        cx.spawn_in(window, async move |view, cx| {
+            let head = head.await;
+            view.update_in(cx, |view, window, cx| match head {
+                Ok(head) => view.open_csv(&request, head, Some(task), window, cx),
+                Err(reason) => {
+                    let path = task.file.display();
+                    unreadable(format!("{reason}\n{path}"), window, cx);
+                }
             })
             .ok();
         })
@@ -54,6 +83,7 @@ impl MainView {
         &mut self,
         request: &TableRequest,
         head: FileHead,
+        saved: Option<ImportTask>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -68,12 +98,27 @@ impl MainView {
             );
             return;
         };
-        let form = cx.new(|cx| CsvImportForm::new(place, head, catalog.as_ref(), window, cx));
+        let form =
+            cx.new(|cx| CsvImportForm::new(place, head, saved, catalog.as_ref(), window, cx));
         let view = cx.entity().downgrade();
+        let saving = view.clone();
+        let on_save_task: OnStart<CsvImportForm> = Rc::new(move |form, window, cx| {
+            let Some(task) = form.read(cx).saved_task(cx) else {
+                return;
+            };
+            let key = form.read(cx).place().live;
+            let name = task.relation.clone();
+            let job = TaskJob::ImportCsv(task);
+            saving
+                .update(cx, |view, cx| {
+                    view.ask_task_name(Some(key), &name, job, window, cx);
+                })
+                .ok();
+        });
         let on_start: OnStart<CsvImportForm> = Rc::new(move |form, _, cx| {
             view.update(cx, |view, cx| view.start_import(form, cx)).ok();
         });
-        open_csv_import(&form, on_start, window, cx);
+        open_csv_import(&form, on_start, on_save_task, window, cx);
     }
 
     /// 넣을 곳과 그 연결의 트리 모델. 연결되지 않았으면 `None`이다.
@@ -139,4 +184,14 @@ impl MainView {
         cx.notify();
         Ok(())
     }
+}
+
+fn unreadable(reason: String, window: &mut Window, cx: &mut App) {
+    push_note(
+        NotificationType::Error,
+        "csv-unreadable",
+        reason,
+        window,
+        cx,
+    );
 }

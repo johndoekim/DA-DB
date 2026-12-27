@@ -537,7 +537,7 @@ fn rerun_export_without_rows_leaves_no_file(cx: &mut TestAppContext) {
 
     assert_eq!(
         wait_notice(cx, handle),
-        "다시 실행한 결과를 받지 못해 CSV로 내보내지 않았습니다"
+        "결과를 받지 못해 CSV로 내보내지 않았습니다"
     );
     assert!(
         matches!(query_state(cx, &view), QueryState::Failed { .. }),

@@ -55,7 +55,7 @@ fn form(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<ParameterFor
 }
 
 /// 칸을 차례로 채운다.
-fn fill(
+pub(super) fn fill(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     view: &Entity<MainView>,

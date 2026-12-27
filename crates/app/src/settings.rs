@@ -10,7 +10,7 @@
 //! 화면의 설정은 그 파일을 읽지 못해 쓴 기본값에서 나온 것이라, 고쳐진 파일의 값을 덮기 때문이다.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dadb_config::{
@@ -118,6 +118,15 @@ pub struct SettingsStore {
 impl SettingsStore {
     pub fn new(dir: PathBuf, io: Arc<IoWorker>) -> Self {
         Self { dir, io }
+    }
+
+    /// 설정 폴더의 다른 파일을 읽거나 쓰는 일을 같은 스레드에 보낸다. 스레드가 없어졌으면 `None`이다.
+    pub fn run<R: Send + 'static, F: FnOnce(&Path) -> R + Send + 'static>(
+        &self,
+        job: F,
+    ) -> impl Future<Output = Option<R>> + Send + 'static + use<R, F> {
+        let dir = self.dir.clone();
+        self.io.run(move || job(&dir))
     }
 }
 

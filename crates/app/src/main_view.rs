@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, ExportSettings, FolderId, Keychain,
-    LoadedLayout, PanelFold, PasswordStorage, SecretKind, Settings, UiLayout, WindowLayout,
-    connection_label,
+    LoadedLayout, PanelFold, PasswordStorage, SavedTask, SecretKind, Settings, UiLayout,
+    WindowLayout, connection_label,
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
@@ -125,6 +125,7 @@ mod make_sql;
 mod parameters;
 mod plan;
 mod server_search;
+mod tasks;
 mod tool_tabs;
 mod total;
 mod transfer;
@@ -381,6 +382,9 @@ struct ConnectRequest {
     key: LiveKey,
     /// 연결을 시작하면 이 연결을 쓰게 할 탭(연결을 누를 때 고른 탭).
     tab: Option<TabKey>,
+    /// 연결하면 이어서 실행할 저장한 작업(#179). 화면이 아니라 이 요청에 담는다. 비밀번호 창에서 취소하면 함께 버려져, 나중에
+    /// 그 연결을 따로 연결해도 실행되지 않는다.
+    task: Option<Rc<SavedTask>>,
 }
 
 impl ConnectRequest {
@@ -407,6 +411,7 @@ impl ConnectRequest {
             label: ConnectLabel::of(key, profile),
             key,
             tab: None,
+            task: None,
         }
     }
 
@@ -739,6 +744,9 @@ impl MainView {
             WorkspaceEvent::RerunExport(tab, request) => {
                 self.run_rerun_export(*tab, request.clone(), window, cx);
             }
+            WorkspaceEvent::SaveExport(tab, request) => {
+                self.save_export_task(*tab, request, window, cx);
+            }
             WorkspaceEvent::EditTarget(tab) => self.edit_target(*tab, window, cx),
             WorkspaceEvent::LinkedRows(tab, request) => {
                 self.find_linked(*tab, request.clone(), window, cx);
@@ -976,6 +984,7 @@ impl MainView {
                 label,
                 key: LiveKey::Probe(index),
                 tab: (index == 0).then_some(tab),
+                task: None,
             };
             self.start_connect(request, window, cx);
         }
@@ -1329,7 +1338,7 @@ impl MainView {
         }
         let text = RunText::new(source, ranges);
         match origin {
-            RunOrigin::Editor | RunOrigin::Plan(_) => {
+            RunOrigin::Editor | RunOrigin::File(_) | RunOrigin::Plan(_) => {
                 self.ask_values((tab, key), dialect, text, origin, window, cx);
             }
             // 결과를 낸 글은 값을 이미 끼운 것이다.
@@ -3020,6 +3029,10 @@ impl MainView {
             ),
         };
         let connected = catalog.is_some();
+        let failure = match &status {
+            ConnectionStatus::Failed { message } => Some(message.clone()),
+            _ => None,
+        };
         if let Some(catalog) = &catalog {
             self.workspace.update(cx, |workspace, cx| {
                 workspace.set_catalog(key, catalog, window, cx);
@@ -3039,6 +3052,8 @@ impl MainView {
         }
         if let Some(host) = unknown_host.filter(|_| !blocked) {
             Self::ask_host_key(host, request, window, cx);
+        } else if let Some(task) = request.task {
+            self.connected_for_task(key, &task, failure, window, cx);
         }
     }
 
@@ -3957,7 +3972,7 @@ impl MainView {
             return;
         };
         // 서버에서 정렬·필터하거나 다시 실행해 내보낸 실행의 글은 에디터 글이 아니다(#82, #83).
-        if last.run != run || !matches!(last.origin, RunOrigin::Editor | RunOrigin::Plan(_)) {
+        if last.run != run || !last.origin.is_editor_text() {
             return;
         }
         // 서버는 보낸 문장 안의 글자 위치를 준다. 에디터 글 전체의 위치로 바꾼다.
@@ -4746,6 +4761,7 @@ impl MainView {
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
                 let (statement, script) = (view.clone(), view.clone());
                 let (estimate, measure) = (view.clone(), view.clone());
+                let (tasks, save) = (view.clone(), view.clone());
                 // 에디터에 포커스가 있을 때의 단축키를 항목에 보인다.
                 let menu = match view.upgrade() {
                     Some(view) => {
@@ -4793,6 +4809,24 @@ impl MainView {
                             .update(cx, |view, cx| view.measure_plan(&MeasurePlan, window, cx))
                             .ok();
                     }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(tr!("저장한 작업…", "Saved tasks…")).on_click(
+                        move |_, window, cx| {
+                            tasks
+                                .update(cx, |view, cx| view.open_tasks(window, cx))
+                                .ok();
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(tr!("작업으로 저장…", "Save as task…")).on_click(
+                        move |_, window, cx| {
+                            save.update(cx, |view, cx| view.save_script_task(window, cx))
+                                .ok();
+                        },
+                    ),
                 )
             })
     }
@@ -5252,6 +5286,8 @@ mod tests {
     mod switch;
     mod table_design;
     mod tabs;
+    mod task_export;
+    mod tasks;
     mod toolbar;
     mod total_rows;
     mod tree_gaps;
@@ -5677,7 +5713,11 @@ mod tests {
     }
 
     /// 요소를 누를 수 없는지. 누를 수 있는 요소는 `disabled()`가 값을 주지 않는다.
-    fn disabled(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) -> bool {
+    fn disabled(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        id: impl Into<gpui_kit::ElementId>,
+    ) -> bool {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.find(id).disabled() == Some(true)

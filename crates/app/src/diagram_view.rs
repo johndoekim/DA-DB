@@ -36,6 +36,7 @@ use crate::inquiry::{Answer, Inquiry, InquiryError};
 use crate::live::LiveKey;
 use crate::note::push_note;
 use crate::object_panel::{CLOSED_TEXT, InspectRequest, LOADING_TEXT, ObjectTab};
+use crate::output_file::safe_file_name;
 
 mod camera;
 mod paint;
@@ -781,15 +782,7 @@ fn file_name(request: &DiagramRequest) -> String {
         Some(table) => format!("{}.{table}", request.schema),
         None => request.schema.to_string(),
     };
-    let safe: String = name
-        .chars()
-        .map(|ch| match ch {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            ch if ch.is_control() => '_',
-            ch => ch,
-        })
-        .collect();
-    format!("{safe}.svg")
+    format!("{}.svg", safe_file_name(&name))
 }
 
 /// 그림 위에서 오른쪽 단추를 누른 메뉴. 테이블 위면 그 테이블의 일을 먼저 둔다.

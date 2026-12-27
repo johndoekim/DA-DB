@@ -54,7 +54,7 @@ fn tab_labels(cx: &mut TestAppContext, view: &Entity<MainView>) -> Vec<String> {
 }
 
 /// 떠 있는 열기 창에서 `path`를 고른다.
-fn answer_open(cx: &mut TestAppContext, path: &Path) {
+pub(super) fn answer_open(cx: &mut TestAppContext, path: &Path) {
     let path = path.to_owned();
     cx.simulate_path_prompt_response(move |_| Some(vec![path]));
     cx.run_until_parked();

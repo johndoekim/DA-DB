@@ -375,6 +375,7 @@ fn render_ending(ending: &Ending, cx: &App) -> AnyElement {
 pub fn open_transfer<F: TransferForm>(
     form: &Entity<F>,
     on_start: OnStart<F>,
+    on_save_task: Option<OnStart<F>>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -388,7 +389,7 @@ pub fn open_transfer<F: TransferForm>(
             .overlay_closable(false)
             .w(px(760.))
             .child(content.clone())
-            .footer(footer(&content, &on_start, cx))
+            .footer(footer(&content, &on_start, on_save_task.as_ref(), cx))
             .on_ok(|_, _, _| false)
             .on_cancel(move |_, _, cx| {
                 cancel.update(cx, |form, cx| {
@@ -412,13 +413,27 @@ pub fn percent(read: u64, size: u64) -> f32 {
 }
 
 /// 단계에 맞는 단추 줄.
-fn footer<F: TransferForm>(form: &Entity<F>, on_start: &OnStart<F>, cx: &App) -> DialogFooter {
+fn footer<F: TransferForm>(
+    form: &Entity<F>,
+    on_start: &OnStart<F>,
+    on_save_task: Option<&OnStart<F>>,
+    cx: &App,
+) -> DialogFooter {
     let state = form.read(cx);
     let footer = DialogFooter::new();
     match state.stage() {
         Stage::Setup => {
+            let save_task = on_save_task.map(|on_save_task| {
+                let (form, on_save_task) = (form.clone(), Rc::clone(on_save_task));
+                Button::new("transfer-save-task")
+                    .label(tr!("작업으로 저장…", "Save as task…"))
+                    .disabled(!state.can_start(cx))
+                    .on_click(move |_, window, cx| on_save_task(&form, window, cx))
+            });
             let (form, on_start) = (form.clone(), Rc::clone(on_start));
             footer
+                .children(save_task)
+                .child(footer_gap())
                 .child(
                     Button::new("transfer-cancel")
                         .label(tr!("취소", "Cancel"))

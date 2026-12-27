@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dadb_config::ConnectionTag;
+use dadb_config::{BackupTask, ConnectionTag, FileNaming, OutputFile, SavedOption};
 use dadb_core::{
     BackupCaution, BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools, Driver,
     NetworkTarget, ProductVersion, Text, ToolEndpoint, ToolJob, ToolRefusal, ToolTask, Transport,
@@ -37,6 +37,7 @@ use crate::choice::{LabelSelect, choice_select};
 use crate::diagnostics::{self, Event};
 use crate::export::check_target;
 use crate::live::LiveKey;
+use crate::output_file::{safe_file_name, target_path};
 use crate::runtime;
 use crate::tunnel::TunnelRequest;
 
@@ -81,6 +82,17 @@ pub struct RestoreFile {
     pub format: BackupFormat,
 }
 
+/// 창을 열 때 정해진 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupStart {
+    /// 새로 백업한다.
+    Backup,
+    /// 저장한 작업(#179)대로 백업한다. 고른 것의 처음 값이고, 시작하면 저장 창 없이 정해 둔 파일에 쓴다.
+    Saved(BackupTask),
+    /// 이 파일을 복원한다.
+    Restore(RestoreFile),
+}
+
 /// 창이 하는 일과 거기서 고른 것.
 enum Work {
     Backup {
@@ -88,6 +100,8 @@ enum Work {
         content: BackupContent,
         format_select: Entity<LabelSelect>,
         content_select: Entity<LabelSelect>,
+        /// 저장한 작업이 정해 둔 파일. 없으면 시작할 때 고르게 한다.
+        output: Option<OutputFile>,
     },
     Restore {
         file: RestoreFile,
@@ -170,6 +184,8 @@ pub enum BackupEvent {
     SaveFolder(PathBuf),
     /// 도구가 서버에서 일을 시작했다가 끝났다.
     Ended(EndResult),
+    /// 고른 것을 작업으로 저장한다.
+    SaveTask(BackupTask),
     /// 창을 닫거나 숨겼다.
     Hidden,
 }
@@ -198,22 +214,29 @@ pub struct BackupForm {
 impl EventEmitter<BackupEvent> for BackupForm {}
 
 impl BackupForm {
-    /// `file`이 있으면 그 파일을 복원하는 창, 없으면 백업하는 창이다. 만들자마자 도구를 찾는다.
+    /// `start`대로 백업하거나 복원하는 창이다. 만들자마자 도구를 찾는다.
     pub fn new(
         place: BackupPlace,
-        file: Option<RestoreFile>,
+        start: BackupStart,
         (tool_folder, save_folder): (Option<PathBuf>, Option<PathBuf>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subscriptions = Vec::new();
+        let (saved, file) = match start {
+            BackupStart::Backup => (None, None),
+            BackupStart::Saved(task) => (Some(task), None),
+            BackupStart::Restore(file) => (None, Some(file)),
+        };
+        let saved_options = saved.as_ref().map(|task| task.options.clone());
         let work = if let Some(file) = file {
             Work::Restore {
                 file,
                 consent: Consent::Missing,
             }
         } else {
-            let (work, watchers) = Self::backup_work(place.driver.backup_tools(), window, cx);
+            let tools = place.driver.backup_tools();
+            let (work, watchers) = Self::backup_work(tools, saved, window, cx);
             subscriptions.extend(watchers);
             work
         };
@@ -235,19 +258,34 @@ impl BackupForm {
             _subscriptions: subscriptions,
         };
         form.refresh_options();
+        if let Some(saved) = saved_options {
+            for (option, on) in &mut form.options {
+                *on = saved.contains(&SavedOption(*option));
+            }
+        }
         form.search(form.tool_folder.clone(), cx);
         form
     }
 
-    /// 백업에서 고를 것의 처음 값과 선택 상자.
+    /// 백업에서 고를 것의 처음 값과 선택 상자. `saved`는 저장한 작업이다.
     fn backup_work(
         tools: Option<&dyn BackupTools>,
+        saved: Option<BackupTask>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Work, [Subscription; 2]) {
         let formats = tools.map_or(&[][..], BackupTools::formats);
-        let format = formats.first().copied().unwrap_or(BackupFormat::Sql);
-        let content = BackupContent::All;
+        let first = formats.first().copied().unwrap_or(BackupFormat::Sql);
+        let (format, content, output) = match saved {
+            Some(task) => (task.format, task.content, Some(task.output)),
+            None => (first, BackupContent::All, None),
+        };
+        // 작업 파일을 손으로 고쳤으면 이 DB에 없는 형식일 수 있다.
+        let format = if formats.contains(&format) {
+            format
+        } else {
+            first
+        };
         let (format_select, on_format) = choice_select(
             formats,
             Some(format),
@@ -279,6 +317,7 @@ impl BackupForm {
             content,
             format_select,
             content_select,
+            output,
         };
         (work, [on_format, on_content])
     }
@@ -484,16 +523,71 @@ impl BackupForm {
         cx.notify();
     }
 
+    /// 저장한 작업이 정해 둔 파일과 그 확장자.
+    fn output(&self) -> Option<(&OutputFile, &'static str)> {
+        match &self.work {
+            Work::Backup { format, output, .. } => Some((output.as_ref()?, format.extension())),
+            Work::Restore { .. } => None,
+        }
+    }
+
+    /// 파일을 만들 폴더의 처음 값.
+    fn first_folder(&self) -> PathBuf {
+        self.save_folder
+            .clone()
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// 지금 고른 것을 작업으로 저장하게 한다.
+    fn save_task(&mut self, cx: &mut Context<Self>) {
+        let ToolTask::Backup { format, content } = self.task() else {
+            return;
+        };
+        let output = self.output().map(|(output, _)| output.clone());
+        let ToolJob { scope, options, .. } = self.job();
+        cx.emit(BackupEvent::SaveTask(BackupTask {
+            format,
+            content,
+            options: options.into_iter().map(SavedOption).collect(),
+            output: output.unwrap_or_else(|| OutputFile {
+                folder: self.first_folder(),
+                name: scope_name(&scope, &self.place.target.database),
+                naming: FileNaming::default(),
+            }),
+            scope,
+        }));
+    }
+
+    /// 저장한 작업이 정해 둔 파일에 백업하기 시작한다.
+    fn start_saved(&mut self, cx: &mut Context<Self>) {
+        let Some((output, extension)) = self.output() else {
+            return;
+        };
+        let (output, now) = (output.clone(), chrono::Local::now().naive_local());
+        let target = cx
+            .background_executor()
+            .spawn(async move { target_path(&output, now, extension) });
+        cx.spawn(async move |form, cx| {
+            let target = target.await;
+            form.update(cx, |form, cx| match target {
+                Ok(path) => form.start(path, cx),
+                Err(problem) => {
+                    form.problem = Some(problem.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// 저장할 파일을 고르게 하고, 고르면 백업을 시작한다.
     fn choose_place(&mut self, cx: &mut Context<Self>) {
         let ToolTask::Backup { format, .. } = self.task() else {
             return;
         };
-        let folder = self
-            .save_folder
-            .clone()
-            .or_else(std::env::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let folder = self.first_folder();
         let now = chrono::Local::now().naive_local();
         let name = file_name(&self.place.scope, &self.place.target.database, now, format);
         let chosen = cx.prompt_for_new_path(&folder, Some(&name));
@@ -790,22 +884,24 @@ fn shown_name(path: &Path) -> String {
     )
 }
 
-/// 저장 창의 기본 파일 이름: `{대상}_{YYYYMMDD}_{HHMMSS}.{확장자}`. 파일 이름에 쓸 수 없는 글자는 `_`로 바꾼다.
+/// 백업할 것의 이름. 파일 이름에 쓸 수 없는 글자는 `_`로 바꾼다.
+fn scope_name(scope: &BackupScope, database: &str) -> String {
+    let name = match scope {
+        BackupScope::Database => database.to_owned(),
+        BackupScope::Schema(schema) => schema.clone(),
+        BackupScope::Relation { schema, name } => format!("{schema}.{name}"),
+    };
+    safe_file_name(&name)
+}
+
+/// 저장 창의 기본 파일 이름: `{대상}_{YYYYMMDD}_{HHMMSS}.{확장자}`.
 fn file_name(
     scope: &BackupScope,
     database: &str,
     at: chrono::NaiveDateTime,
     format: BackupFormat,
 ) -> String {
-    let name = match scope {
-        BackupScope::Database => database.to_owned(),
-        BackupScope::Schema(schema) => schema.clone(),
-        BackupScope::Relation { schema, name } => format!("{schema}.{name}"),
-    };
-    let name = name.replace(
-        |letter: char| letter.is_control() || r#"<>:"/\|?*"#.contains(letter),
-        "_",
-    );
+    let name = scope_name(scope, database);
     let (at, extension) = (at.format("%Y%m%d_%H%M%S"), format.extension());
     format!("{name}_{at}.{extension}")
 }

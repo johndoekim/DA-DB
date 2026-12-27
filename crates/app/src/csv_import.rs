@@ -6,13 +6,14 @@
 mod text;
 mod view;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use dadb_config::ConnectionTag;
+use dadb_config::{ConnectionTag, ImportTask, SavedField};
 use dadb_core::{
-    CsvRecord, CsvSeparator, EmptyFields, IdentityValues, ImportColumn, ImportPlan, ImportTarget,
-    SqlDialect, TargetValue, Text, Value, csv_sample, guess_header, guess_separator, match_fields,
-    tr_format,
+    CsvRecord, CsvSeparator, EmptyFields, FileEncoding, FirstLine, IdentityValues, ImportColumn,
+    ImportPlan, ImportTarget, SqlDialect, TargetValue, Text, Value, csv_sample, guess_header,
+    guess_separator, match_fields, tr_format,
 };
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -26,7 +27,7 @@ pub use self::text::file_unreadable;
 use crate::catalog_model::CatalogModel;
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::choice::{LabelSelect, choice_select};
-use crate::csv_file::{CsvSource, FileEncoding, FileHead, FirstLine, read_head};
+use crate::csv_file::{CsvSource, FileHead, read_head};
 use crate::export::separator_label;
 use crate::inquiry::Answer;
 use crate::live::LiveKey;
@@ -101,21 +102,25 @@ pub struct CsvImportForm {
     stage: Stage,
     /// 시작하지 못한 까닭이나 파일을 읽지 못한 까닭.
     problem: Option<SharedString>,
+    /// 저장한 작업(#179)이 이었던 칸. 테이블의 열을 읽으면 짐작하는 대신 이것으로 잇는다.
+    saved: Option<Vec<SavedField>>,
+    /// 저장한 작업이 이었지만 지금 파일이나 테이블에 없어 잇지 못한 열.
+    lost: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl CsvImportForm {
-    /// `head`를 미리 보는 창을 만들고 테이블의 열을 묻는다.
+    /// `head`를 미리 보는 창을 만들고 테이블의 열을 묻는다. `saved`가 있으면 그 작업에서 고른 것이 처음 값이다.
     pub fn new(
         place: ImportPlace,
         head: FileHead,
+        saved: Option<ImportTask>,
         catalog: Option<&Entity<CatalogModel>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let encoding = head.guess_encoding();
-        let separator = guess_separator(&head.text(encoding));
-        let empty = EmptyFields::default();
+        let start = saved.unwrap_or_else(|| guessed(&head, &place));
+        let (encoding, separator, empty) = (start.encoding, start.separator, start.empty);
         let (encoding_select, on_encoding) = choice_select(
             &FileEncoding::ALL,
             Some(encoding),
@@ -143,7 +148,11 @@ impl CsvImportForm {
             window,
             cx,
         );
-        let null_text = cx.new(|cx| InputState::new(window, cx).placeholder("NULL, \\N"));
+        let null_text = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("NULL, \\N")
+                .default_value(start.null_text)
+        });
         let on_null = cx.subscribe(&null_text, |form, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 form.read_samples(cx);
@@ -163,7 +172,7 @@ impl CsvImportForm {
             head,
             encoding,
             separator,
-            first_line: FirstLine::Header,
+            first_line: start.first_line,
             empty,
             null_text,
             encoding_select,
@@ -175,6 +184,8 @@ impl CsvImportForm {
             samples: Vec::new(),
             stage: Stage::Setup,
             problem: None,
+            saved: (!start.fields.is_empty()).then_some(start.fields),
+            lost: Vec::new(),
             _subscriptions: vec![on_encoding, on_separator, on_empty, on_null],
         };
         form.read_records();
@@ -201,9 +212,23 @@ impl CsvImportForm {
             Ok(_) => Asked::Failed(TABLE_GONE_TEXT.get().into()),
             Err(error) => Asked::Failed(error.text(str::to_owned, NO_TREE_TEXT).into()),
         };
-        self.guess_first_line();
-        self.match_columns(cx);
+        match self.saved.take() {
+            Some(saved) if matches!(self.target, Asked::Ready(_)) => {
+                self.restore_columns(&saved, cx);
+            }
+            Some(_) | None => {
+                self.guess_first_line();
+                self.match_columns(cx);
+            }
+        }
         cx.notify();
+    }
+
+    /// 저장한 작업이 이은 대로 잇는다.
+    fn restore_columns(&mut self, saved: &[SavedField], cx: &App) {
+        let names: Vec<&str> = self.columns().iter().map(|column| &*column.name).collect();
+        (self.fields, self.lost) = restore_fields(saved, &names, self.header(), self.width());
+        self.read_samples(cx);
     }
 
     fn choose_encoding(
@@ -276,6 +301,7 @@ impl CsvImportForm {
 
     /// 테이블의 열에 파일의 칸을 새로 잇는다.
     fn match_columns(&mut self, cx: &App) {
+        self.lost = Vec::new();
         let names: Vec<&str> = self.columns().iter().map(|column| &*column.name).collect();
         self.fields = match_fields(self.header(), self.width(), &names);
         self.read_samples(cx);
@@ -380,6 +406,37 @@ impl CsvImportForm {
         })
     }
 
+    /// 지금 고른 것을 작업으로. 아직 시작할 수 없으면 `None`이다.
+    pub fn saved_task(&self, cx: &App) -> Option<ImportTask> {
+        self.request(cx)?;
+        let header = self.header();
+        let fields = self
+            .columns()
+            .iter()
+            .zip(&self.fields)
+            .filter_map(|(column, field)| {
+                let field = (*field)?;
+                let name = header.and_then(|header| header.field(field));
+                Some(SavedField {
+                    column: column.name.to_string(),
+                    field,
+                    header: name.map(|name| name.text.trim().to_owned()),
+                })
+            })
+            .collect();
+        Some(ImportTask {
+            file: self.head.path.clone(),
+            schema: self.place.schema.to_string(),
+            relation: self.place.relation.to_string(),
+            encoding: self.encoding,
+            separator: self.separator,
+            first_line: self.first_line,
+            empty: self.empty,
+            null_text: self.null_text.read(cx).value().to_string(),
+            fields,
+        })
+    }
+
     /// 다른 파일을 고른다.
     fn pick_file(window: &mut Window, cx: &mut Context<Self>) {
         let path = ask_file(cx);
@@ -405,14 +462,15 @@ impl CsvImportForm {
     }
 }
 
-/// 창을 연다. `가져오기`를 누르면 `on_start`를 부른다.
+/// 창을 연다. `가져오기`를 누르면 `on_start`를, `작업으로 저장…`(#179)을 누르면 `on_save_task`를 부른다.
 pub fn open_csv_import(
     form: &Entity<CsvImportForm>,
     on_start: OnStart<CsvImportForm>,
+    on_save_task: OnStart<CsvImportForm>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_transfer(form, on_start, window, cx);
+    open_transfer(form, on_start, Some(on_save_task), window, cx);
 }
 
 impl TransferForm for CsvImportForm {
@@ -508,6 +566,64 @@ impl TransferForm for CsvImportForm {
     }
 }
 
+/// 파일의 앞부분을 보고 짐작한 처음 값. 이을 칸은 테이블의 열을 읽어야 안다.
+fn guessed(head: &FileHead, place: &ImportPlace) -> ImportTask {
+    let encoding = head.guess_encoding();
+    ImportTask {
+        file: head.path.clone(),
+        schema: place.schema.to_string(),
+        relation: place.relation.to_string(),
+        encoding,
+        separator: guess_separator(&head.text(encoding)),
+        first_line: FirstLine::Header,
+        empty: EmptyFields::default(),
+        null_text: String::new(),
+        fields: Vec::new(),
+    }
+}
+
+/// 저장한 작업이 이은 칸을 지금 파일에서 찾아 테이블의 열마다 잇는다. 뒤의 것은 잇지 못한 열의 이름이다.
+///
+/// 머리글이 있던 칸은 머리글로 찾는다. 파일의 칸 차례가 바뀌어도 같은 값을 넣는다. 머리글이 없던 칸은 차례로 찾는다. 머리글이
+/// 있던 칸을 차례로 대신 잇지 않는다. 다른 값이 들어갈 수 있다.
+fn restore_fields(
+    saved: &[SavedField],
+    columns: &[&str],
+    header: Option<&CsvRecord>,
+    width: usize,
+) -> (Vec<Option<usize>>, Vec<String>) {
+    let named = |field: usize, name: &str| {
+        header
+            .and_then(|header| header.field(field))
+            .is_some_and(|now| now.text.trim() == name)
+    };
+    let find = |saved: &SavedField| match &saved.header {
+        // 이름이 같은 칸이 여럿이면 저장할 때의 차례를 먼저 본다.
+        Some(name) => std::iter::once(saved.field)
+            .chain(0..width)
+            .find(|field| named(*field, name)),
+        None => (saved.field < width).then_some(saved.field),
+    };
+    let mut fields = vec![None; columns.len()];
+    let mut lost = Vec::new();
+    for item in saved {
+        let column = columns.iter().position(|column| *column == item.column);
+        match (column, find(item)) {
+            (Some(column), Some(field)) => fields[column] = Some(field),
+            _ => lost.push(item.column.clone()),
+        }
+    }
+    (fields, lost)
+}
+
+/// `path`의 앞부분을 백그라운드에서 읽는다. 실패하면 화면에 보일 글이다.
+pub fn load_file(
+    path: PathBuf,
+    cx: &App,
+) -> impl Future<Output = Result<FileHead, SharedString>> + use<> {
+    cx.background_executor().spawn(async move { read(&path) })
+}
+
 /// 파일을 고르게 하고 앞부분을 읽는다. 고르지 않으면 `None`이다.
 pub fn ask_file<T: 'static>(
     cx: &mut Context<T>,
@@ -541,4 +657,69 @@ fn shortened(text: &str) -> SharedString {
         shown.push('…');
     }
     shown.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use dadb_config::SavedField;
+    use dadb_core::{CsvSeparator, csv_sample};
+
+    use super::restore_fields;
+
+    fn field(column: &str, field: usize, header: Option<&str>) -> SavedField {
+        SavedField {
+            column: column.into(),
+            field,
+            header: header.map(str::to_owned),
+        }
+    }
+
+    /// `line`을 머리글로 두고 잇는다.
+    fn restore(line: &str, saved: &[SavedField]) -> (Vec<Option<usize>>, Vec<String>) {
+        let records = csv_sample(line, CsvSeparator::Comma, 1, true);
+        restore_fields(
+            saved,
+            &["id", "name", "born"],
+            records.first(),
+            records.first().map_or(0, dadb_core::CsvRecord::width),
+        )
+    }
+
+    /// 칸의 차례가 바뀌면 머리글로 찾고, 없어진 칸은 다른 칸으로 대신하지 않는다.
+    #[test]
+    fn fields_are_found_by_their_headers() {
+        let saved = [field("id", 0, Some("번호")), field("name", 1, Some("이름"))];
+        let none: [String; 0] = [];
+        let (fields, lost) = restore("번호,이름", &saved);
+        assert_eq!(
+            (fields, &lost[..]),
+            (vec![Some(0), Some(1), None], &none[..])
+        );
+        let (fields, lost) = restore("메모,이름,번호", &saved);
+        assert_eq!(
+            (fields, &lost[..]),
+            (vec![Some(2), Some(1), None], &none[..])
+        );
+        let (fields, lost) = restore("번호,별명", &saved);
+        assert_eq!(fields, [Some(0), None, None]);
+        assert_eq!(lost, ["name"]);
+    }
+
+    /// 머리글이 같은 칸이 여럿이면 저장할 때의 차례를 따른다. 없어진 열은 잇지 않고 알린다.
+    #[test]
+    fn repeated_headers_and_dropped_columns() {
+        let saved = [field("name", 2, Some("값")), field("nick", 0, Some("값"))];
+        let (fields, lost) = restore("값,x,값", &saved);
+        assert_eq!(fields, [None, Some(2), None]);
+        assert_eq!(lost, ["nick"]);
+    }
+
+    /// 머리글 없이 저장했으면 차례로 잇는다.
+    #[test]
+    fn fields_without_headers_use_their_position() {
+        let saved = [field("id", 0, None), field("born", 5, None)];
+        let (fields, lost) = restore("1,가", &saved);
+        assert_eq!(fields, [Some(0), None, None]);
+        assert_eq!(lost, ["born"]);
+    }
 }

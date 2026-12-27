@@ -56,6 +56,7 @@ mod maintenance_dialog;
 mod note;
 mod object_dialog;
 mod object_panel;
+mod output_file;
 mod panel_layout;
 mod panel_rows;
 mod parameter_dialog;
@@ -91,6 +92,8 @@ mod sql_workspace;
 mod startup_probe;
 mod tab_item;
 mod table_dialog;
+mod task_dialog;
+mod task_list;
 #[cfg(test)]
 mod test_window;
 mod theme;
