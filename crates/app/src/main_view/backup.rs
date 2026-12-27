@@ -192,7 +192,7 @@ impl MainView {
             name: place_name(&live.label, &target.database, unit, &request.scope).into(),
             tag: tag_of(&live.label, &connect.label),
             scope: request.scope.clone(),
-            tunnel: connect.ssh.map(|config| TunnelRequest {
+            tunnel: connect.tunnel.map(|config| TunnelRequest {
                 opener: self.tunnels.clone(),
                 config,
             }),

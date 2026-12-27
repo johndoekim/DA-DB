@@ -1,4 +1,4 @@
-//! 네트워크 DB까지 가는 연결을 맺는다. 길([`Route`])에 따라 TCP로 바로 가거나 SSH 터널을 거친다.
+//! 네트워크 DB까지 가는 연결을 맺는다. 길([`Route`])에 따라 TCP로 바로 가거나 SSH 터널, 프록시를 거친다.
 //!
 //! 본 연결을 맺으면 같은 길로 취소 연결을 여는 손잡이([`CancelRoute`])를 함께 준다.
 
@@ -17,14 +17,15 @@ use tokio::net::TcpStream;
 
 use crate::tcp::{connect_tcp, open_tcp};
 
-/// SSH 서버가 DB에 닿기를 기다리는 시간. 드라이버의 연결 제한(10초)보다 짧아야 어디서 막혔는지 알릴 수 있다.
+/// SSH 서버나 프록시가 DB에 닿기를 기다리는 시간. 드라이버의 연결 제한(10초)보다 짧아야 어디서 막혔는지 알릴
+/// 수 있다. 프록시는 스스로 더 짧게 제한하고 프록시 쪽 이유를 알린다.
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(9);
 
 /// DB 서버와의 바이트 스트림.
 pub enum NetStream {
     /// 바로 맺은 TCP 연결.
     Tcp(TcpStream),
-    /// SSH 터널을 지나는 연결.
+    /// SSH 터널이나 프록시를 지나는 연결.
     Tunnel(Box<dyn TunnelStream>),
 }
 
@@ -77,8 +78,8 @@ pub async fn dial(target: &NetworkTarget) -> Result<(NetStream, CancelRoute), Co
         }
         Route::Unopened => Err(ConnectError::Ssh(SshFailure::Other(
             tr!(
-                "SSH 터널을 열지 않은 연결 설정입니다",
-                "The SSH tunnel for this connection was not opened"
+                "SSH 터널이나 프록시를 준비하지 않은 연결 설정입니다",
+                "The SSH tunnel or proxy for this connection was not set up"
             )
             .into(),
         ))),

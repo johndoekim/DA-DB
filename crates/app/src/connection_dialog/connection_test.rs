@@ -15,7 +15,9 @@ use dadb_config::{
     ConnectionId, ConnectionProfile, PasswordStorage, ProfileInput, SecretChange, SecretKind,
     Secrets, build_profile,
 };
-use dadb_core::{ConnectError, Driver, Password, SshFailure, TargetKind, Text, tr, tr_format};
+use dadb_core::{
+    ConnectError, Driver, Password, SshFailure, TargetKind, Text, TunnelConfig, tr, tr_format,
+};
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
@@ -428,7 +430,7 @@ async fn connect_once(
     let config = profile.config(&known);
     let tunnel = profile.ssh_config(&known).map(|config| TunnelRequest {
         opener: tunnels,
-        config,
+        config: TunnelConfig::Ssh(config),
     });
     match session::try_connect(driver, config, tunnel).await {
         Ok(()) => TestOutcome::Passed,

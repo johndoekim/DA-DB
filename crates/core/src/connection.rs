@@ -226,9 +226,9 @@ impl LoginMethod {
 pub enum Route {
     /// 바로 연결한다.
     Direct,
-    /// SSH 터널을 거친다. [`NetworkTarget`]의 호스트와 포트는 SSH 서버에서 본 주소다.
+    /// SSH 터널이나 프록시를 거친다. [`NetworkTarget`]의 호스트와 포트는 그 서버에서 본 주소다.
     Tunnel(Arc<dyn Tunnel>),
-    /// SSH 터널을 거쳐야 하는데 아직 열지 않았다. 드라이버는 연결하지 않는다. 터널을 여는 일을 빠뜨렸을 때 바로
+    /// SSH 터널이나 프록시를 거쳐야 하는데 아직 열지 않았다. 드라이버는 연결하지 않는다. 터널을 여는 일을 빠뜨렸을 때 바로
     /// 연결하지 않게 한다.
     Unopened,
 }

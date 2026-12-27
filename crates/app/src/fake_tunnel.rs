@@ -6,14 +6,16 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use dadb_core::{HostKey, SshConfig, SshFailure, Tunnel, TunnelStream};
+use dadb_core::{HostKey, ProxyConfig, SshConfig, SshFailure, Tunnel, TunnelConfig, TunnelStream};
 
 use crate::tunnel::{OpenedTunnel, TunnelOpener};
 
 #[derive(Default)]
 pub struct FakeOpener {
-    /// 받은 설정. 비밀값까지 본다.
+    /// 받은 SSH 설정. 비밀값까지 본다.
     pub configs: Mutex<Vec<SshConfig>>,
+    /// SSH 없이 받은 프록시 설정.
+    pub proxies: Mutex<Vec<ProxyConfig>>,
     pub log: Arc<Mutex<Vec<String>>>,
     /// 첫 로그인의 실패. 앞에서부터 하나씩 쓰고, 다 쓰면 성공한다.
     pub failures: Mutex<VecDeque<SshFailure>>,
@@ -43,8 +45,11 @@ impl FakeOpener {
 
 #[async_trait::async_trait]
 impl TunnelOpener for FakeOpener {
-    async fn open(&self, config: SshConfig) -> Result<OpenedTunnel, SshFailure> {
-        self.configs.lock().unwrap().push(config);
+    async fn open(&self, config: TunnelConfig) -> Result<OpenedTunnel, SshFailure> {
+        match config {
+            TunnelConfig::Ssh(config) => self.configs.lock().unwrap().push(config),
+            TunnelConfig::Proxy(proxy) => self.proxies.lock().unwrap().push(proxy),
+        }
         self.log.lock().unwrap().push("open".into());
         if let Some(failure) = self.failures.lock().unwrap().pop_front() {
             return Err(failure);

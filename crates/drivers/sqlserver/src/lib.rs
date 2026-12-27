@@ -54,9 +54,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// SSH는 TCP만 이어 주어 SQL Server Browser(UDP)에 물을 수 없다.
 const INSTANCE_THROUGH_TUNNEL: Text = Text::new(
-    "SSH 터널로는 인스턴스의 포트를 찾을 수 없습니다. 인스턴스 이름을 빼고 포트를 입력하세요",
-    "The port of an instance cannot be found through an SSH tunnel. Remove the instance name and \
-     enter the port",
+    "SSH 터널이나 프록시로는 인스턴스의 포트를 찾을 수 없습니다. 인스턴스 이름을 빼고 포트를 입력하세요",
+    "The port of an instance cannot be found through an SSH tunnel or a proxy. Remove the instance \
+     name and enter the port",
 );
 
 /// Windows 계정의 토큰은 Windows가 만든다.

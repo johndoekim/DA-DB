@@ -540,7 +540,7 @@ pub fn status_text(status: &ConnectionStatus) -> String {
             // 암호화하므로 그 뒤(DB 구간)가 평문인지를 보인다.
             let transport = match (transport, path) {
                 (Transport::Tls, _) => Some("TLS"),
-                (Transport::Plain, ConnectPath::Direct) => {
+                (Transport::Plain, ConnectPath::Direct | ConnectPath::Proxy) => {
                     Some(tr!("암호화 안 됨", "Not encrypted"))
                 }
                 (Transport::Plain, ConnectPath::Ssh) => Some(tr!(
@@ -550,8 +550,10 @@ pub fn status_text(status: &ConnectionStatus) -> String {
                 (Transport::Local, _) => None,
             };
             let mut text = tr_format!("연결됨: {name}", "Connected: {name}");
-            if *path == ConnectPath::Ssh {
-                text.push_str(tr!(" · SSH 터널", " · SSH tunnel"));
+            match path {
+                ConnectPath::Direct => {}
+                ConnectPath::Proxy => text.push_str(tr!(" · 프록시", " · Proxy")),
+                ConnectPath::Ssh => text.push_str(tr!(" · SSH 터널", " · SSH tunnel")),
             }
             if let Some(transport) = transport {
                 text.push_str(" · ");
@@ -4281,6 +4283,26 @@ mod tests {
             connected(AccessMode::ReadOnly, TransactionStatus::InTransaction),
             "연결됨: 운영 PG · TLS · 읽기 전용 · 수동 커밋 · 트랜잭션 안"
         );
+    }
+
+    /// 프록시는 암호화하지 않으므로 바로 연결한 것처럼 알린다.
+    #[test]
+    fn status_shows_proxy() {
+        for (transport, expected) in [
+            (Transport::Tls, "연결됨: 운영 · 프록시 · TLS"),
+            (Transport::Plain, "연결됨: 운영 · 프록시 · 암호화 안 됨"),
+        ] {
+            let text = status_text(&ConnectionStatus::Connected {
+                name: "운영".into(),
+                transport,
+                access: AccessMode::ReadWrite,
+                tag: ConnectionTag::Untagged,
+                path: ConnectPath::Proxy,
+                transaction: TransactionStatus::Idle,
+                commit: dadb_core::CommitMode::Auto,
+            });
+            assert_eq!(text, expected);
+        }
     }
 
     #[test]

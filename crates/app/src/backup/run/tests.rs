@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use dadb_core::{
     BackupFormat, BackupOption, BackupScope, LoginMethod, NetworkTarget, Password, Route, SshAuth,
-    SshConfig, SshFailure, SshServer, TlsMode, ToolJob, ToolTask, Transport, Tunnel, TunnelStream,
+    SshConfig, SshFailure, SshServer, TlsMode, ToolJob, ToolTask, Transport, Tunnel, TunnelConfig,
+    TunnelStream,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -243,8 +244,9 @@ async fn missing_files_and_tools_are_told_apart() {
     assert_eq!(names_in(&folder).len(), 0);
 }
 
-fn ssh() -> SshConfig {
-    SshConfig {
+fn ssh() -> TunnelConfig {
+    TunnelConfig::Ssh(SshConfig {
+        proxy: None,
         jumps: Vec::new(),
         server: SshServer {
             host: "bastion.example.com".into(),
@@ -252,7 +254,7 @@ fn ssh() -> SshConfig {
             user: "jump".into(),
             auth: SshAuth::Password(Password::new("ssh-pw")),
         },
-    }
+    })
 }
 
 /// 받은 글에 `!`를 붙여 돌려주는 서버로 잇는 터널.
@@ -287,7 +289,7 @@ impl Tunnel for Answering {
 
 #[async_trait::async_trait]
 impl TunnelOpener for Answering {
-    async fn open(&self, _config: SshConfig) -> Result<OpenedTunnel, SshFailure> {
+    async fn open(&self, _config: TunnelConfig) -> Result<OpenedTunnel, SshFailure> {
         let path = || Arc::new(Self(Arc::clone(&self.0)));
         Ok(OpenedTunnel {
             editor: path(),

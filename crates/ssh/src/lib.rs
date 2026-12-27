@@ -1,4 +1,5 @@
-//! SSH 터널. SSH 서버에 로그인하고 포트 포워딩 채널(`direct-tcpip`)을 바이트 스트림으로 내준다.
+//! SSH 터널. SSH 서버에 로그인하고 포트 포워딩 채널(`direct-tcpip`)을 바이트 스트림으로 내준다. SSH 없이 SOCKS5 프록시만
+//! 거치는 길([`through_proxy`], #184)도 여기에 있다. SSH 서버에 닿을 때도 같은 프록시 코드를 쓴다.
 //!
 //! **SSH 세션을 둘 연다.** `russh`는 받은 데이터를 앱이 가져가기 전에 SSH 창을 다시 채운다. 큰 결과를 받다 멈추면
 //! 채널 버퍼가 차고 세션 전체가 멈춰, 같은 세션의 다른 채널(트리, 취소)도 막힌다. 그래서 에디터 연결만 데이터
@@ -19,10 +20,16 @@ mod key_file;
 mod known_hosts;
 mod link;
 mod login;
+mod proxy;
 mod receive;
+mod socks;
+#[cfg(test)]
+mod socks_tests;
 mod stream;
 #[cfg(test)]
 mod test_agent;
+#[cfg(test)]
+mod test_proxy;
 #[cfg(test)]
 mod test_server;
 #[cfg(test)]
@@ -40,6 +47,7 @@ use tokio::time::timeout;
 pub use agent::AGENT_TIMEOUT;
 pub use known_hosts::KnownHostsFile;
 pub use login::LOGIN_TIMEOUT;
+pub use proxy::through_proxy;
 
 use crate::agent::AgentPlaces;
 use crate::link::Link;
@@ -54,7 +62,8 @@ const REASON_WAIT: Duration = Duration::from_secs(1);
 /// # Errors
 ///
 /// 키 파일을 읽지 못하거나, 에이전트를 쓸 수 없거나, 서버에 닿지 못하거나, 호스트 키를 믿을 수 없거나, 인증이 거절되면
-/// [`SshFailure`]. 점프 서버에서 난 것은 [`SshFailure::AtJump`]로 감싼다.
+/// [`SshFailure`]. 점프 서버에서 난 것은 [`SshFailure::AtJump`]로 감싼다. 첫 서버로 가는 프록시에서 막혔으면
+/// [`SshFailure::Proxy`]다.
 pub async fn open(
     config: SshConfig,
     known_hosts: Vec<KnownHostsFile>,
@@ -75,6 +84,7 @@ async fn open_with(
     }
     let link = Link::new();
     let login = Login {
+        proxy: config.proxy,
         jumps,
         server: Server::prepare(config.server, Role::Target).await?,
         known_hosts: known_hosts.into(),

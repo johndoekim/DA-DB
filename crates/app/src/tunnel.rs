@@ -1,4 +1,4 @@
-//! SSH 터널을 여는 쪽과 그 실패를 화면에 보일 문장.
+//! SSH 터널과 프록시를 여는 쪽과 그 실패를 화면에 보일 문장.
 //!
 //! 여는 일은 [`TunnelOpener`] 뒤에 둔다. 앱은 [`SshOpener`](`dadb-ssh`)를 쓰고, 화면 테스트는 가짜를 쓴다.
 
@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use dadb_config::{read_known_hosts, user_known_hosts};
 use dadb_core::{
-    AgentProblem, ConnectionConfig, HostKey, KeyFileProblem, QueryError, Route, SshConfig,
-    SshFailure, Target, Tunnel, tr, tr_format,
+    AgentProblem, ConnectionConfig, HostKey, KeyFileProblem, ProxyFailure, ProxyField,
+    ProxyRefusal, QueryError, Route, SshConfig, SshFailure, Target, Tunnel, TunnelConfig, tr,
+    tr_format,
 };
 use dadb_ssh::KnownHostsFile;
 
@@ -19,15 +20,28 @@ use dadb_ssh::KnownHostsFile;
 pub enum ConnectPath {
     /// 바로 연결했다.
     Direct,
-    /// SSH 터널을 거친다.
+    /// SOCKS5 프록시만 거친다(#184). 프록시는 암호화하지 않는다.
+    Proxy,
+    /// SSH 터널을 거친다. 첫 SSH 서버까지 프록시를 거친 것도 이것이다.
     Ssh,
 }
 
-/// SSH 터널을 여는 쪽.
+impl ConnectPath {
+    /// `config`로 가는 길. 없으면 바로 간다.
+    pub fn of(config: Option<&TunnelConfig>) -> Self {
+        match config {
+            None => Self::Direct,
+            Some(TunnelConfig::Proxy(_)) => Self::Proxy,
+            Some(TunnelConfig::Ssh(_)) => Self::Ssh,
+        }
+    }
+}
+
+/// SSH 터널이나 프록시를 여는 쪽.
 #[async_trait::async_trait]
 pub trait TunnelOpener: Send + Sync {
-    /// SSH 서버에 로그인한다. tokio 런타임 안에서 부른다.
-    async fn open(&self, config: SshConfig) -> Result<OpenedTunnel, SshFailure>;
+    /// SSH 서버에 로그인한다. 프록시만 거치는 길은 할 일이 없다. tokio 런타임 안에서 부른다.
+    async fn open(&self, config: TunnelConfig) -> Result<OpenedTunnel, SshFailure>;
 }
 
 /// 첫 로그인을 마친 터널.
@@ -44,7 +58,7 @@ pub struct OpenedTunnel {
 #[derive(Clone)]
 pub struct TunnelRequest {
     pub opener: Arc<dyn TunnelOpener>,
-    pub config: SshConfig,
+    pub config: TunnelConfig,
 }
 
 /// 실제 SSH로 여는 쪽. 호스트 키는 설정 폴더와 `~/.ssh`의 `known_hosts`로 확인한다.
@@ -54,7 +68,23 @@ pub struct SshOpener {
 
 #[async_trait::async_trait]
 impl TunnelOpener for SshOpener {
-    async fn open(&self, config: SshConfig) -> Result<OpenedTunnel, SshFailure> {
+    async fn open(&self, config: TunnelConfig) -> Result<OpenedTunnel, SshFailure> {
+        match config {
+            TunnelConfig::Ssh(config) => self.open_ssh(config).await,
+            TunnelConfig::Proxy(proxy) => {
+                let path = dadb_ssh::through_proxy(proxy);
+                Ok(OpenedTunnel {
+                    editor: Arc::clone(&path),
+                    tree: path,
+                    ready: Box::pin(std::future::ready(Ok(()))),
+                })
+            }
+        }
+    }
+}
+
+impl SshOpener {
+    async fn open_ssh(&self, config: SshConfig) -> Result<OpenedTunnel, SshFailure> {
         let dir = self.config_dir.clone();
         let files = tokio::task::spawn_blocking(move || match dir {
             Some(dir) => read_known_hosts(&dir, user_known_hosts().as_deref()),
@@ -103,6 +133,7 @@ pub fn ssh_failure_text(failure: &SshFailure) -> String {
             failure,
         } => jump_failure_text(host, *port, failure),
         SshFailure::Agent(problem) => agent_problem_text(problem),
+        SshFailure::Proxy(failure) => proxy_failure_text(failure),
         SshFailure::Unreachable(source) => {
             tr_format!(
                 "SSH 서버에 연결하지 못했습니다: {source}. SSH 호스트와 포트를 확인하세요",
@@ -212,6 +243,93 @@ fn jump_failure_text(host: &str, port: u16, failure: &SshFailure) -> String {
     }
 }
 
+/// 프록시로 DB나 첫 SSH 서버에 닿지 못한 것(#184).
+fn proxy_failure_text(failure: &ProxyFailure) -> String {
+    match failure {
+        ProxyFailure::Unreachable(source) => tr_format!(
+            "프록시에 연결하지 못했습니다: {source}. 프록시 호스트와 포트를 확인하세요",
+            "Could not connect to the proxy: {source}. Check the proxy host and port"
+        ),
+        ProxyFailure::NotSocks5 => tr!(
+            "SOCKS5 프록시가 아닙니다. 프록시 호스트와 포트를 확인하세요. SOCKS4와 HTTP 프록시는 \
+             지원하지 않습니다",
+            "This is not a SOCKS5 proxy. Check the proxy host and port. SOCKS4 and HTTP proxies \
+             are not supported"
+        )
+        .to_owned(),
+        ProxyFailure::LoginRequired => tr!(
+            "프록시가 로그인을 요구합니다. 연결 설정에 프록시 사용자와 비밀번호를 입력하세요",
+            "The proxy requires a login. Enter the proxy user and password in the connection \
+             settings"
+        )
+        .to_owned(),
+        ProxyFailure::LoginUnsupported => tr!(
+            "프록시가 사용자와 비밀번호로 로그인하는 방식을 받지 않습니다. 이 앱은 다른 방식을 \
+             지원하지 않습니다",
+            "The proxy does not accept a login with a user and password. This app does not \
+             support other methods"
+        )
+        .to_owned(),
+        ProxyFailure::LoginRejected => tr!(
+            "프록시가 로그인을 거절했습니다. 프록시 사용자와 비밀번호를 확인하세요",
+            "The proxy rejected the login. Check the proxy user and password"
+        )
+        .to_owned(),
+        ProxyFailure::BadLength(field) => {
+            let field = match field {
+                ProxyField::Host => tr!("호스트 이름", "host name"),
+                ProxyField::User => tr!("프록시 사용자", "proxy user"),
+                ProxyField::Password => tr!("프록시 비밀번호", "proxy password"),
+            };
+            tr_format!(
+                "SOCKS5 프록시로 보낼 수 없는 길이입니다: {field}. 1~255바이트로 입력하세요",
+                "The {field} cannot be sent to a SOCKS5 proxy. Enter 1 to 255 bytes"
+            )
+        }
+        ProxyFailure::Closed => tr!(
+            "프록시가 연결을 끊었습니다. SOCKS5 프록시인지, 로그인이 필요한지 확인하세요",
+            "The proxy closed the connection. Check that it is a SOCKS5 proxy and whether it \
+             requires a login"
+        )
+        .to_owned(),
+        ProxyFailure::NoAnswer { host, port } => tr_format!(
+            "프록시가 {host}:{port}에 연결했는지 시간 안에 답하지 않았습니다. 프록시에서 그 주소에 \
+             연결할 수 있는지 확인하세요",
+            "The proxy did not report in time whether it connected to {host}:{port}. Check that \
+             the proxy can reach that address"
+        ),
+        ProxyFailure::Refused { host, port, reason } => {
+            let reason = match reason {
+                ProxyRefusal::NotAllowed => tr!(
+                    "프록시의 규칙이 이 주소를 막았습니다",
+                    "The proxy rules do not allow this address"
+                ),
+                ProxyRefusal::Unreachable => tr!(
+                    "호스트를 프록시에서 본 주소로 입력했는지 확인하세요",
+                    "Enter the host as seen from the proxy"
+                ),
+                ProxyRefusal::ConnectionRefused => tr!(
+                    "그 포트가 연결을 받지 않습니다",
+                    "The port does not accept connections"
+                ),
+                ProxyRefusal::AddressType => tr!(
+                    "프록시가 이 형식의 주소를 받지 않습니다. 이름 대신 IP 주소를 입력해 보세요",
+                    "The proxy does not accept this type of address. Try an IP address instead of \
+                     a name"
+                ),
+                ProxyRefusal::Other => tr!(
+                    "프록시가 이유를 알리지 않았습니다. 프록시에서 이 주소에 연결할 수 있는지 확인하세요",
+                    "The proxy gave no reason. Check that it can reach this address"
+                ),
+            };
+            tr_format!(
+                "프록시가 {host}:{port}에 연결하지 못했습니다. {reason}",
+                "The proxy could not connect to {host}:{port}. {reason}"
+            )
+        }
+    }
+}
+
 fn agent_problem_text(problem: &AgentProblem) -> String {
     match problem {
         AgentProblem::NotRunning if cfg!(windows) => tr!(
@@ -286,7 +404,8 @@ fn key_file_text(path: &dyn std::fmt::Display, problem: &KeyFileProblem) -> Stri
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        AgentProblem, KeyFileProblem, Language, QueryError, SshFailure, with_language,
+        AgentProblem, KeyFileProblem, Language, ProxyFailure, ProxyField, ProxyRefusal, QueryError,
+        SshFailure, with_language,
     };
 
     use super::{explain_lost, ssh_failure_text};
@@ -310,6 +429,51 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(!text.contains(|c| ('가'..='힣').contains(&c)), "{text}");
+    }
+
+    /// 프록시의 실패는 SSH 서버나 DB의 것과 섞이지 않게 프록시를 말하고, 확인할 것을 알린다(#184).
+    #[test]
+    fn proxy_failure_texts_tell_what_to_do() {
+        let refused = |reason| ProxyFailure::Refused {
+            host: "db.internal".into(),
+            port: 5432,
+            reason,
+        };
+        for (failure, told) in [
+            (
+                ProxyFailure::Unreachable(std::io::ErrorKind::TimedOut.into()),
+                "프록시 호스트와 포트를 확인하세요",
+            ),
+            (ProxyFailure::NotSocks5, "SOCKS4와 HTTP 프록시는"),
+            (
+                ProxyFailure::LoginRequired,
+                "프록시 사용자와 비밀번호를 입력하세요",
+            ),
+            (ProxyFailure::LoginUnsupported, "다른 방식을 지원하지"),
+            (
+                ProxyFailure::LoginRejected,
+                "프록시 사용자와 비밀번호를 확인하세요",
+            ),
+            (ProxyFailure::BadLength(ProxyField::User), "프록시 사용자"),
+            (ProxyFailure::Closed, "로그인이 필요한지"),
+            (
+                ProxyFailure::NoAnswer {
+                    host: "db.internal".into(),
+                    port: 5432,
+                },
+                "db.internal:5432",
+            ),
+            (refused(ProxyRefusal::NotAllowed), "규칙이"),
+            (refused(ProxyRefusal::Unreachable), "프록시에서 본 주소"),
+            (refused(ProxyRefusal::ConnectionRefused), "포트가"),
+            (refused(ProxyRefusal::AddressType), "IP 주소를"),
+            (refused(ProxyRefusal::Other), "이유를 알리지 않았습니다"),
+        ] {
+            let text = ssh_failure_text(&SshFailure::Proxy(failure));
+            assert!(text.contains(told), "{told}: {text}");
+            assert!(text.contains("프록시"), "{text}");
+            assert!(!text.contains("SSH"), "{text}");
+        }
     }
 
     /// 수행계획서 3.7절 표: 갈래마다 사용자가 할 일이 있다.

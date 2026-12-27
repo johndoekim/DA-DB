@@ -408,6 +408,7 @@ impl ConnectionProfile {
             kind.map_or_else(|| Password::new(""), |kind| secrets.or_empty(kind))
         };
         Some(SshConfig {
+            proxy: None,
             jumps: (ssh.jumps.iter())
                 .map(|jump| {
                     let kind = jump.server.auth.jump_secret(jump.slot);

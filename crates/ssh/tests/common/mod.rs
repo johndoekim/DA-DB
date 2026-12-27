@@ -87,6 +87,7 @@ impl SshServer {
     /// 이 서버로 바로 가는 터널.
     pub fn config(&self, auth: SshAuth) -> SshConfig {
         SshConfig {
+            proxy: None,
             jumps: Vec::new(),
             server: self.address(auth),
         }
@@ -105,7 +106,7 @@ impl SshServer {
     /// 다른 컨테이너(점프 서버)에서 본 주소와 계정.
     pub async fn address_from_jump(&self, auth: SshAuth) -> SshAddress {
         SshAddress {
-            host: self.bridge_ip().await,
+            host: self.bridge_ip().await.to_string(),
             port: 22,
             user: USER.into(),
             auth,
@@ -119,9 +120,10 @@ impl SshServer {
         }]
     }
 
-    async fn bridge_ip(&self) -> String {
+    /// 다른 컨테이너에서 본 주소.
+    pub async fn bridge_ip(&self) -> std::net::IpAddr {
         let ip = self.container.get_bridge_ip_address().await;
-        ip.expect("컨테이너의 주소가 있어야 한다").to_string()
+        ip.expect("컨테이너의 주소가 있어야 한다")
     }
 
     pub fn known_hosts(&self) -> Vec<KnownHostsFile> {

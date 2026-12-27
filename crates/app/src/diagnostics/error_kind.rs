@@ -7,7 +7,7 @@ use std::{fmt, io};
 
 use dadb_core::{
     AgentProblem, AuthFailure, BoxError, ClientCertRefusal, ClientKeyProblem, ConnectError,
-    KeyFileProblem, QueryError, ServerError, SshFailure, TlsFailure,
+    KeyFileProblem, ProxyFailure, ProxyRefusal, QueryError, ServerError, SshFailure, TlsFailure,
 };
 
 use crate::csv_file::FileError;
@@ -164,12 +164,34 @@ impl ErrorKind {
                 AgentProblem::NoAnswer => "ssh-agent-no-answer",
                 AgentProblem::Failed(_) => "ssh-agent",
             },
+            SshFailure::Proxy(failure) => return Self::of_proxy(failure),
             // 서버의 주소는 적지 않으므로 어느 서버에서 났는지는 구분하지 않는다.
             SshFailure::AtJump { failure, .. } => return Self::of_ssh(failure),
             SshFailure::ForwardingRefused => "ssh-forwarding-refused",
             SshFailure::TargetUnreachable { .. } => "ssh-target-unreachable",
             SshFailure::Lost(_) => "ssh-lost",
             SshFailure::Other(cause) => return Self::caused("ssh", cause),
+        })
+    }
+
+    /// 주소와 계정은 적지 않는다.
+    fn of_proxy(failure: &ProxyFailure) -> Self {
+        Self::named(match failure {
+            ProxyFailure::Unreachable(_) => "proxy-unreachable",
+            ProxyFailure::NotSocks5 => "proxy-not-socks5",
+            ProxyFailure::LoginRequired => "proxy-login-required",
+            ProxyFailure::LoginUnsupported => "proxy-login-unsupported",
+            ProxyFailure::LoginRejected => "proxy-login-rejected",
+            ProxyFailure::BadLength(_) => "proxy-length",
+            ProxyFailure::Closed => "proxy-closed",
+            ProxyFailure::NoAnswer { .. } => "proxy-no-answer",
+            ProxyFailure::Refused { reason, .. } => match reason {
+                ProxyRefusal::NotAllowed => "proxy-not-allowed",
+                ProxyRefusal::Unreachable => "proxy-target-unreachable",
+                ProxyRefusal::ConnectionRefused => "proxy-target-refused",
+                ProxyRefusal::AddressType => "proxy-address-type",
+                ProxyRefusal::Other => "proxy-refused",
+            },
         })
     }
 

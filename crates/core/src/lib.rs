@@ -33,6 +33,7 @@ mod outline;
 mod parameters;
 mod paste;
 mod plan;
+mod proxy;
 mod result;
 mod schema_map;
 mod server_status;
@@ -140,6 +141,7 @@ pub use parameters::{
 };
 pub use paste::{PasteError, PastedTable, read_pasted_table};
 pub use plan::{PlanDetail, PlanGap, PlanMode, PlanNode, QueryPlan, ShareOf, plan_gap};
+pub use proxy::{ProxyConfig, ProxyFailure, ProxyField, ProxyLogin, ProxyRefusal};
 pub use result::{
     ColumnInfo, ColumnKind, ColumnOrigin, DescribedStatement, OriginName, ResultChunk, ResultError,
     ResultRows, SortDirection,
@@ -174,7 +176,7 @@ pub use transaction::{
 };
 pub use tunnel::{
     AgentProblem, HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, SshServer, Tunnel,
-    TunnelStream,
+    TunnelConfig, TunnelStream,
 };
 pub use value::{
     Array, ArrayDim, Date, FixedOffset, Inet, InetKind, Interval, Range, RangeBound, ShownValue,
