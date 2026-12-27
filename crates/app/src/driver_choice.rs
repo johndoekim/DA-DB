@@ -89,7 +89,7 @@ mod tests {
         ConnectionId, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
         SshAuthProfile, SshProfile,
     };
-    use dadb_core::{LoginMethod, NetworkDefaults, TlsMode};
+    use dadb_core::{HostForm, LoginMethod, NetworkDefaults, TlsMode};
 
     use super::*;
 
@@ -101,6 +101,7 @@ mod tests {
             user: "root",
             database: "",
             logins: LoginMethod::PASSWORD_ONLY,
+            host: HostForm::Address,
         }),
         backup: None,
     };

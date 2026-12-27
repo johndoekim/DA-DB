@@ -18,7 +18,7 @@ use rcgen::{
     KeyPair,
 };
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 async fn refused(config: &ConnectionConfig) -> ConnectError {
     match SqlServerDriver.connect(config).await {
@@ -67,26 +67,6 @@ async fn file_target_is_unsupported() {
         refused(&config).await,
         ConnectError::UnsupportedTarget
     ));
-}
-
-/// SSMS처럼 `호스트\인스턴스`로 적으면 어떻게 적어야 하는지 알린다.
-#[tokio::test]
-async fn named_instance_tells_to_use_port() {
-    let mut config = config_at(1433);
-    let Target::Network(target) = &mut config.target else {
-        unreachable!()
-    };
-    target.host = r"localhost\SQLEXPRESS".into();
-
-    let err = refused(&config).await;
-
-    let ConnectError::Unreachable(source) = err else {
-        panic!("{err:?}");
-    };
-    assert!(
-        source.to_string().contains("인스턴스 포트를 입력하세요"),
-        "{source}"
-    );
 }
 
 /// 다른 서버(MySQL의 인사)나 바로 끊는 서버에 붙으면 닿지 못한 것이다. 비밀번호를 보내기 전에 안다.
@@ -165,6 +145,9 @@ async fn basic_checks(tag: &str) {
     #[cfg(windows)]
     windows_account_is_refused(&config).await;
     read_only_is_applied(&config).await;
+    if tag == MAIN {
+        instance_is_found_through_browser(&config).await;
+    }
 }
 
 /// 서버에 알리는 이름. PC 이름은 알리지 않는다.
@@ -234,6 +217,42 @@ async fn windows_account_is_refused(config: &ConnectionConfig) {
             other => panic!("{tls:?}: 거절이어야 한다: {other:?}"),
         }
     }
+}
+
+/// `서버\인스턴스`로 적으면 SQL Server Browser가 알려 준 포트로 연결한다. 포트 칸의 값은 쓰지 않는다. Linux의 SQL Server에는
+/// Browser가 없어 답만 흉내 낸다.
+async fn instance_is_found_through_browser(config: &ConnectionConfig) {
+    let mut config = config.clone();
+    let port = std::mem::replace(&mut config.net().port, 1);
+    config.net().host = r"localhost\SALES".into();
+    let browser = UdpSocket::bind(("127.0.0.1", 1434)).await.expect(
+        "UDP 1434를 열어야 한다. 이 PC의 SQL Server Browser가 켜져 있으면 끄고 다시 돌린다",
+    );
+    let server = tokio::spawn(async move {
+        let mut question = [0; 64];
+        let (len, from) = browser
+            .recv_from(&mut question)
+            .await
+            .expect("물음을 받아야 한다");
+        assert_eq!(&question[..len], b"\x04SALES\x00");
+        let text = format!("ServerName;SRV;InstanceName;SALES;IsClustered;No;tcp;{port};;");
+        let mut answer = vec![5];
+        answer.extend(
+            u16::try_from(text.len())
+                .expect("짧은 답이다")
+                .to_le_bytes(),
+        );
+        answer.extend(text.as_bytes());
+        browser
+            .send_to(&answer, from)
+            .await
+            .expect("답을 보내야 한다");
+    });
+
+    let mut conn = connect(&config).await;
+
+    assert_eq!(scalar(conn.as_mut(), "SELECT 1").await, Value::Int(1));
+    server.await.expect("Browser가 끝까지 답해야 한다");
 }
 
 async fn read_only_is_applied(config: &ConnectionConfig) {

@@ -5186,7 +5186,7 @@ mod tests {
         SecretChanges, SecretKind, TlsKind,
     };
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, Driver, LoginMethod, NetworkDefaults,
+        AccessMode, ColumnKey, ConnectionConfig, Driver, HostForm, LoginMethod, NetworkDefaults,
         NetworkTarget, Nullability, Password, Route, Target, TargetForm, TlsMode,
         TransactionStatus, Transport,
     };
@@ -10883,6 +10883,7 @@ mod tests {
                 user: "",
                 database: "",
                 logins: LoginMethod::PASSWORD_ONLY,
+                host: HostForm::Address,
             })
         };
         for (id, expected) in [
@@ -11669,6 +11670,7 @@ mod tests {
                     user: "postgres",
                     database: "postgres",
                     logins: LoginMethod::PASSWORD_ONLY,
+                    host: HostForm::Address,
                 }),
             ),
             FakeDriver::with_form(
@@ -11679,6 +11681,7 @@ mod tests {
                     user: "root",
                     database: "",
                     logins: LoginMethod::PASSWORD_ONLY,
+                    host: HostForm::Address,
                 }),
             ),
             FakeDriver::with_form("fake-file", "가짜 파일", TargetForm::File),

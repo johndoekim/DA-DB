@@ -162,6 +162,21 @@ pub struct NetworkTarget {
     pub route: Route,
 }
 
+/// `서버\인스턴스`로 적은 이름을 나눈다(#181). 인스턴스가 없거나 비었으면 `None`이다. [`HostForm::AddressOrInstance`]인
+/// 드라이버의 호스트에만 쓴다.
+///
+/// [`HostForm::AddressOrInstance`]: crate::HostForm::AddressOrInstance
+#[must_use]
+pub fn split_instance(host: &str) -> (&str, Option<&str>) {
+    match host.split_once('\\') {
+        Some((server, instance)) => (
+            server.trim(),
+            Some(instance.trim()).filter(|instance| !instance.is_empty()),
+        ),
+        None => (host, None),
+    }
+}
+
 /// 서버에 로그인하는 방법.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LoginMethod {
@@ -215,8 +230,20 @@ pub struct FileTarget {
 mod tests {
     use super::{
         AccessMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password, Route,
-        Target, TargetKind, TlsMode,
+        Target, TargetKind, TlsMode, split_instance,
     };
+
+    #[test]
+    fn instance_is_split_from_the_server() {
+        for (host, expected) in [
+            ("db", ("db", None)),
+            (r"db\SALES", ("db", Some("SALES"))),
+            (r" db \ SALES ", ("db", Some("SALES"))),
+            (r"db\", ("db", None)),
+        ] {
+            assert_eq!(split_instance(host), expected, "{host}");
+        }
+    }
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {

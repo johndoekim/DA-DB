@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, CommitMode, Language, LoginMethod, NetworkDefaults, TargetForm, TlsMode,
+    AccessMode, CommitMode, HostForm, Language, LoginMethod, NetworkDefaults, TargetForm, TlsMode,
     with_language,
 };
 
@@ -18,6 +18,7 @@ fn network(port: u16) -> TargetForm {
         user: "",
         database: "",
         logins: LoginMethod::PASSWORD_ONLY,
+        host: HostForm::Address,
     })
 }
 

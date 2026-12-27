@@ -7,7 +7,9 @@ use dadb_config::{
     PasswordStorage, ProfileTarget, SecretChange, SecretKind, plan_import, read_dbeaver,
     write_dbeaver_fixture,
 };
-use dadb_core::{AccessMode, CommitMode, LoginMethod, NetworkDefaults, TargetForm, TlsMode};
+use dadb_core::{
+    AccessMode, CommitMode, HostForm, LoginMethod, NetworkDefaults, TargetForm, TlsMode,
+};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
@@ -54,6 +56,7 @@ fn drivers() -> Vec<FakeDriver> {
                 user: "root",
                 database: "",
                 logins: LoginMethod::PASSWORD_ONLY,
+                host: HostForm::Address,
             }),
         ),
         FakeDriver::with_form("sqlite", "SQLite", TargetForm::File),
@@ -66,6 +69,7 @@ fn pg_form() -> TargetForm {
         user: "postgres",
         database: "postgres",
         logins: LoginMethod::PASSWORD_ONLY,
+        host: HostForm::Address,
     })
 }
 

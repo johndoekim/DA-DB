@@ -24,9 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, LoginMethod,
-    NetworkDefaults, NetworkTarget, ProductVersion, SqlDialect, Target, TargetForm, Transport,
-    is_undoable_read,
+    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, HostForm,
+    LoginMethod, NetworkDefaults, NetworkTarget, ProductVersion, SqlDialect, Target, TargetForm,
+    Transport, is_undoable_read,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::config::SslMode;
@@ -73,6 +73,7 @@ impl Driver for PostgresDriver {
             user: "postgres",
             database: "postgres",
             logins: LoginMethod::PASSWORD_ONLY,
+            host: HostForm::Address,
         })
     }
 

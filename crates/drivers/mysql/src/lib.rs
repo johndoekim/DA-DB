@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, LoginMethod,
-    NetworkDefaults, QueryError, SqlDialect, Target, TargetForm, Value, tr,
+    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, HostForm,
+    LoginMethod, NetworkDefaults, QueryError, SqlDialect, Target, TargetForm, Value, tr,
 };
 
 pub use cancel::CANCEL_TIMEOUT;
@@ -81,6 +81,7 @@ impl Driver for MySqlDriver {
             user: "root",
             database: "",
             logins: LoginMethod::PASSWORD_ONLY,
+            host: HostForm::Address,
         })
     }
 
