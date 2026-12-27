@@ -20,6 +20,7 @@ mod error;
 mod handshake;
 mod outline;
 mod packet;
+mod status;
 mod stream;
 #[cfg(test)]
 mod test_support;

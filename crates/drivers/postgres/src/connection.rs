@@ -10,9 +10,9 @@ use dadb_core::{
     FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
     OriginName, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
     RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SchemaOutline,
-    SessionKey, SessionStop, SessionTools, SqlDialect, StopOutcome, TableShape, Text,
-    TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy, is_commit,
-    is_undoable_read, tr, tr_format,
+    SessionKey, SessionStop, SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome,
+    TableShape, Text, TransactionStatus, TransactionWatch, Transport, begins_implicitly,
+    client_copy, is_commit, is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -30,6 +30,7 @@ use crate::error::{Heard, query_error};
 use crate::outline;
 use crate::read_point::{Prelude, ReadPoint, prelude};
 use crate::ready::ReadyLog;
+use crate::status;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를
 /// 이만큼으로 막는다. 앱은 1,000행씩 부른다.
@@ -392,6 +393,14 @@ impl Connection for PgConnection {
 
     fn session_tools(&self) -> SessionTools {
         SessionTools::CancelAndEnd
+    }
+
+    fn status_graphs(&self) -> Vec<StatusGraph> {
+        status::graphs()
+    }
+
+    async fn status_sample(&mut self) -> Result<StatusSample, QueryError> {
+        status::sample(&self.client, &self.cancel, self.server).await
     }
 
     async fn activity(&mut self) -> Result<Activity, QueryError> {

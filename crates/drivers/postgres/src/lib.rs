@@ -14,6 +14,7 @@ mod error;
 mod outline;
 mod read_point;
 mod ready;
+mod status;
 mod tls;
 mod unnamed;
 
