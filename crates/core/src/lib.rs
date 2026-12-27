@@ -4,6 +4,7 @@
 
 #![warn(missing_docs)]
 
+mod activity;
 mod backup;
 mod catalog;
 mod comment;
@@ -40,6 +41,10 @@ mod transaction;
 mod tunnel;
 mod value;
 
+pub use activity::{
+    Activity, HiddenSessions, LockView, LockWait, ServerSession, SessionFilter, SessionKey,
+    SessionState, SessionStop, SessionTools, StopOutcome,
+};
 pub use backup::{
     BACKUP_FILE, BackupCaution, BackupContent, BackupFormat, BackupOption, BackupScope,
     BackupTools, BackupUnit, ProductVersion, ToolCommand, ToolEndpoint, ToolFit, ToolInput,

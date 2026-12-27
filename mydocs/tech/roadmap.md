@@ -166,7 +166,7 @@ last_verified: 2026-12-24
 - [#172](https://github.com/johndoekim/DA-DB/issues/172) 화면에서 테이블 만들기와 고치기(끝)
 - [#173](https://github.com/johndoekim/DA-DB/issues/173) ER 다이어그램 보기(끝)
 - [#174](https://github.com/johndoekim/DA-DB/issues/174) DB 구조 비교(끝)
-- [#175](https://github.com/johndoekim/DA-DB/issues/175) 세션과 락 관리
+- [#175](https://github.com/johndoekim/DA-DB/issues/175) 세션과 락 관리(끝)
 - [#176](https://github.com/johndoekim/DA-DB/issues/176) 서버 상태 대시보드
 - [#177](https://github.com/johndoekim/DA-DB/issues/177) 테이블 유지보수 메뉴
 - [#178](https://github.com/johndoekim/DA-DB/issues/178) SQL 템플릿

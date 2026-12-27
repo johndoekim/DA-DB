@@ -75,6 +75,7 @@ mod scroll_probe;
 mod server_names;
 mod server_search;
 mod session;
+mod sessions_view;
 mod settings;
 mod settings_dialog;
 mod single_line;

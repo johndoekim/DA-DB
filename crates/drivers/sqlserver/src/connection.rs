@@ -10,16 +10,18 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    AccessMode, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
-    CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, DescribedStatement,
-    Execution, FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo,
-    ObjectScope, OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SchemaOutline, SqlDialect,
+    AccessMode, Activity, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin,
+    CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget,
+    DescribedStatement, Execution, FoundName, GroupParent, MessageLog, NameQuery, NameScope,
+    ObjectGroup, ObjectInfo, ObjectScope, OriginName, OtherDatabases, PlanMode, QueryError,
+    ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
+    SchemaMap, SchemaOutline, SessionKey, SessionStop, SessionTools, SqlDialect, StopOutcome,
     TableShape, TransactionStatus, TransactionWatch, Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
 
+use crate::activity;
 use crate::cancel::{Link, SqlServerCancelHandle};
 use crate::catalog;
 use crate::cursor::{ReadError, push_utf16};
@@ -643,6 +645,22 @@ impl Connection for SqlServerConnection {
 
     async fn databases(&mut self) -> Result<Vec<DatabaseInfo>, QueryError> {
         catalog::databases(self).await
+    }
+
+    fn session_tools(&self) -> SessionTools {
+        SessionTools::End
+    }
+
+    async fn activity(&mut self) -> Result<Activity, QueryError> {
+        activity::activity(self).await
+    }
+
+    async fn stop_session(
+        &mut self,
+        key: &SessionKey,
+        stop: SessionStop,
+    ) -> Result<StopOutcome, QueryError> {
+        activity::stop(self, key, stop).await
     }
 
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {

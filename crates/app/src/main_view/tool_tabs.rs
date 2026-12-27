@@ -1,10 +1,10 @@
-//! 도구 탭(#173, #174): ER 다이어그램처럼 SQL을 편집하지 않는 화면. 편집 탭들의 오른쪽에 종류마다 하나씩 연 순서로 둔다. 작업
+//! 도구 탭(#173, #174, #175): ER 다이어그램처럼 SQL을 편집하지 않는 화면. 편집 탭들의 오른쪽에 종류마다 하나씩 연 순서로 둔다. 작업
 //! 공간의 탭이 아니라서 파일에 남지 않는다.
 //!
 //! 도구가 보이는 동안 작업 영역은 에디터와 결과 대신 그 도구다. 에디터에 하는 동작(실행, 저장, 커밋 등)은 받지 않는다. 보이지
 //! 않는 글을 실행하거나 커밋하게 되기 때문이다. 다른 편집 탭이 앞으로 나오면 저절로 물러난다.
 
-use dadb_core::tr;
+use dadb_core::{SessionTools, tr};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, Focusable as _,
     InteractiveElement as _, Subscription, Window,
@@ -14,6 +14,7 @@ use super::MainView;
 use crate::compare_view::{CompareEvent, ComparePlace, CompareRequest, CompareView};
 use crate::diagram_view::{DiagramEvent, DiagramRequest, DiagramView};
 use crate::live::LiveKey;
+use crate::sessions_view::{SessionsEvent, SessionsPlace, SessionsView, Visibility};
 use crate::sql_tab::TabKey;
 use crate::sql_workspace::window_title;
 use crate::value_panel::{PanelTab, ValuePanelState};
@@ -24,6 +25,7 @@ use crate::view_reuse::reuse_unchanged;
 pub(super) enum ToolKind {
     Diagram,
     Compare,
+    Sessions,
 }
 
 impl ToolKind {
@@ -32,6 +34,7 @@ impl ToolKind {
         match self {
             Self::Diagram => "diagram-close",
             Self::Compare => "compare-close",
+            Self::Sessions => "sessions-close",
         }
     }
 
@@ -40,6 +43,7 @@ impl ToolKind {
         match self {
             Self::Diagram => tr!("다이어그램 닫기", "Close the diagram"),
             Self::Compare => tr!("구조 비교 닫기", "Close the comparison"),
+            Self::Sessions => tr!("세션과 락 닫기", "Close sessions and locks"),
         }
     }
 }
@@ -49,6 +53,7 @@ impl ToolKind {
 pub(super) enum ToolView {
     Diagram(Entity<DiagramView>),
     Compare(Entity<CompareView>),
+    Sessions(Entity<SessionsView>),
 }
 
 impl ToolView {
@@ -56,6 +61,7 @@ impl ToolView {
         match self {
             Self::Diagram(_) => ToolKind::Diagram,
             Self::Compare(_) => ToolKind::Compare,
+            Self::Sessions(_) => ToolKind::Sessions,
         }
     }
 
@@ -64,6 +70,7 @@ impl ToolView {
         match self {
             Self::Diagram(view) => view.read(cx).label(),
             Self::Compare(view) => view.read(cx).label(),
+            Self::Sessions(view) => view.read(cx).label(),
         }
     }
 
@@ -72,6 +79,7 @@ impl ToolView {
         match self {
             Self::Diagram(view) => vec![view.read(cx).live()],
             Self::Compare(view) => view.read(cx).lives(),
+            Self::Sessions(view) => vec![view.read(cx).live()],
         }
     }
 
@@ -79,6 +87,7 @@ impl ToolView {
         let focus = match self {
             Self::Diagram(view) => view.focus_handle(cx),
             Self::Compare(view) => view.focus_handle(cx),
+            Self::Sessions(view) => view.focus_handle(cx),
         };
         focus.focus(window, cx);
     }
@@ -88,6 +97,7 @@ impl ToolView {
         match self {
             Self::Diagram(view) => view.update(cx, DiagramView::withdraw),
             Self::Compare(view) => view.update(cx, CompareView::withdraw),
+            Self::Sessions(view) => view.update(cx, SessionsView::withdraw),
         }
     }
 
@@ -95,6 +105,7 @@ impl ToolView {
         match self {
             Self::Diagram(view) => reuse_unchanged(view, window),
             Self::Compare(view) => reuse_unchanged(view, window),
+            Self::Sessions(view) => reuse_unchanged(view, window),
         }
     }
 }
@@ -241,6 +252,70 @@ impl MainView {
         }
     }
 
+    /// 서버의 세션과 락을 연다(#175). 이미 열려 있으면 그 탭에 보인다.
+    pub(super) fn open_sessions(
+        &mut self,
+        live: LiveKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(place) = self.sessions_place(live, cx) else {
+            return;
+        };
+        if let Some(ToolView::Sessions(view)) = self.tools.get(ToolKind::Sessions) {
+            view.clone()
+                .update(cx, |view, cx| view.open(place, window, cx));
+        } else {
+            let view = cx.new(|cx| SessionsView::new(place, window, cx));
+            let events = vec![
+                cx.subscribe_in(&view, window, |main, _, event, window, cx| match event {
+                    SessionsEvent::Changed => {
+                        main.retitle(window, cx);
+                        cx.notify();
+                    }
+                }),
+                // 연결을 끊거나 다시 맺으면 물을 곳이 달라진다.
+                cx.observe_in(&self.panel, window, |main, _, window, cx| {
+                    if let Some(ToolView::Sessions(view)) = main.tools.get(ToolKind::Sessions) {
+                        let view = view.clone();
+                        let place = main.sessions_place(view.read(cx).live(), cx);
+                        view.update(cx, |view, cx| view.set_place(place, window, cx));
+                    }
+                }),
+            ];
+            self.tools.add(ToolView::Sessions(view), events);
+        }
+        self.show_tool(ToolKind::Sessions, window, cx);
+    }
+
+    /// `live`가 연결되어 있고 볼 세션이 있으면 그 연결.
+    fn sessions_place(&self, live: LiveKey, cx: &App) -> Option<SessionsPlace> {
+        let live = self.lives.iter().find(|found| found.key == live)?;
+        let (session, catalog) = (live.session.as_ref()?, live.catalog.clone()?);
+        let tools = catalog.read(cx).session_tools();
+        (tools != SessionTools::None).then(|| SessionsPlace {
+            live: live.key,
+            connection: live.shown_name(),
+            tag: live.label.tag,
+            access: session.access(),
+            tools,
+            catalog,
+        })
+    }
+
+    /// 세션 화면에 지금 보이는지 알린다. 보이지 않는 동안에는 서버에 묻지 않는다.
+    fn sync_sessions(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ToolView::Sessions(view)) = self.tools.get(ToolKind::Sessions) else {
+            return;
+        };
+        let visibility = match self.shown_tool(cx).map(ToolView::kind) {
+            Some(ToolKind::Sessions) => Visibility::Shown,
+            _ => Visibility::Hidden,
+        };
+        view.clone()
+            .update(cx, |view, cx| view.set_visibility(visibility, window, cx));
+    }
+
     /// 도구 탭을 앞으로 낸다. 열려 있지 않으면 아무것도 하지 않는다.
     pub(super) fn show_tool(
         &mut self,
@@ -304,7 +379,7 @@ impl MainView {
     pub(super) fn shown_diagram(&self, cx: &App) -> Option<&Entity<DiagramView>> {
         match self.shown_tool(cx)? {
             ToolView::Diagram(view) => Some(view),
-            ToolView::Compare(_) => None,
+            ToolView::Compare(_) | ToolView::Sessions(_) => None,
         }
     }
 
@@ -313,7 +388,16 @@ impl MainView {
     pub(super) fn shown_compare(&self, cx: &App) -> Option<&Entity<CompareView>> {
         match self.shown_tool(cx)? {
             ToolView::Compare(view) => Some(view),
-            ToolView::Diagram(_) => None,
+            ToolView::Diagram(_) | ToolView::Sessions(_) => None,
+        }
+    }
+
+    /// 보이는 세션과 락.
+    #[cfg(test)]
+    pub(super) fn shown_sessions(&self, cx: &App) -> Option<&Entity<SessionsView>> {
+        match self.shown_tool(cx)? {
+            ToolView::Sessions(view) => Some(view),
+            ToolView::Diagram(_) | ToolView::Compare(_) => None,
         }
     }
 
@@ -361,6 +445,7 @@ impl MainView {
             window.set_window_title(&title);
             self.title = title;
         }
+        self.sync_sessions(window, cx);
     }
 
     /// 다음이나 앞 탭으로 간다. 도구 탭들은 마지막 편집 탭의 다음이다. 도구가 없으면 `false`를 돌려주고 아무것도 하지 않는다.

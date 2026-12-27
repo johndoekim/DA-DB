@@ -13,12 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
-    EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation, NameQuery,
-    NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError,
-    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap, SchemaOutline, SqlDialect,
-    TableDesign, Tunnel, Value, ValueSearch, columns_probe_sql, edit_relation, edit_target,
-    linked_relation, relation_links, row_keys, tr,
+    Activity, ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl,
+    DdlTarget, EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation,
+    NameQuery, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases,
+    QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap, SchemaOutline,
+    SessionKey, SessionStop, SessionTools, SqlDialect, StopOutcome, TableDesign, Tunnel, Value,
+    ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation, relation_links,
+    row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -105,6 +106,10 @@ pub enum LoadTarget {
         schema: Arc<str>,
         relation: Option<Arc<str>>,
     },
+    /// 서버의 세션과 락(#175).
+    Activity,
+    /// 다른 세션의 쿼리를 취소하거나 세션을 끊는다(#175).
+    StopSession { key: SessionKey, stop: SessionStop },
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns {
         schema: Arc<str>,
@@ -196,6 +201,10 @@ pub enum Loaded {
     SchemaMap(Box<SchemaMap>),
     /// 스키마나 관계 하나의 구조 전체(#174).
     SchemaOutline(Box<SchemaOutline>),
+    /// 서버의 세션과 락(#175).
+    Activity(Box<Activity>),
+    /// 다른 세션을 멈추라고 한 결과(#175).
+    Stopped(StopOutcome),
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns(Arc<[ColumnInfo]>),
 }
@@ -229,6 +238,8 @@ pub struct CatalogSession {
     groups: GroupTable,
     /// 서버에 다른 DB가 있을 수 있는지. 묶음과 함께 읽었다.
     other_databases: OtherDatabases,
+    /// 서버의 다른 세션에 할 수 있는 일. 묶음과 함께 읽었다.
+    session_tools: SessionTools,
     /// 명령 채널을 열어 두는 유일한 송신자. [`CatalogHandle`]은 약한 송신자만 든다.
     _commands: UnboundedSender<Command>,
 }
@@ -246,6 +257,11 @@ impl CatalogSession {
     /// 서버에 이 연결로 보이지 않는 다른 DB가 있을 수 있는지(#161).
     pub fn other_databases(&self) -> OtherDatabases {
         self.other_databases
+    }
+
+    /// 서버의 다른 세션에 할 수 있는 일(#175).
+    pub fn session_tools(&self) -> SessionTools {
+        self.session_tools
     }
 }
 
@@ -291,6 +307,7 @@ pub(crate) fn start(
     let groups = GroupTable::read(|parent| connection.object_groups(parent))
         .with_scopes(|group| connection.name_scope(group));
     let other_databases = connection.other_databases();
+    let session_tools = connection.session_tools();
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -309,6 +326,7 @@ pub(crate) fn start(
         },
         groups,
         other_databases,
+        session_tools,
         _commands: commands,
     };
     (session, events)
@@ -485,6 +503,14 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
                 .await?;
             Ok(Loaded::SchemaOutline(Box::new(outline)))
         }
+        LoadTarget::Activity => {
+            let activity = connection.activity().await?;
+            Ok(Loaded::Activity(Box::new(activity)))
+        }
+        LoadTarget::StopSession { key, stop } => connection
+            .stop_session(key, *stop)
+            .await
+            .map(Loaded::Stopped),
         LoadTarget::TableDesign { schema, relation } => {
             let design = read_design(connection, (schema, relation)).await?;
             Ok(Loaded::TableDesign(design.map(Box::new)))

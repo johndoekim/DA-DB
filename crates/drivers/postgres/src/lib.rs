@@ -2,6 +2,7 @@
 //!
 //! 연결마다 소켓을 맡는 작업을 tokio에 띄우므로 tokio 런타임 안에서 불러야 한다.
 
+mod activity;
 mod backup;
 mod cancel;
 mod catalog;

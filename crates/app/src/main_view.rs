@@ -779,6 +779,7 @@ impl MainView {
             PanelEvent::DesignTable(request) => self.ask_table(request, window, cx),
             PanelEvent::Diagram(request) => self.open_diagram(request, window, cx),
             PanelEvent::Compare(request) => self.open_compare(request, window, cx),
+            PanelEvent::Sessions(key) => self.open_sessions(*key, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), None, window, cx),
             PanelEvent::FindData { live, start } => {
@@ -5235,6 +5236,7 @@ mod tests {
     mod server_messages;
     mod server_search;
     mod server_sort;
+    mod sessions;
     mod settings;
     mod several_results;
     mod skim;

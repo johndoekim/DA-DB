@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::activity::{Activity, SessionKey, SessionStop, SessionTools, StopOutcome};
 use crate::backup::{BackupTools, ProductVersion};
 use crate::catalog::{
     ColumnMeta, Ddl, DdlTarget, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
@@ -388,6 +389,38 @@ pub trait Connection: Send {
         schema: &str,
         relation: Option<&str>,
     ) -> Result<SchemaOutline, QueryError>;
+
+    /// 이 연결로 서버의 다른 세션에 할 수 있는 일(#175). 연결을 맺은 뒤 바뀌지 않는다. 기본값은 없음이고, 그러면 화면은 세션 메뉴를
+    /// 보이지 않고 [`Connection::activity`]와 [`Connection::stop_session`]을 부르지 않는다.
+    fn session_tools(&self) -> SessionTools {
+        SessionTools::None
+    }
+
+    /// 지금 서버의 세션과 막고 막힌 락(#175). 볼 권한이 모자라면 볼 수 있는 것만 담고 그렇다고 적는다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn activity(&mut self) -> Result<Activity, QueryError> {
+        Ok(Activity::default())
+    }
+
+    /// 다른 세션의 쿼리를 취소하거나 세션을 끊는다(#175). 번호와 연결한 때가 모두 `key`와 같을 때만 한다.
+    ///
+    /// 서버에 알리고 돌아온다. 되돌릴 일이 많은 세션은 그 뒤에도 한동안 남는다. [`Connection::session_tools`]가
+    /// [`SessionTools::End`]면 [`SessionStop::Cancel`]을 부르지 않는다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다. 권한이 없으면 서버의 에러다.
+    async fn stop_session(
+        &mut self,
+        key: &SessionKey,
+        stop: SessionStop,
+    ) -> Result<StopOutcome, QueryError> {
+        let _ = (key, stop);
+        Ok(StopOutcome::Gone)
+    }
 
     /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은
     /// `None`이다. 이름이 아닌 출처([`ColumnOrigin::Numbered`], [`ColumnOrigin::Described`])를 주는 드라이버가 구현한다. 기본

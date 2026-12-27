@@ -11,15 +11,17 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome, CommitMode,
-    Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MessageLog, NameQuery,
-    NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, ProductVersion, QueryError,
-    ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SchemaMap, SchemaOutline, ServerError, ServerMessage, SqlDialect, TableShape,
-    TransactionStatus, TransactionWatch, Transport, Value, is_read_only_sql, tr,
+    Activity, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
+    CommitMode, Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MessageLog,
+    NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, ProductVersion,
+    QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream,
+    SchemaInfo, SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop,
+    SessionTools, SqlDialect, StopOutcome, TableShape, TransactionStatus, TransactionWatch,
+    Transport, Value, is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
+use crate::activity::{self, LockTables};
 use crate::cancel::MySqlCancelHandle;
 use crate::catalog::{self, IndexExpressions};
 use crate::columns::{ColumnDef, column_def, lenenc_int, split_row};
@@ -71,6 +73,8 @@ pub(crate) struct MySqlConnection {
     index_expressions: IndexExpressions,
     /// 구조를 읽을 때 서버가 알려 주는 것(#174).
     outline: Offered,
+    /// 락 대기를 읽는 곳(#175).
+    lock_tables: LockTables,
     /// `EXPLAIN FORMAT=TREE`가 있는 서버인지(MySQL 8.0.18부터).
     plan_trees: bool,
     capabilities: CapabilityFlags,
@@ -107,6 +111,7 @@ impl MySqlConnection {
             flavor: established.flavor,
             index_expressions: IndexExpressions::of(established.flavor, established.version),
             outline: Offered::of(established.flavor, established.version),
+            lock_tables: LockTables::of(established.flavor, established.version),
             plan_trees: established.version >= (8, 0, 18),
             capabilities: established.capabilities,
             transport: established.transport,
@@ -535,6 +540,23 @@ impl Connection for MySqlConnection {
 
     async fn schemas(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::schemas(self).await
+    }
+
+    fn session_tools(&self) -> SessionTools {
+        SessionTools::CancelAndEnd
+    }
+
+    async fn activity(&mut self) -> Result<Activity, QueryError> {
+        let tables = self.lock_tables;
+        activity::activity(self, tables).await
+    }
+
+    async fn stop_session(
+        &mut self,
+        key: &SessionKey,
+        stop: SessionStop,
+    ) -> Result<StopOutcome, QueryError> {
+        activity::stop(self, key, stop).await
     }
 
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {
