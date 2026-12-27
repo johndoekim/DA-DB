@@ -76,6 +76,7 @@ pub trait Connection: Send {
     async fn ddl(&mut self, target: DdlTarget<'_>) -> Result<Ddl, QueryError>;             // DDL 보기(#69)
     async fn table_shape(&mut self, schema: &str, table: &str) -> Result<Option<TableShape>, QueryError>;  // 구조 바꾸기가 다시 적을 열(#172)
     async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError>;  // 스키마의 테이블, 열, 외래 키 전체(#173)
+    async fn schema_outline(&mut self, schema: &str, relation: Option<&str>) -> Result<SchemaOutline, QueryError>;  // 견줄 구조(#174)
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
     async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
@@ -874,8 +875,26 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **core `diagram`**(순수): 보일 테이블을 고르고(`DiagramScope`, `ShownColumns`) 상자의 크기와 자리, 선이 지나는 점을 정한다. 가리켜지는 테이블이 왼쪽이다. 같은 구조면 늘 같은 배치다. 글자의 너비는 글꼴을 모른 채 어림한다. SVG도 여기서 쓴다. 화면과 파일이 같은 자리와 선을 쓴다.
 - **app `diagram_view`**: 구조는 한 번만 묻고, 보일 테이블이나 열을 바꾸면 받아 둔 것으로 다시 배치한다. 배치는 백그라운드에서 한다. `paint`가 테이블마다 요소를 만들지 않고 화면에 드는 상자, 선, 글만 직접 그린다. 배율이 50%보다 작으면 열을 그리지 않는다. 배율은 정해진 단계만 있다. 글자 크기마다 글자 그림을 메모리에 두기 때문이다.
 - **화면 읽기**: 직접 그린 글은 읽을 수 없어, 화면 읽기가 켜진 동안에만 테이블마다 이름과 이어진 수를 담은 보이지 않는 상자를 겹친다. 화면 시험도 이것으로 테이블을 찾는다.
-- **탭**(`main_view/diagram.rs`): 편집 탭들의 오른쪽에 하나만 두고 파일에 남기지 않는다. 보이는 동안 실행, 저장, 커밋 같은 에디터의 동작을 받지 않는다(`with_editor_actions`). 에디터의 동작을 더할 때는 여기에 넣는다. 다른 편집 탭이 앞으로 나오면 물러난다.
+- **탭**: 도구 탭에 보인다([도구 탭](#도구-탭)).
 - **연결을 끊으면** 그림은 남고, 새로고침과 테이블 열기만 꺼진다. 불러오는 중에 닫으면 서버에 취소를 보낸다.
+
+## 구조 비교
+
+트리의 스키마, 테이블, 뷰 메뉴에 있는 `구조 비교…`가 두 스키마나 두 관계의 다른 곳을 보인다(#174). 검토한 안은 [Task #174 수행계획서](../plans/task_174.md) 3절에 있다.
+
+- **드라이버 `schema_outline`**: 스키마의 관계, 열, 제약, 인덱스, 뷰의 본문을 한꺼번에 읽는다. 조회 수는 테이블 수와 상관없다(SQLite는 테이블마다 읽되 저장된 `CREATE` 글은 한 번만 읽는다). 제약과 인덱스는 이름을 뺀 SQL 글로 담는다. 자기 스키마의 이름은 글에서 뺀다(core `without_home`). PostgreSQL은 `search_path`를 비운 트랜잭션에서 읽어 모든 이름에 스키마가 붙게 한 뒤 뺀다.
+- **읽지 못한 것**: 정의를 볼 권한이 없는 것은 `unread`에 이름을 담는다. 뷰는 본문이 `None`이다. 비교는 이것을 같다고 하지 않고 "비교하지 못함"으로 보인다.
+- **core `compare`**(순수): 관계와 열은 이름으로 짝짓는다. 똑같은 이름이 먼저이고 남은 것은 대소문자만 다른 것끼리다. 제약과 인덱스는 이름과 정의가 같은 것, 이름이 같은 것, 정의가 같은 것, 같은 열의 외래 키와 기본 키의 차례로 짝짓는다. 이름만 다른 제약과 인덱스는 화면이 처음에 숨긴다. 값은 화면 언어와 상관없는 SQL 표기라 언어를 바꿔도 다시 견주지 않는다.
+- **app `compare_view`**: 두 쪽의 구조를 저마다의 트리 연결에 묻고 백그라운드에서 견준다. 구조는 버리고 다른 곳만 남긴다. 연결을 끊어도 결과는 남는다. 비교는 단추를 눌러야 시작한다. 운영 DB의 카탈로그를 읽는 일이라 메뉴를 고른 것만으로 시작하지 않는다.
+- **시험**: 드라이버의 `tests/schema_outline.rs`가 실제 서버에서 같은 문장으로 만든 두 스키마가 같은지, 속성을 하나씩 바꾸면 그 줄만 달라지는지 본다. 속성을 더 읽게 하거나 조회문을 고쳤으면 사례를 더하고 꼭 돌린다. 여기 없는 속성은 달라도 같다고 나올 수 있다.
+
+## 도구 탭
+
+다이어그램과 구조 비교는 편집 탭들의 오른쪽에 있는 도구 탭에 보인다(`main_view/tool_tabs.rs`).
+
+- 종류(`ToolKind`)마다 탭 하나다. 다시 열면 그 탭의 내용이 바뀐다. 파일에 남기지 않는다.
+- 보이는 동안 실행, 저장, 커밋 같은 에디터의 동작을 받지 않는다(`with_editor_actions`). 에디터의 동작을 더할 때는 여기에 넣는다. 편집 탭이 앞으로 나오면 물러난다.
+- 도구를 더하려면 `ToolKind`와 `ToolView`에 갈래를 더하고, 화면이 탭 이름(`label`), 쓰는 연결(`lives`), 조회 거두기(`withdraw`)를 준다.
 
 ## 실행 계획
 

@@ -448,6 +448,8 @@ pub struct FakeState {
     /// 켜면 메타데이터 조회가 [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다. 부른 것은
     /// 바로 남긴다.
     pub hold_catalog_calls: AtomicBool,
+    /// 이 조회(`catalog_calls`와 같은 이름)만 [`FakeState::release_catalog_calls`]를 받을 때까지 답하지 않는다.
+    pub held_catalog_calls: Mutex<Vec<String>>,
     /// 이 조회(`catalog_calls`와 같은 이름)는 서버 에러로 실패한다. 연결은 그대로다(그 자리만 실패).
     pub fail_catalog_calls: Mutex<Vec<String>>,
     /// 이 조회는 취소할 때까지 끝나지 않는다.
@@ -809,7 +811,17 @@ impl FakeConnection {
         if self.state.lose_catalog.load(Ordering::SeqCst) {
             return Err(QueryError::ConnectionLost("fake catalog lost".into()));
         }
-        wait_while_held(&self.state.hold_catalog_calls, &self.state.catalog_release).await;
+        wait_while_held(
+            || {
+                let held = self.state.held_catalog_calls.lock();
+                self.state.hold_catalog_calls.load(Ordering::SeqCst)
+                    || held
+                        .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+                        .contains(&call)
+            },
+            &self.state.catalog_release,
+        )
+        .await;
         let fails = self
             .state
             .fail_catalog_calls
@@ -1663,6 +1675,10 @@ impl FakeState {
     /// 붙잡은 메타데이터 조회를 모두 풀고 붙잡기를 끈다.
     pub fn release_catalog_calls(&self) {
         self.hold_catalog_calls.store(false, Ordering::SeqCst);
+        self.held_catalog_calls
+            .lock()
+            .expect("가짜 드라이버 기록을 잡은 쪽이 패닉하지 않는다")
+            .clear();
         self.catalog_release.notify_waiters();
     }
 
@@ -1673,13 +1689,13 @@ impl FakeState {
     }
 }
 
-/// `held`가 켜져 있는 동안 `released` 알림을 기다린다. 알림을 받을 준비를 먼저 하고 깃발을 봐서, 그 사이에
+/// `held`가 참인 동안 `released` 알림을 기다린다. 알림을 받을 준비를 먼저 하고 깃발을 봐서, 그 사이에
 /// 풀어도 놓치지 않는다.
-async fn wait_while_held(held: &AtomicBool, released: &Notify) {
+async fn wait_while_held(held: impl Fn() -> bool, released: &Notify) {
     loop {
         let mut notified = std::pin::pin!(released.notified());
         notified.as_mut().enable();
-        if !held.load(Ordering::SeqCst) {
+        if !held() {
             return;
         }
         notified.await;
@@ -1709,7 +1725,11 @@ impl CancelHandle for FakeCancel {
             &self.state.cancels
         };
         counter.fetch_add(1, Ordering::SeqCst);
-        wait_while_held(&self.state.hold_cancels, &self.state.cancel_release).await;
+        wait_while_held(
+            || self.state.hold_cancels.load(Ordering::SeqCst),
+            &self.state.cancel_release,
+        )
+        .await;
         let delay = *self
             .state
             .cancel_delay

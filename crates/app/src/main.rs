@@ -13,6 +13,7 @@ mod cell_edit;
 mod cell_range;
 mod choice;
 mod column_layout;
+mod compare_view;
 mod completion;
 mod completion_items;
 mod confirm_dialog;

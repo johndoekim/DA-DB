@@ -16,9 +16,9 @@ use dadb_core::{
     ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl, DdlTarget,
     EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation, NameQuery,
     NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, QueryError,
-    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap, SqlDialect, TableDesign,
-    Tunnel, Value, ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation,
-    relation_links, row_keys, tr,
+    RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap, SchemaOutline, SqlDialect,
+    TableDesign, Tunnel, Value, ValueSearch, columns_probe_sql, edit_relation, edit_target,
+    linked_relation, relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -100,6 +100,11 @@ pub enum LoadTarget {
     },
     /// 스키마의 테이블과 외래 키 전체(ER 다이어그램, #173).
     SchemaMap { schema: Arc<str> },
+    /// 스키마나 관계 하나의 구조 전체(구조 비교, #174).
+    SchemaOutline {
+        schema: Arc<str>,
+        relation: Option<Arc<str>>,
+    },
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns {
         schema: Arc<str>,
@@ -189,6 +194,8 @@ pub enum Loaded {
     TableDesign(Option<Box<TableDesign>>),
     /// 스키마의 테이블과 외래 키 전체(#173).
     SchemaMap(Box<SchemaMap>),
+    /// 스키마나 관계 하나의 구조 전체(#174).
+    SchemaOutline(Box<SchemaOutline>),
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
     ReadColumns(Arc<[ColumnInfo]>),
 }
@@ -428,19 +435,8 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             relation,
             groups,
         } => {
-            let details = connection.relation_details(schema, relation).await?;
-            let mut objects = Vec::with_capacity(groups.len());
-            // 관계가 없으면 묶음을 읽지 않는다.
-            if details.is_some() {
-                for group in *groups {
-                    let scope = ObjectScope::Relation { schema, relation };
-                    objects.push((*group, connection.objects(scope, *group).await?));
-                }
-            }
-            Ok(Loaded::Details(Box::new(DetailsLoaded {
-                details,
-                objects,
-            })))
+            let details = fetch_details(connection, (schema, relation), groups).await?;
+            Ok(Loaded::Details(Box::new(details)))
         }
         LoadTarget::EditTarget {
             statement,
@@ -483,6 +479,12 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             let map = connection.schema_map(schema).await?;
             Ok(Loaded::SchemaMap(Box::new(map)))
         }
+        LoadTarget::SchemaOutline { schema, relation } => {
+            let outline = connection
+                .schema_outline(schema, relation.as_deref())
+                .await?;
+            Ok(Loaded::SchemaOutline(Box::new(outline)))
+        }
         LoadTarget::TableDesign { schema, relation } => {
             let design = read_design(connection, (schema, relation)).await?;
             Ok(Loaded::TableDesign(design.map(Box::new)))
@@ -495,6 +497,24 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
             .await
             .map(Loaded::ReadColumns),
     }
+}
+
+/// 관계의 정보와 그 묶음들을 읽는다.
+async fn fetch_details(
+    connection: &mut dyn Connection,
+    (schema, relation): (&str, &str),
+    groups: &[ObjectGroup],
+) -> Result<DetailsLoaded, QueryError> {
+    let details = connection.relation_details(schema, relation).await?;
+    let mut objects = Vec::with_capacity(groups.len());
+    // 관계가 없으면 묶음을 읽지 않는다.
+    if details.is_some() {
+        for group in groups {
+            let scope = ObjectScope::Relation { schema, relation };
+            objects.push((*group, connection.objects(scope, *group).await?));
+        }
+    }
+    Ok(DetailsLoaded { details, objects })
 }
 
 /// 화면에서 고칠 테이블의 지금 구조를 읽는다(#172). 테이블이 아니거나 없으면 `None`이다.
