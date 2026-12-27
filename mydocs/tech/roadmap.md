@@ -173,7 +173,7 @@ last_verified: 2026-12-24
 - [#178](https://github.com/johndoekim/DA-DB/issues/178) SQL 템플릿(끝)
 - [#179](https://github.com/johndoekim/DA-DB/issues/179) 작업 저장과 다시 실행(끝)
 - [#180](https://github.com/johndoekim/DA-DB/issues/180) AI 도우미
-- [#181](https://github.com/johndoekim/DA-DB/issues/181) SQL Server Windows 인증과 Active Directory
+- [#181](https://github.com/johndoekim/DA-DB/issues/181) SQL Server Windows 인증과 Active Directory(끝. Entra ID는 넣지 않음)
 - [#182](https://github.com/johndoekim/DA-DB/issues/182) TLS 클라이언트 인증서
 - [#183](https://github.com/johndoekim/DA-DB/issues/183) SSH 에이전트와 점프 서버
 - [#184](https://github.com/johndoekim/DA-DB/issues/184) SOCKS 프록시

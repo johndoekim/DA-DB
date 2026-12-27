@@ -4,7 +4,7 @@ use dadb_config::{
     ConnectionFolder, ConnectionId, ConnectionList, ConnectionProfile, ConnectionTag, FolderId,
     NetworkProfile, PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile,
 };
-use dadb_core::{AccessMode, CommitMode, Password, TlsMode};
+use dadb_core::{AccessMode, CommitMode, LoginMethod, Password, TlsMode};
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
 
 use super::{Fixture, Probes, exists, open_with, profiles, settle, shown, wait_ready, wait_saved};
@@ -22,6 +22,7 @@ fn production(id: u64) -> ConnectionProfile {
         target: ProfileTarget::Network(NetworkProfile {
             host: "db.internal".into(),
             port: 5433,
+            login: LoginMethod::Password,
             user: "ops".into(),
             database: "sales".into(),
             password: PasswordStorage::Keychain,
@@ -49,6 +50,7 @@ fn asking(id: u64) -> ConnectionProfile {
         target: ProfileTarget::Network(NetworkProfile {
             host: "localhost".into(),
             port: 5432,
+            login: LoginMethod::Password,
             user: "postgres".into(),
             database: "postgres".into(),
             password: PasswordStorage::Ask,

@@ -5256,6 +5256,7 @@ mod tests {
     mod layout;
     mod linked;
     mod log_events;
+    mod login;
     mod maintenance;
     mod make_sql;
     mod messages;
@@ -5626,6 +5627,7 @@ mod tests {
                 target: ProfileTarget::Network(NetworkProfile {
                     host: "localhost".into(),
                     port: 5432,
+                    login: LoginMethod::Password,
                     user: "postgres".into(),
                     database: "postgres".into(),
                     password: PasswordStorage::Keychain,
@@ -5869,6 +5871,7 @@ mod tests {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "localhost".into(),
                 port: 5432,
+                login: LoginMethod::Password,
                 user: "postgres".into(),
                 database: "postgres".into(),
                 password: PasswordStorage::Keychain,
@@ -9818,6 +9821,7 @@ mod tests {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "localhost".into(),
                 port: 5432,
+                login: LoginMethod::Password,
                 user: "postgres".into(),
                 database: "postgres".into(),
                 password: storage,

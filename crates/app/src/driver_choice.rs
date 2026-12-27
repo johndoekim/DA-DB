@@ -120,6 +120,7 @@ mod tests {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "localhost".into(),
                 port: 3306,
+                login: LoginMethod::Password,
                 user: "root".into(),
                 database: String::new(),
                 password: PasswordStorage::Ask,

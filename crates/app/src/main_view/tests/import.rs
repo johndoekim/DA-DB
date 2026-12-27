@@ -89,6 +89,7 @@ fn local(id: u64, name: &str) -> ConnectionProfile {
         target: ProfileTarget::Network(NetworkProfile {
             host: "localhost".into(),
             port: 5432,
+            login: LoginMethod::Password,
             user: "postgres".into(),
             database: "postgres".into(),
             password: PasswordStorage::Ask,

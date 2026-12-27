@@ -22,12 +22,24 @@ fn network(port: u16) -> TargetForm {
     })
 }
 
+const WINDOWS: &[LoginMethod] = &[LoginMethod::Password, LoginMethod::WindowsAccount];
+
+fn sqlserver(host: HostForm, logins: &'static [LoginMethod]) -> TargetForm {
+    TargetForm::Network(NetworkDefaults {
+        port: 1433,
+        user: "sa",
+        database: "",
+        logins,
+        host,
+    })
+}
+
 fn drivers() -> Vec<(&'static str, TargetForm)> {
     vec![
         ("postgres", network(5432)),
         ("mysql", network(3306)),
         ("sqlite", TargetForm::File),
-        ("sqlserver", network(1433)),
+        ("sqlserver", sqlserver(HostForm::AddressOrInstance, WINDOWS)),
     ]
 }
 
@@ -322,6 +334,7 @@ fn sqlserver_connections_are_read() {
         ("old", "h", 1444, "erp"),
         ("jtds", "h", 1445, "crm"),
         ("instance", "h", 1500, ""),
+        ("browser", r"h\sales", 1433, ""),
     ] {
         let profile = profile(&plan, name);
         assert_eq!(profile.driver, "sqlserver");
@@ -334,16 +347,52 @@ fn sqlserver_connections_are_read() {
         assert_eq!(network.tls, TlsMode::Prefer, "{name}");
         assert_eq!(item(&plan, name).db, "SQL Server");
     }
+    let notes = |name: &str| item(&plan, name).notes.join("\n");
+    assert!(!notes("new").contains("인증 방식"), "{}", notes("new"));
+    assert!(
+        !notes("windows").contains("인증 방식"),
+        "{}",
+        notes("windows")
+    );
+    let login = |name: &str| profile(&plan, name).network().unwrap().login;
+    assert_eq!(login("windows"), LoginMethod::WindowsAccount);
+    assert_eq!(login("new"), LoginMethod::Password);
+    let tls = |name: &str| profile(&plan, name).network().unwrap().tls.clone();
+    assert_eq!(tls("verified"), TlsMode::VerifyFull { ca_file: None });
+    assert_eq!(tls("trusting"), TlsMode::Require);
+}
+
+/// Windows 계정을 받지 않는 OS나 인스턴스를 찾지 않는 드라이버면 지금처럼 알린다.
+#[test]
+fn unsupported_logins_and_instances_are_told() {
+    let text = source(&[
+        (
+            "a",
+            r#"{"provider": "sqlserver", "driver": "microsoft", "name": "windows", "configuration": {"host": "h", "auth-model": "sqlserver_windows"}}"#,
+        ),
+        (
+            "b",
+            r#"{"provider": "sqlserver", "driver": "microsoft", "name": "browser", "configuration": {"host": "h\\sales"}}"#,
+        ),
+    ]);
+    let form = sqlserver(HostForm::Address, LoginMethod::PASSWORD_ONLY);
+
+    let plan = plan_import(
+        test_workspace(&text, None),
+        &[("sqlserver", form)],
+        &ConnectionList::new(Vec::new()),
+        true,
+    );
+
+    let windows = item(&plan, "windows").notes.join("\n");
+    assert!(
+        windows.contains("인증 방식(sqlserver_windows)"),
+        "{windows}"
+    );
     assert_eq!(
         blocked(&plan, "browser"),
         "명명된 인스턴스(sales)는 포트가 없으면 옮기지 못합니다"
     );
-    let notes = |name: &str| item(&plan, name).notes.join("\n");
-    assert!(!notes("new").contains("인증 방식"), "{}", notes("new"));
-    assert!(notes("windows").contains("인증 방식(sqlserver_windows)"));
-    let tls = |name: &str| profile(&plan, name).network().unwrap().tls.clone();
-    assert_eq!(tls("verified"), TlsMode::VerifyFull { ca_file: None });
-    assert_eq!(tls("trusting"), TlsMode::Require);
 }
 
 #[test]

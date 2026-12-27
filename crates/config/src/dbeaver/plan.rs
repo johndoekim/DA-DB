@@ -7,7 +7,10 @@
 use std::collections::HashSet;
 use std::time::SystemTime;
 
-use dadb_core::{AccessMode, CommitMode, Password, TargetForm, Text, plural, tr, tr_format};
+use dadb_core::{
+    AccessMode, CommitMode, HostForm, LoginMethod, Password, TargetForm, Text, plural, tr,
+    tr_format,
+};
 
 use super::source::{ConnectionType, Handler, SourceConnection};
 use super::{DbeaverWorkspace, WorkspaceConnection};
@@ -67,6 +70,8 @@ const DATABASES: [Database; 4] = [
 
 /// 사용자와 비밀번호로 로그인하는 인증 방식.
 const PASSWORD_AUTH_MODELS: [&str; 2] = ["native", "sqlserver_database"];
+/// 지금 Windows 계정으로 로그인하는 인증 방식(SQL Server).
+const WINDOWS_AUTH_MODEL: &str = "sqlserver_windows";
 
 /// 연결에 유형이 없을 때 DBeaver 앱이 보는 유형.
 const DEFAULT_TYPE: &str = "dev";
@@ -387,6 +392,7 @@ fn build(
         kind: form.kind(),
         host: String::new(),
         port: String::new(),
+        login: LoginMethod::Password,
         user: String::new(),
         database: String::new(),
         password: PasswordStorage::Ask,
@@ -416,32 +422,25 @@ fn build(
         TargetForm::Network(defaults) => {
             let ssh = network_handlers(source, &mut input, notes)?;
             let (host, port, name) = address(source)?;
-            input.host = without_instance(host, port.as_deref())?;
+            input.host = server(host, port.as_deref(), defaults.host)?;
             input.port = port.unwrap_or_else(|| defaults.port.to_string());
             input.database = name;
-            input.user = stored
-                .user
-                .clone()
-                .or_else(|| source.user.clone())
-                .unwrap_or_default();
-            secrets.password = db_password(source, &stored, &mut input, settings.keychain, notes);
+            input.login = login(source, defaults.logins, notes);
+            if input.login == LoginMethod::Password {
+                input.user = stored
+                    .user
+                    .clone()
+                    .or_else(|| source.user.clone())
+                    .unwrap_or_default();
+                secrets.password =
+                    db_password(source, &stored, &mut input, settings.keychain, notes);
+            }
             if let Some(handler) = ssh {
                 let (ssh, password, passphrase) =
                     ssh_input(handler, stored, settings.keychain, notes)?;
                 input.ssh = ssh;
                 secrets.ssh_password = password;
                 secrets.ssh_passphrase = passphrase;
-            }
-            if let Some(model) = source
-                .auth_model
-                .as_deref()
-                .filter(|model| !PASSWORD_AUTH_MODELS.contains(model))
-            {
-                notes.push(tr_format!(
-                    "인증 방식({model})은 옮기지 않고 비밀번호 방식으로 두었습니다",
-                    "The authentication method ({model}) is not imported. Password authentication \
-                     is used instead"
-                ));
             }
         }
     }
@@ -559,12 +558,35 @@ fn address(source: &SourceConnection) -> Result<(String, Option<String>, String)
     ))
 }
 
-/// SQL Server의 `호스트\인스턴스`에서 호스트. 포트가 있으면 JDBC 드라이버도 인스턴스 이름을 보지 않는다. 없으면 이름으로 포트를
-/// 물어야(SQL Browser) 하는데 DA-DB는 하지 않는다.
-fn without_instance(host: String, port: Option<&str>) -> Result<String, String> {
+/// 로그인하는 방법. 옮기지 못하는 인증 방식은 비밀번호로 두고 알린다.
+fn login(
+    source: &SourceConnection,
+    supported: &[LoginMethod],
+    notes: &mut Vec<String>,
+) -> LoginMethod {
+    match source.auth_model.as_deref() {
+        Some(WINDOWS_AUTH_MODEL) if supported.contains(&LoginMethod::WindowsAccount) => {
+            LoginMethod::WindowsAccount
+        }
+        Some(model) if !PASSWORD_AUTH_MODELS.contains(&model) => {
+            notes.push(tr_format!(
+                "인증 방식({model})은 옮기지 않고 비밀번호 방식으로 두었습니다",
+                "The authentication method ({model}) is not imported. Password authentication \
+                 is used instead"
+            ));
+            LoginMethod::Password
+        }
+        _ => LoginMethod::Password,
+    }
+}
+
+/// 호스트 칸에 넣을 이름. SQL Server의 `호스트\인스턴스`는 포트가 있으면 JDBC 드라이버도 인스턴스 이름을 보지 않으므로 뺀다.
+/// 없으면 드라이버가 이름으로 포트를 찾는다(#181).
+fn server(host: String, port: Option<&str>, form: HostForm) -> Result<String, String> {
     match host.split_once('\\') {
         None => Ok(host),
         Some((name, _)) if port.is_some() => Ok(name.to_owned()),
+        Some(_) if form == HostForm::AddressOrInstance => Ok(host),
         Some((_, instance)) => Err(tr_format!(
             "명명된 인스턴스({instance})는 포트가 없으면 옮기지 못합니다",
             "A named instance ({instance}) cannot be imported without a port"

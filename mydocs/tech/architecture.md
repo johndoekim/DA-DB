@@ -176,18 +176,19 @@ pub trait CancelHandle: Send + Sync {
 ```rust
 pub struct ConnectionConfig { pub target: Target, pub access: AccessMode, pub commit: CommitMode }  // 접근 방식(#20), 커밋 방식(#63)
 pub enum Target {
-    Network(NetworkTarget),  // host, port, user, password, database, tls, route
+    Network(NetworkTarget),  // host, port, login, user, password, database, tls, route
     File(FileTarget),        // path
 }
 pub enum Route { Direct, Tunnel(Arc<dyn Tunnel>), Unopened }  // DB까지 가는 길(#29, 아래 "SSH 터널")
 pub enum TargetForm { Network(NetworkDefaults), File }   // 드라이버가 받는 모양
-pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database: &'static str }
+pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database: &'static str,
+    pub logins: &'static [LoginMethod], pub host: HostForm }  // 받는 로그인 방법과 호스트 칸의 모양(#181)
 ```
 
 - 비밀번호는 `NetworkTarget` 안에 있다. `Password` newtype이라 `Debug`로 찍어도 나오지 않는다(CLAUDE.md 7절). 파일 DB는 비밀번호를 받지 않는다.
 - 드라이버는 자기 모양이 아닌 대상을 받으면 `ConnectError::UnsupportedTarget`으로 실패한다. app은 연결하기 전에 프로필 모양과 드라이버 모양을 맞춰 보므로 보통은 닿지 않는다(아래 "연결 저장"의 모양 불일치).
 - 네트워크를 거치지 않는 연결(파일)의 `Connection::transport`는 `Transport::Local`이다. 상태 줄은 암호화 표시 없이 `연결됨: 이름`이다.
-- `NetworkDefaults`는 새 연결 대화상자의 처음 값이다. PostgreSQL은 `5432`, `postgres`, `postgres`, MySQL/MariaDB는 `3306`, `root`, 빈 DB, SQL Server는 `1433`, `sa`, 빈 DB(그 로그인의 기본 DB)다.
+- `NetworkDefaults`는 새 연결 대화상자의 처음 값이다. PostgreSQL은 `5432`, `postgres`, `postgres`, MySQL/MariaDB는 `3306`, `root`, 빈 DB, SQL Server는 `1433`, `sa`, 빈 DB(그 로그인의 기본 DB)다. `logins`가 둘 이상이면 대화상자에 `인증` 상자가 나오고, `host`가 `AddressOrInstance`면 `서버\이름`을 쓸 때 포트 칸이 꺼진다. app은 어느 DB인지 보지 않는다.
 - 파일 모양 드라이버는 SQLite다(#28). app의 화면 시험은 가짜 파일 드라이버로 한다.
 
 **TLS**(#19, [Task #19 수행계획서](../plans/task_19.md) 3절): `TlsMode`는 libpq의 `sslmode`와 이름과 뜻이 같다. 네트워크가 없는 드라이버는 쓰지 않는다.
@@ -1126,6 +1127,7 @@ commit = "auto"
 - **형식 5**(#29): 네트워크 항목에 `ssh` 표를 둘 수 있다. 파일 항목, 소켓 경로(`host = "/…"`)와 함께 쓴 항목, 형식 4 이하에 있는 `ssh`는 읽지 않는다. 터널을 무시하고 바로 연결하는 일을 막으려는 것이다. 형식 4 파일은 모두 터널 없이 읽고 다음 저장 때 형식 5로 쓴다.
 - **형식 6**(#63): `commit`(커밋 방식)은 반드시 있어야 한다. 형식 5 이하 파일은 연결마다 `commit = "auto"`를 넣어 읽고(지금까지의 동작) 다음 저장 때 형식 6으로 쓴다.
 - **형식 7**(#73): 폴더 표 배열 `[[folders]]`(`id`, `name`, `parent`)와 연결의 `folder` 칸. 폴더가 없으면 `[[folders]]`를 쓰지 않는다. 형식 6 이하 파일은 모두 맨 위로 읽고 다음 저장 때 형식 7로 쓴다. 형식 6 이하에 폴더 표나 `folder` 칸이 있으면 읽지 않는다. 겹치는 폴더 id, 없는 위 폴더, 위 폴더를 따라가도 맨 위에 닿지 않는 폴더(순환), 없는 폴더를 가리키는 연결도 읽지 않는다(글은 몇 번째 폴더·연결인지만 담는다). 이름이 겹치는 폴더는 읽는다(손으로 고친 파일을 버리지 않는다. 겹침은 화면에서 만들 때만 막는다).
+- **형식 8**(#181): 네트워크 항목에 `login = "windows"`를 둘 수 있다. 이때 `user`와 `password`는 쓰지 않고, 있으면 읽지 않는다. SQL 로그인은 칸을 쓰지 않는다(빠진 칸의 뜻이 지금까지와 같다). 형식 7 이하에 `login`이 있으면 읽지 않는다. 명명된 인스턴스는 칸을 따로 두지 않고 `host`에 `서버\이름` 그대로 쓴다.
 - **호환 규칙**: 칸을 더할 때마다 `version`을 올린다. 이 앱보다 높은 `version`, 모르는 칸, 겹치는 id가 있는 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: 읽기 전용 `access`)을 무시하고 연결하거나, 다시 저장하며 그 칸을 지우는 일을 막으려는 것이다.
 - **파일에 비밀번호가 들어가지 않게 막는다.** 편집 대화상자는 호스트에 `@`나 `://`가 있으면 받지 않는다(접속 주소를 붙여 넣으면 비밀번호가 평문으로 남는다). 사용자가 파일의 `password` 칸에 비밀번호를 직접 써도, 읽기 오류 문구에는 그 값이 나오지 않는다(문법 오류는 원문 대신 설명과 줄 번호만 보인다).
 - **읽지 못한 파일은 덮어쓰지 않는다.** 그 실행에서는 목록을 비워 두고 고칠 수 없게 한다. 패널에 원인과 파일 경로를 보인다.
@@ -1899,12 +1901,14 @@ SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다
 
 - **통신은 드라이버가 직접 한다.** TDS 7.4를 tokio로 쓴다. 있는 크레이트(`tiberius-ng`, `tiberius`, `mssql-tds`)로는 배치 실행, 행 수, 트랜잭션 상태, 결과 여럿, SSH 터널, 인증서 실패의 갈래 가운데 하나 이상을 지킬 수 없다(수행계획서 3.1절). 새 외부 의존성은 없다.
 - **연결 순서**: TCP나 SSH 터널(`dial`) → PRELOGIN → TLS(PRELOGIN 패킷 안에서 맺는다) → 로그인 → 읽기 전용 확인 → 커밋 방식. 전체 10초다. 서버에는 앱 이름(`DA-DB`, 트리는 `DA-DB tree`)만 알리고 PC 이름은 보내지 않는다.
-  - SQL 로그인만 받는다. Windows 통합 인증, 명명된 인스턴스(`호스트\이름`, SQL Browser), TDS 8.0(`Encrypt=Strict`), 다른 서버로의 안내(`ROUTING`)는 지원하지 않는다. 명명된 인스턴스는 그 인스턴스의 포트를 적으면 된다.
+  - TDS 8.0(`Encrypt=Strict`), Microsoft Entra ID 로그인, 다른 서버로의 안내(`ROUTING`)는 지원하지 않는다.
+  - **Windows 계정**(#181): 지금 Windows에 로그인한 계정으로 로그인한다. Windows의 SSPI(`Negotiate`)가 만든 토큰을 로그인 메시지에 넣고, 서버의 답을 다시 SSPI에 넘겨 끝날 때까지 주고받는다(`windows_login.rs`). SSPI를 부르는 `unsafe`는 `sspi.rs`에만 둔다. SSPI는 도메인 컨트롤러를 기다릴 수 있어 `spawn_blocking`으로 부른다. SPN은 `MSSQLSvc/{전체 이름}:{포트}`이고, 도메인에서는 Kerberos, 아니면 NTLM을 Windows가 고른다. 내 자격을 서버가 다른 서버에 쓰게 하는 위임은 청하지 않는다. 토큰은 쓴 뒤 지운다(`Zeroizing`). 로그인 방법은 `NetworkTarget::login`(`LoginMethod`)이고, 드라이버가 받는 방법은 `NetworkDefaults::logins`가 알린다. Windows가 아닌 곳에서는 SQL 로그인만 알린다. 받지 않는 방법이면 서버에 닿기 전에 거절한다.
+  - **명명된 인스턴스**(#181): 호스트가 `서버\이름`이면 그 서버의 SQL Server Browser(UDP 1434)에 포트를 묻고 연결한다(`browser.rs`). 1초씩 세 번 묻는다. 터널로는 UDP를 보낼 수 없어 묻지 않고, 포트를 입력하라고 알린다. 받는지는 `NetworkDefaults::host`(`HostForm`)가 알린다.
 - **TLS**: 모드에서 만든 `rustls` 설정은 다른 드라이버와 같다(`dadb-driver-net`).
 
   | `TlsMode` | 뜻 |
   |---|---|
-  | `Disable` | **로그인 패킷만** 암호화하고 그 뒤는 평문이다. TDS의 비밀번호는 되돌릴 수 있는 뒤섞기라 평문이나 다름없어서다(Microsoft 클라이언트도 그렇게 한다). 서버가 암호화를 강제하면 전부 암호화하고 `Transport::Tls`다 |
+  | `Disable` | **로그인의 첫 패킷만** 암호화하고 그 뒤는 평문이다. 비밀번호는 늘 첫 패킷에 들어간다. 긴 Windows 토큰은 나머지가 평문으로 가지만 비밀번호가 아니다. TDS의 비밀번호는 되돌릴 수 있는 뒤섞기라 평문이나 다름없어서다(Microsoft 클라이언트도 그렇게 한다). 서버가 암호화를 강제하면 전부 암호화하고 `Transport::Tls`다 |
   | `Prefer` | 전부 암호화. 서버가 TLS를 모르면 평문 |
   | `Require`, `VerifyCa`, `VerifyFull` | 전부 암호화. 서버가 TLS를 모르면 실패 |
 

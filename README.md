@@ -77,6 +77,8 @@ Get-FileHash .\DA-DB-<버전>-windows-x64-setup.exe
 
 ![새 연결 창. DB, 연결 이름, 호스트, 사용자, 비밀번호와 운영 DB, 읽기 전용, 수동 커밋, TLS를 정한다](mydocs/images/readme-dialog.png)
 
+SQL Server는 `인증`에서 `Windows 계정`을 고르면 지금 Windows에 로그인한 계정으로 연결합니다. 사용자와 비밀번호를 넣지 않습니다.
+
 DBeaver를 쓰고 있다면 패널의 `⋯` → `DBeaver에서 가져오기…`로 연결을 옮길 수 있습니다.
 
 자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 커서가 있는 테이블의 정의 열기 `F4`나 `Ctrl`+클릭, 실행 계획 `Ctrl+Shift+E`, 서버에서 이름이나 값 찾기 `Ctrl+P`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 결과에서 연결된 행 열기 `F4`, 열 숨기기 `Alt+Shift+H`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 설정 `Ctrl+,`
@@ -109,7 +111,8 @@ DBeaver를 쓰고 있다면 패널의 `⋯` → `DBeaver에서 가져오기…`�
 ## 알려진 한계
 
 **연결**
-- SQL Server는 SQL 로그인만 됩니다. Windows 통합 인증은 되지 않습니다. 명명된 인스턴스(`서버\이름`)는 이름 대신 그 인스턴스의 포트를 적습니다.
+- SQL Server의 Microsoft Entra ID 로그인은 되지 않습니다. SQL 로그인과 Windows 계정으로 연결합니다.
+- 명명된 인스턴스(`서버\이름`)는 서버의 SQL Server Browser에 포트를 묻습니다. Browser가 꺼져 있거나 방화벽이 UDP 1434를 막으면, 또는 SSH 터널로 연결하면 이름 대신 그 인스턴스의 포트를 입력하세요.
 - 데이터베이스 앞에 프록시(ProxySQL, MaxScale 등)가 있으면 MySQL의 쿼리 취소가 서버에 닿지 않을 수 있습니다.
 - Oracle은 아직 지원하지 않습니다.
 
