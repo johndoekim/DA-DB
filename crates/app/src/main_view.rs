@@ -5186,8 +5186,9 @@ mod tests {
         SecretChanges, SecretKind, TlsKind,
     };
     use dadb_core::{
-        AccessMode, ColumnKey, ConnectionConfig, Driver, NetworkDefaults, NetworkTarget,
-        Nullability, Password, Route, Target, TargetForm, TlsMode, TransactionStatus, Transport,
+        AccessMode, ColumnKey, ConnectionConfig, Driver, HostForm, LoginMethod, NetworkDefaults,
+        NetworkTarget, Nullability, Password, Route, Target, TargetForm, TlsMode,
+        TransactionStatus, Transport,
     };
     use gpui_kit::component::table::TableState;
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
@@ -5255,6 +5256,7 @@ mod tests {
     mod layout;
     mod linked;
     mod log_events;
+    mod login;
     mod maintenance;
     mod make_sql;
     mod messages;
@@ -5625,6 +5627,7 @@ mod tests {
                 target: ProfileTarget::Network(NetworkProfile {
                     host: "localhost".into(),
                     port: 5432,
+                    login: LoginMethod::Password,
                     user: "postgres".into(),
                     database: "postgres".into(),
                     password: PasswordStorage::Keychain,
@@ -5868,6 +5871,7 @@ mod tests {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "localhost".into(),
                 port: 5432,
+                login: LoginMethod::Password,
                 user: "postgres".into(),
                 database: "postgres".into(),
                 password: PasswordStorage::Keychain,
@@ -9817,6 +9821,7 @@ mod tests {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "localhost".into(),
                 port: 5432,
+                login: LoginMethod::Password,
                 user: "postgres".into(),
                 database: "postgres".into(),
                 password: storage,
@@ -10244,6 +10249,7 @@ mod tests {
                     host: "localhost".into(),
                     port: 5432,
                     user: "postgres".into(),
+                    login: LoginMethod::Password,
                     password: Password::new("probe-pw"),
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
@@ -10784,6 +10790,7 @@ mod tests {
                     host: "localhost".into(),
                     port: 5432,
                     user: "postgres".into(),
+                    login: LoginMethod::Password,
                     password: Password::new("probe-pw"),
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
@@ -10821,6 +10828,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("probe-pw"),
                 database: database.into(),
                 tls: TlsMode::Disable,
@@ -10878,6 +10886,8 @@ mod tests {
                 port: 1,
                 user: "",
                 database: "",
+                logins: LoginMethod::PASSWORD_ONLY,
+                host: HostForm::Address,
             })
         };
         for (id, expected) in [
@@ -11663,6 +11673,8 @@ mod tests {
                     port: 5432,
                     user: "postgres",
                     database: "postgres",
+                    logins: LoginMethod::PASSWORD_ONLY,
+                    host: HostForm::Address,
                 }),
             ),
             FakeDriver::with_form(
@@ -11672,6 +11684,8 @@ mod tests {
                     port: 3306,
                     user: "root",
                     database: "",
+                    logins: LoginMethod::PASSWORD_ONLY,
+                    host: HostForm::Address,
                 }),
             ),
             FakeDriver::with_form("fake-file", "가짜 파일", TargetForm::File),

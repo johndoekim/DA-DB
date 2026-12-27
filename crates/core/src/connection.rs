@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::error::{AuthFailure, ConnectError};
 use crate::tunnel::Tunnel;
 
 /// 비밀번호. `Debug`로 찍어도 내용이 나오지 않는다.
@@ -147,9 +148,11 @@ pub struct NetworkTarget {
     pub host: String,
     /// 포트.
     pub port: u16,
-    /// 사용자 이름.
+    /// 로그인하는 방법.
+    pub login: LoginMethod,
+    /// 사용자 이름. 비밀번호로 로그인할 때만 쓴다.
     pub user: String,
-    /// 비밀번호.
+    /// 비밀번호. 비밀번호로 로그인할 때만 쓴다.
     pub password: Password,
     /// 연결할 DB 이름. 빈 값이면 기본 DB 없이 연결한다(MySQL 등, 받는 DB만).
     pub database: String,
@@ -157,6 +160,51 @@ pub struct NetworkTarget {
     pub tls: TlsMode,
     /// 서버까지 가는 길. 본 연결과 취소 연결이 모두 이 길로 간다.
     pub route: Route,
+}
+
+/// `서버\인스턴스`로 적은 이름을 나눈다(#181). 인스턴스가 없거나 비었으면 `None`이다. [`HostForm::AddressOrInstance`]인
+/// 드라이버의 호스트에만 쓴다.
+///
+/// [`HostForm::AddressOrInstance`]: crate::HostForm::AddressOrInstance
+#[must_use]
+pub fn split_instance(host: &str) -> (&str, Option<&str>) {
+    match host.split_once('\\') {
+        Some((server, instance)) => (
+            server.trim(),
+            Some(instance.trim()).filter(|instance| !instance.is_empty()),
+        ),
+        None => (host, None),
+    }
+}
+
+/// 서버에 로그인하는 방법.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LoginMethod {
+    /// DB의 사용자 이름과 비밀번호.
+    #[default]
+    Password,
+    /// 앱을 켠 Windows 사용자의 계정(#181). 사용자 이름과 비밀번호를 쓰지 않는다.
+    WindowsAccount,
+}
+
+impl LoginMethod {
+    /// 비밀번호만 받는 드라이버의 목록.
+    pub const PASSWORD_ONLY: &'static [Self] = &[Self::Password];
+
+    /// 비밀번호로만 로그인하는 드라이버가 연결하기 전에 본다. 화면은 드라이버가 받는 방법만 고르게 하지만, 손으로 고친 연결
+    /// 파일은 다를 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// 비밀번호 로그인이 아니면 [`AuthFailure::UnsupportedMethod`].
+    pub fn require_password(self) -> Result<(), ConnectError> {
+        match self {
+            Self::Password => Ok(()),
+            Self::WindowsAccount => Err(ConnectError::Auth(AuthFailure::UnsupportedMethod {
+                supported: &["password"],
+            })),
+        }
+    }
 }
 
 /// DB 서버까지 가는 길.
@@ -181,9 +229,21 @@ pub struct FileTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, Target,
-        TargetKind, TlsMode,
+        AccessMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password, Route,
+        Target, TargetKind, TlsMode, split_instance,
     };
+
+    #[test]
+    fn instance_is_split_from_the_server() {
+        for (host, expected) in [
+            ("db", ("db", None)),
+            (r"db\SALES", ("db", Some("SALES"))),
+            (r" db \ SALES ", ("db", Some("SALES"))),
+            (r"db\", ("db", None)),
+        ] {
+            assert_eq!(split_instance(host), expected, "{host}");
+        }
+    }
 
     fn config() -> ConnectionConfig {
         ConnectionConfig {
@@ -191,6 +251,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("s3cr3t-pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,

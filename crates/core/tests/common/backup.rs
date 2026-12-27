@@ -3,7 +3,7 @@
 //! 도구를 이 PC에서 찾지 않는다. 서버 이미지에는 그 서버와 같은 버전의 도구가 들어 있다.
 
 use dadb_core::{
-    BACKUP_FILE, BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools,
+    BACKUP_FILE, BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools, LoginMethod,
     NetworkTarget, Password, ProductVersion, Route, TlsMode, ToolEndpoint, ToolInput, ToolJob,
     ToolOutcome, ToolTask, ToolText, Transport,
 };
@@ -31,6 +31,7 @@ pub fn inside(host: &str, port: u16, (user, password): (&str, &str)) -> NetworkT
         host: host.into(),
         port,
         user: user.into(),
+        login: LoginMethod::Password,
         password: Password::new(password),
         database: String::new(),
         tls: TlsMode::Prefer,

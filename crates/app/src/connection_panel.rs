@@ -4055,7 +4055,8 @@ mod tests {
         ProfileTarget,
     };
     use dadb_core::{
-        AccessMode, AuthFailure, ConnectError, ServerError, TlsMode, TransactionStatus, Transport,
+        AccessMode, AuthFailure, ConnectError, LoginMethod, ServerError, TlsMode,
+        TransactionStatus, Transport,
     };
 
     use super::{
@@ -4278,6 +4279,7 @@ mod tests {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "db".into(),
                 port: 5432,
+                login: LoginMethod::Password,
                 user: "app".into(),
                 database: "app".into(),
                 password: PasswordStorage::Ask,

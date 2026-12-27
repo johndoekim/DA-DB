@@ -36,6 +36,8 @@ pub(crate) enum Message {
     SqlBatch = 0x01,
     Attention = 0x06,
     Login7 = 0x10,
+    /// Windows 로그인의 토큰.
+    Sspi = 0x11,
     PreLogin = 0x12,
 }
 

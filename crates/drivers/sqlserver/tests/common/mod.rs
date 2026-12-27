@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use dadb_core::{
     AccessMode, ChunkLimit, CommitMode, Connection, ConnectionConfig, ConnectionPurpose, Driver,
-    Execution, NetworkTarget, Password, QueryError, ResultStream, Route, ServerError, Target,
-    TlsMode, Value,
+    Execution, LoginMethod, NetworkTarget, Password, QueryError, ResultStream, Route, ServerError,
+    Target, TlsMode, Value,
 };
 use dadb_driver_sqlserver::SqlServerDriver;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort as _, WaitFor};
@@ -78,6 +78,7 @@ impl Running {
                 host: "localhost".into(),
                 port,
                 user: "sa".into(),
+                login: LoginMethod::Password,
                 password: Password::new(PASSWORD),
                 database: String::new(),
                 tls: TlsMode::Prefer,

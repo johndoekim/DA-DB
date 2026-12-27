@@ -6,6 +6,7 @@
 //! GPUI Kit의 대화상자 빌더는 다시 불릴 수 있어서, 입력 상태(엔티티)는 열기 전에 만들어 넘긴다.
 
 mod connection_test;
+mod login;
 mod ssh;
 
 use std::path::{Path, PathBuf};
@@ -13,18 +14,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, PasswordStorage, ProfileInput,
-    ProfileTarget, SecretChanges, SecretKind, TlsKind, TypedPassword, TypedSecrets, build_profile,
-    secret_changes,
+    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,
+    ProfileInput, ProfileTarget, SecretChanges, SecretKind, TlsKind, TypedPassword, TypedSecrets,
+    build_profile, secret_changes,
 };
 use dadb_core::{
-    AccessMode, CommitMode, CreateFileError, Driver, Password, TargetForm, TargetKind, Text,
-    TlsMode, tr, tr_format,
+    AccessMode, CommitMode, CreateFileError, Driver, HostForm, LoginMethod, Password, TargetForm,
+    TargetKind, Text, TlsMode, split_instance, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::TabBar;
@@ -33,7 +34,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Pixels, Render, SharedString, Styled as _, Subscription,
     Task, TestSupportExt as _, Window, div, px,
 };
@@ -52,6 +53,7 @@ use crate::tab_item::tab_item;
 use crate::tunnel::TunnelOpener;
 
 use self::connection_test::{TestOutcome, TestState};
+use self::login::{LoginField, WINDOWS_ACCOUNT_HELP};
 use self::ssh::SshForm;
 
 /// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자", "Connection name")가 들어간다.
@@ -82,6 +84,11 @@ const CLEAR_PASSWORD_LABEL: Text = Text::new("빈 비밀번호로 바꾸기", "C
 const KEYCHAIN_UNSUPPORTED: Text = Text::new(
     "이 OS에서는 아직 키체인을 쓰지 않습니다. 연결할 때 묻습니다",
     "The keychain is not supported on this OS yet. You will be asked when you connect",
+);
+/// 호스트에 인스턴스를 적어 포트 칸이 꺼졌을 때 보인다(#181).
+const FINDS_PORT_HELP: Text = Text::new(
+    "인스턴스의 포트는 연결할 때 서버에 물어 찾습니다",
+    "The port of the instance is found by asking the server when you connect",
 );
 const PRODUCTION_HELP: Text = Text::new(
     "목록과 작업 영역에 빨간색으로 표시합니다",
@@ -167,7 +174,22 @@ enum DriverField {
         _events: Subscription,
     },
     /// 편집: 프로필의 드라이버를 보이기만 한다. 이 빌드에 없는 드라이버면 id를 이름으로 보인다.
-    Fixed { id: String, name: SharedString },
+    Fixed {
+        id: String,
+        name: SharedString,
+        /// 이 빌드에 있는 드라이버의 입력란 모양.
+        form: Option<TargetForm>,
+    },
+}
+
+impl DriverField {
+    /// 지금 드라이버의 입력란 모양. 이 빌드에 없는 드라이버면 `None`이다.
+    fn form(&self) -> Option<TargetForm> {
+        match self {
+            Self::Choose { drivers, index, .. } => drivers.get(*index).map(|choice| choice.form),
+            Self::Fixed { form, .. } => *form,
+        }
+    }
 }
 
 /// 연결 편집 폼(대화상자 내용).
@@ -184,6 +206,8 @@ pub struct ConnectionForm {
     user: Entity<InputState>,
     password: Entity<InputState>,
     database: Entity<InputState>,
+    /// 로그인하는 방법(#181). Windows 계정이면 사용자와 비밀번호 칸을 쓸 수 없지만 친 값은 지우지 않는다.
+    login: LoginField,
     /// DB 비밀번호를 둘 곳. 키체인을 쓸 수 없으면 늘 묻기다.
     password_storage: PasswordStorage,
     /// "빈 비밀번호로 바꾸기". 원래 키체인에 둔 연결을 편집할 때만 보인다.
@@ -220,6 +244,8 @@ pub struct ConnectionForm {
     /// 저장 창을 띄웠거나 파일을 만드는 중인 `새 파일…`. 그동안 버튼을 끈다.
     creating: Option<Task<()>>,
     _tls_events: Subscription,
+    /// 호스트에 인스턴스를 적으면 포트 칸이 꺼진다(#181).
+    _host_events: Subscription,
 }
 
 /// 폼이 드라이버를 쓰는 일(새 파일, 연결 테스트, #85)에 드는 것. 화면이 만들어 준다.
@@ -325,6 +351,8 @@ impl ConnectionForm {
             Some(ProfileTarget::File { path }) => path.display().to_string(),
             _ => String::new(),
         };
+        let login = LoginField::new(driver.form(), network.map(|n| n.login), window, cx);
+        let (host, host_events) = host_input(network, window, cx);
         let form = Self {
             driver,
             kind,
@@ -336,17 +364,12 @@ impl ConnectionForm {
                 window,
                 cx,
             ),
-            host: input(
-                network.map_or(DEFAULT_HOST, |n| n.host.as_str()),
-                false,
-                None,
-                window,
-                cx,
-            ),
+            host,
             port: input(&port, false, None, window, cx),
             user: input(&user, false, None, window, cx),
             password: input("", true, hint, window, cx),
             database: input(&database, false, None, window, cx),
+            login,
             password_storage,
             clear_password: PasswordClear::Keep,
             keychain_supported,
@@ -367,6 +390,7 @@ impl ConnectionForm {
             file_note: None,
             creating: None,
             _tls_events: tls_events,
+            _host_events: host_events,
         };
         form.apply_password_state(window, cx);
         form.apply_ca_file_state(window, cx);
@@ -381,6 +405,7 @@ impl ConnectionForm {
             kind: self.kind,
             host: value(&self.host),
             port: value(&self.port),
+            login: self.login.chosen,
             user: value(&self.user),
             database: value(&self.database),
             password: self.password_storage,
@@ -439,8 +464,22 @@ impl ConnectionForm {
                 }
             }
             self.shown_defaults = next;
+            self.login = LoginField::new(Some(choice.form), None, window, cx);
         }
         cx.notify();
+    }
+
+    /// `인증` 상자에서 골랐다(#181).
+    fn apply_login(&mut self, login: LoginMethod, cx: &mut Context<Self>) {
+        self.login.chosen = login;
+        cx.notify();
+    }
+
+    /// 호스트 칸에 인스턴스를 적어 드라이버가 포트를 찾는지(#181).
+    fn finds_port(&self, cx: &App) -> bool {
+        login::network(self.driver.form())
+            .is_some_and(|defaults| defaults.host == HostForm::AddressOrInstance)
+            && split_instance(&self.host.read(cx).value()).1.is_some()
     }
 
     /// DB 칸에서 이름이 `name`인 드라이버의 자리.
@@ -546,7 +585,8 @@ impl ConnectionForm {
 
     /// "빈 비밀번호로 바꾸기"를 보일지. 원래 키체인에 두었고 지금도 키체인에 두는 편집이다.
     fn can_clear_password(&self) -> bool {
-        self.password_storage == PasswordStorage::Keychain
+        self.login.uses_password()
+            && self.password_storage == PasswordStorage::Keychain
             && self
                 .original
                 .as_ref()
@@ -559,7 +599,7 @@ impl ConnectionForm {
         self.can_clear_password() && self.clear_password == PasswordClear::ClearToEmpty
     }
 
-    /// 비밀번호 칸을 막는지: 연결할 때 묻거나 빈 비밀번호로 바꾼다.
+    /// 비밀번호 칸을 막는지: 비밀번호로 로그인하지 않거나, 연결할 때 묻거나, 빈 비밀번호로 바꾼다.
     fn password_disabled(&self) -> bool {
         self.password_storage == PasswordStorage::Ask || self.clearing_password()
     }
@@ -754,6 +794,22 @@ impl ConnectionForm {
     }
 }
 
+/// 호스트 칸. 인스턴스를 적거나 지우면 포트 칸이 바뀌므로 칠 때마다 폼을 다시 그린다(#181).
+fn host_input(
+    network: Option<&NetworkProfile>,
+    window: &mut Window,
+    cx: &mut Context<ConnectionForm>,
+) -> (Entity<InputState>, Subscription) {
+    let host = network.map_or(DEFAULT_HOST, |network| network.host.as_str());
+    let state = input(host, false, None, window, cx);
+    let events = cx.subscribe(&state, |_, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
+        }
+    });
+    (state, events)
+}
+
 /// DB 칸: 편집은 프로필의 드라이버를 보이기만 하고, 새 연결은 고르기 상자다.
 fn driver_field(
     profile: Option<&ConnectionProfile>,
@@ -770,6 +826,7 @@ fn driver_field(
                     || SharedString::from(profile.driver.clone()),
                     |choice| SharedString::from(choice.name),
                 ),
+                form: known.map(|choice| choice.form),
             }
         }
         None => driver_select(drivers, window, cx),
@@ -917,6 +974,13 @@ fn field(
     wide_field(form_label_width(), label, id, state, disabled)
 }
 
+/// 입력란 아래에 입력란 너비로 줄을 바꿔 보이는 안내.
+fn help(id: &'static str, text: &'static str, color: Hsla) -> impl IntoElement {
+    div()
+        .pl(indent())
+        .child(Label::new(text).id(id).text_xs().text_color(color))
+}
+
 /// 이름표 칸의 폭을 정한 [`field`].
 fn wide_field(
     label_width: Pixels,
@@ -1028,21 +1092,7 @@ impl ConnectionForm {
     /// 네트워크 DB의 서버 칸: 호스트, 포트, 사용자, 비밀번호, DB 이름.
     fn render_server(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let save_password = Checkbox::new("conn-form-save-password")
-            .label(tr!("비밀번호를 키체인에 저장", "Save password in keychain"))
-            .checked(self.password_storage == PasswordStorage::Keychain)
-            .disabled(!self.keychain_supported)
-            .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                this.set_save_password(*checked, window, cx);
-            }));
-        let clear_password = self.can_clear_password().then(|| {
-            Checkbox::new("conn-clear-password")
-                .label(CLEAR_PASSWORD_LABEL.get())
-                .checked(self.clear_password == PasswordClear::ClearToEmpty)
-                .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                    this.set_clear_password(*checked, window, cx);
-                }))
-        });
+        let finds_port = self.finds_port(cx);
         v_flex()
             .gap_2()
             .child(
@@ -1065,12 +1115,50 @@ impl ConnectionForm {
                                     .w(PORT_WIDTH)
                                     .child(
                                         single_line_input(&self.port)
-                                            .aria_label(tr!("포트", "Port")),
+                                            .aria_label(tr!("포트", "Port"))
+                                            .disabled(finds_port),
                                     )
                                     .test_support(),
                             ),
                     ),
             )
+            .when(finds_port, |form| {
+                form.child(help("conn-form-port-help", FINDS_PORT_HELP.get(), muted))
+            })
+            .when(self.login.is_shown(), |form| {
+                form.child(self.render_login(cx))
+            })
+            .when(self.login.uses_password(), |form| {
+                form.child(self.render_account(cx))
+            })
+            .child(field(
+                tr!("DB 이름", "Database"),
+                "conn-form-database",
+                &self.database,
+                false,
+            ))
+    }
+
+    /// 사용자와 비밀번호 칸. Windows 계정으로 연결하면 쓰지 않으므로 보이지 않는다. 친 값은 남아 있어 다시 고르면 보인다.
+    fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let save_password = Checkbox::new("conn-form-save-password")
+            .label(tr!("비밀번호를 키체인에 저장", "Save password in keychain"))
+            .checked(self.password_storage == PasswordStorage::Keychain)
+            .disabled(!self.keychain_supported)
+            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                this.set_save_password(*checked, window, cx);
+            }));
+        let clear_password = self.can_clear_password().then(|| {
+            Checkbox::new("conn-clear-password")
+                .label(CLEAR_PASSWORD_LABEL.get())
+                .checked(self.clear_password == PasswordClear::ClearToEmpty)
+                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                    this.set_clear_password(*checked, window, cx);
+                }))
+        });
+        v_flex()
+            .gap_2()
             .child(field(
                 tr!("사용자", "User"),
                 "conn-form-user",
@@ -1093,12 +1181,34 @@ impl ConnectionForm {
                         row.child(Label::new(KEYCHAIN_UNSUPPORTED.get()).text_color(muted))
                     }),
             )
-            .child(field(
-                tr!("DB 이름", "Database"),
-                "conn-form-database",
-                &self.database,
-                false,
-            ))
+    }
+
+    /// 로그인하는 방법을 고르는 칸과, 비밀번호가 아니면 그 설명.
+    fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = tr!("인증", "Authentication");
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(form_label_width()).flex_none().child(label))
+                    .child(
+                        div().flex_1().child(
+                            Select::new(&self.login.select)
+                                .id("conn-form-login")
+                                .accessibility_label(label),
+                        ),
+                    ),
+            )
+            .when(!self.login.uses_password(), |form| {
+                let muted = cx.theme().muted_foreground;
+                form.child(help(
+                    "conn-form-login-help",
+                    WINDOWS_ACCOUNT_HELP.get(),
+                    muted,
+                ))
+            })
     }
 
     /// 네트워크 DB의 TLS 칸과 CA 파일.
@@ -1119,14 +1229,7 @@ impl ConnectionForm {
                         ),
                     ),
             )
-            .child(
-                h_flex().pl(indent()).child(
-                    Label::new(self.tls.description())
-                        .id("conn-form-tls-help")
-                        .text_xs()
-                        .text_color(muted),
-                ),
-            )
+            .child(help("conn-form-tls-help", self.tls.description(), muted))
             .child(
                 h_flex()
                     .gap_2()

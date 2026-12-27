@@ -75,14 +75,14 @@ pub use complete::{
     rank_candidates, same_name, suggest_alias, type_may_be_omitted,
 };
 pub use connection::{
-    AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, NetworkTarget, Password, Route,
-    Target, TargetKind, TlsMode,
+    AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, LoginMethod, NetworkTarget,
+    Password, Route, Target, TargetKind, TlsMode, split_instance,
 };
 pub use copy_out::{CopyFormat, CopyLayout, CopyOptions, decode_copy_line};
 pub use database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 pub use driver::{
-    CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, NetworkDefaults,
-    ResultStream, TargetForm, Transport,
+    CancelHandle, ChunkLimit, CommandOutcome, Connection, Driver, Execution, HostForm,
+    NetworkDefaults, ResultStream, TargetForm, Transport,
 };
 pub use edit::{
     EditRelation, EditSqlError, EditTarget, EditValueError, InsertSql, NotEditable, Reread,

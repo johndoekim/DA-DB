@@ -89,7 +89,7 @@ mod tests {
         ConnectionId, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
         SshAuthProfile, SshProfile,
     };
-    use dadb_core::{NetworkDefaults, TlsMode};
+    use dadb_core::{HostForm, LoginMethod, NetworkDefaults, TlsMode};
 
     use super::*;
 
@@ -100,6 +100,8 @@ mod tests {
             port: 3306,
             user: "root",
             database: "",
+            logins: LoginMethod::PASSWORD_ONLY,
+            host: HostForm::Address,
         }),
         backup: None,
     };
@@ -118,6 +120,7 @@ mod tests {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "localhost".into(),
                 port: 3306,
+                login: LoginMethod::Password,
                 user: "root".into(),
                 database: String::new(),
                 password: PasswordStorage::Ask,

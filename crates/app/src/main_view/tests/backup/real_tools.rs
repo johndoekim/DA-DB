@@ -12,7 +12,7 @@ use dadb_config::{
     ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget, SecretChange,
     SecretChanges, Settings,
 };
-use dadb_core::{AccessMode, BackupFormat, CommitMode, Password, TlsMode};
+use dadb_core::{AccessMode, BackupFormat, CommitMode, LoginMethod, Password, TlsMode};
 use gpui_kit::{ElementId, TestAppContext};
 
 use super::{BACKUP, RESTORE, Screen, answer_file};
@@ -109,6 +109,7 @@ impl Server {
             target: ProfileTarget::Network(NetworkProfile {
                 host: "127.0.0.1".into(),
                 port: self.port,
+                login: LoginMethod::Password,
                 user: self.user.clone(),
                 database: self.databases[index].clone(),
                 password: PasswordStorage::Keychain,

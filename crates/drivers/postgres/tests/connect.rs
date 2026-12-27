@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{all_rows, connect, start_postgres};
 use dadb_core::{
-    AccessMode, AuthFailure, ConnectError, ConnectionConfig, Driver, NetworkTarget, Password,
-    Route, Target, TlsMode, Value,
+    AccessMode, AuthFailure, ConnectError, ConnectionConfig, Driver, LoginMethod, NetworkTarget,
+    Password, Route, Target, TlsMode, Value,
 };
 use dadb_driver_postgres::{CONNECT_TIMEOUT, PostgresDriver};
 
@@ -112,6 +112,7 @@ async fn unresponsive_server_times_out() {
             host: "127.0.0.1".into(),
             port,
             user: "postgres".into(),
+            login: LoginMethod::Password,
             password: Password::new("postgres"),
             database: "postgres".into(),
             tls: TlsMode::Prefer,
@@ -209,6 +210,7 @@ async fn unsupported_auth_method_is_reported() {
                 host: "127.0.0.1".into(),
                 port: auth_requesting_server(vec![reply.clone()]).await,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("postgres"),
                 database: "postgres".into(),
                 tls: TlsMode::Disable,
@@ -243,6 +245,7 @@ async fn auth_failure_keeps_its_reason() {
             host: "127.0.0.1".into(),
             port: auth_requesting_server(vec![sasl, garbage]).await,
             user: "postgres".into(),
+            login: LoginMethod::Password,
             password: Password::new("postgres"),
             database: "postgres".into(),
             tls: TlsMode::Disable,

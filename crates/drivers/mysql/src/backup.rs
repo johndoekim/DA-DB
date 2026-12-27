@@ -341,9 +341,9 @@ fn ca_argument(ca: &Path) -> OsString {
 #[cfg(test)]
 mod tests {
     use dadb_core::{
-        BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools as _, NetworkTarget,
-        Password, ProductVersion, Route, TlsMode, ToolEndpoint, ToolJob, ToolOutcome, ToolRefusal,
-        ToolTask, ToolText, Transport,
+        BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools as _, LoginMethod,
+        NetworkTarget, Password, ProductVersion, Route, TlsMode, ToolEndpoint, ToolJob,
+        ToolOutcome, ToolRefusal, ToolTask, ToolText, Transport,
     };
 
     use super::{MARIADB, MYSQL, MySqlTools, server_version};
@@ -361,6 +361,7 @@ mod tests {
             host: "db.example.com".into(),
             port: 3307,
             user: "app".into(),
+            login: LoginMethod::Password,
             password: Password::new("s3cr3t-pw"),
             database: String::new(),
             tls,
@@ -519,6 +520,7 @@ mod tests {
         let ask = |user: &str, password, job: &ToolJob, tool, text| {
             let target = NetworkTarget {
                 user: user.into(),
+                login: LoginMethod::Password,
                 password: Password::new(password),
                 ..target(TlsMode::Prefer)
             };

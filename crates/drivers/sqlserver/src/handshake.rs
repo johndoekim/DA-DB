@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use dadb_core::{ConnectError, NetworkTarget, TlsFailure, Transport, tr, tr_format};
+use dadb_core::{ConnectError, LoginMethod, NetworkTarget, TlsFailure, Transport, tr, tr_format};
 use dadb_driver_net::NetStream;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf};
@@ -17,6 +17,7 @@ use crate::packet::{LOGIN_PACKET_SIZE, Message, PACKET_SIZES, Reader, Sender, fr
 use crate::prelogin::{self, Encryption};
 use crate::stream::{PreloginIo, Stream};
 use crate::token::{EnvChange, Token, token};
+use crate::windows_login::WindowsLogin;
 
 /// 로그인을 마친 연결.
 pub(crate) struct Established {
@@ -34,7 +35,12 @@ pub(crate) async fn establish(
 ) -> Result<Established, ConnectError> {
     let (mut stream, _) = dadb_driver_net::dial(target).await?;
     let encryption = negotiate(&mut stream, target).await?;
-    let message = login(target, app_name)?;
+    let windows = match target.login {
+        LoginMethod::Password => None,
+        LoginMethod::WindowsAccount => Some(WindowsLogin::begin(&target.host, target.port).await?),
+    };
+    let (windows, first) = windows.unzip();
+    let message = login(target, app_name, first.as_deref().map(Vec::as_slice))?;
     let mut packets = Zeroizing::new(Vec::new());
     frame(Message::Login7, &message, LOGIN_PACKET_SIZE, &mut packets);
     let (stream, transport) = match encryption {
@@ -43,12 +49,14 @@ pub(crate) async fn establish(
             (Stream::Plain(stream), Transport::Plain)
         }
         Encryption::LoginOnly => {
+            // 첫 패킷만 암호화한다. 토큰이 길어 패킷이 더 있으면 나머지와 뒤의 토큰은 그대로 보낸다. 사용자와 비밀번호는 늘
+            // 첫 패킷에 있다.
+            let (first, rest) = packets.split_at(packets.len().min(usize::from(LOGIN_PACKET_SIZE)));
             let mut tls = start_tls(stream, target).await?;
-            write(&mut tls, &packets).await?;
-            (
-                Stream::Plain(tls.into_inner().0.into_inner()),
-                Transport::Plain,
-            )
+            write(&mut tls, first).await?;
+            let mut stream = tls.into_inner().0.into_inner();
+            write(&mut stream, rest).await?;
+            (Stream::Plain(stream), Transport::Plain)
         }
         Encryption::Full => {
             let mut tls = start_tls(stream, target).await?;
@@ -56,11 +64,11 @@ pub(crate) async fn establish(
             (Stream::Tls(Box::new(tls)), Transport::Tls)
         }
     };
-    drop((message, packets));
+    drop((message, packets, first));
 
-    let (read, write) = tokio::io::split(stream);
+    let (read, mut write) = tokio::io::split(stream);
     let mut reader = Reader::new(read);
-    let (packet_size, database) = log_in(&mut reader).await?;
+    let (packet_size, database) = log_in(&mut reader, &mut write, windows).await?;
     Ok(Established {
         reader,
         database,
@@ -69,8 +77,12 @@ pub(crate) async fn establish(
     })
 }
 
-async fn write(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(), ConnectError> {
-    io.write_all(bytes).await.map_err(unreachable)?;
+/// 로그인하는 동안의 패킷들을 하나씩 보낸다. 이때 서버는 TLS 기록 하나에 패킷이 둘 들어 있으면 연결을 끊는다. 긴 Windows 토큰은
+/// 패킷이 여럿이다.
+async fn write(io: &mut (impl AsyncWrite + Unpin), packets: &[u8]) -> Result<(), ConnectError> {
+    for packet in packets.chunks(usize::from(LOGIN_PACKET_SIZE)) {
+        io.write_all(packet).await.map_err(unreachable)?;
+    }
     io.flush().await.map_err(unreachable)
 }
 
@@ -126,15 +138,19 @@ async fn start_tls(
     Ok(tls)
 }
 
-/// 로그인 응답을 끝까지 읽고 서버와 맞춘 패킷 크기와, 들어간 DB의 이름을 돌려준다.
+/// 로그인 응답을 끝까지 읽고 서버와 맞춘 패킷 크기와, 들어간 DB의 이름을 돌려준다. `windows`가 있으면 로그인이 끝날 때까지 서버의
+/// 토큰에 답한다.
 async fn log_in(
     reader: &mut Reader<impl AsyncRead + Unpin>,
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut windows: Option<WindowsLogin>,
 ) -> Result<(u16, Box<str>), ConnectError> {
     let mut messages = Messages::default();
     let mut packet_size = LOGIN_PACKET_SIZE;
     let mut database = Box::default();
     let mut accepted = false;
     let mut routed = None;
+    let mut asked = None;
     loop {
         let mut cursor = reader.cursor();
         match token(&mut cursor) {
@@ -144,6 +160,7 @@ async fn log_in(
                 reader.consume(used);
                 match read {
                     Token::LoginAck => accepted = true,
+                    Token::Sspi(token) => asked = Some(token),
                     Token::Error(message) => messages.add(message, Kind::Error),
                     Token::Info(message) => messages.add(message, Kind::Info),
                     Token::EnvChange(EnvChange::PacketSize(size)) => {
@@ -165,7 +182,22 @@ async fn log_in(
             }
             Err(ReadError::Short) => match reader.fill().await {
                 Ok(true) => {}
-                Ok(false) => break,
+                Ok(false) => {
+                    // 받아들인 뒤에 온 토큰은 서버가 자신을 밝히는 것이라 답하지 않는다.
+                    let answering = asked.take().filter(|_| !accepted).zip(windows.take());
+                    let Some((server, login)) = answering else {
+                        break;
+                    };
+                    let (login, token) = login.answer(server).await?;
+                    // 서버의 마지막 토큰이면 답할 것이 없다. 로그인의 결과는 그다음 메시지로 온다.
+                    if !token.is_empty() {
+                        let mut packets = Zeroizing::new(Vec::new());
+                        frame(Message::Sspi, &token, LOGIN_PACKET_SIZE, &mut packets);
+                        write(writer, &packets).await?;
+                    }
+                    windows = Some(login);
+                    reader.next_message();
+                }
                 // 로그인을 거절한 서버는 까닭을 보내고 끊는다.
                 Err(err) => {
                     return Err(messages
@@ -197,8 +229,57 @@ async fn log_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{Reader, log_in};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::AsyncWrite;
+
+    use super::{LOGIN_PACKET_SIZE, Message, Reader, frame, log_in, write};
     use crate::cursor::push_utf16;
+
+    /// 받은 쓰기를 하나씩 적는다. TLS에서는 쓰기 하나가 기록 하나다.
+    struct Writes(Vec<Vec<u8>>);
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(bytes.to_vec());
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn login_packets_are_written_one_by_one() {
+        let mut packets = Vec::new();
+        frame(
+            Message::Login7,
+            &[7; 10_000],
+            LOGIN_PACKET_SIZE,
+            &mut packets,
+        );
+        let mut io = Writes(Vec::new());
+
+        write(&mut io, &packets).await.unwrap();
+
+        assert_eq!(io.0.len(), 3);
+        for packet in &io.0 {
+            let len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            assert_eq!(len, packet.len());
+        }
+        assert_eq!(io.0.concat(), packets);
+    }
 
     /// 로그인을 받아들이며 패킷 크기를 `size`로 정하는 응답.
     fn login_response(size: &str) -> Vec<u8> {
@@ -232,7 +313,12 @@ mod tests {
             ("x", false),
         ] {
             let response = login_response(size);
-            let result = log_in(&mut Reader::new(&response[..])).await;
+            let result = log_in(
+                &mut Reader::new(&response[..]),
+                &mut tokio::io::sink(),
+                None,
+            )
+            .await;
             assert_eq!(
                 result.ok().map(|(size, _)| size.to_string()).as_deref(),
                 accepted.then_some(size),

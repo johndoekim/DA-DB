@@ -1938,6 +1938,7 @@ dependencies = [
  "testcontainers-modules",
  "tokio",
  "tokio-rustls",
+ "windows 0.62.2",
  "zeroize",
 ]
 

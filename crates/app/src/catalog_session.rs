@@ -786,9 +786,9 @@ mod tests {
     use dadb_core::{
         AccessMode, ColumnDetail, ColumnFill, ColumnKey, ColumnMeta, ColumnSource,
         ConnectionConfig, Ddl, DdlTarget, Driver, FixedOffset, GroupParent, IdentityKind,
-        NameScope, NetworkTarget, NotEditable, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-        ObjectScope, Password, QueryError, RelationDetails, RelationKind, Reread, Route,
-        SqlDialect, Target, TlsMode,
+        LoginMethod, NameScope, NetworkTarget, NotEditable, Nullability, ObjectDetail, ObjectGroup,
+        ObjectInfo, ObjectScope, Password, QueryError, RelationDetails, RelationKind, Reread,
+        Route, SqlDialect, Target, TlsMode,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -802,6 +802,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,

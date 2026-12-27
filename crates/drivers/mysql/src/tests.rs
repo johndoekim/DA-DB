@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use dadb_core::{AuthFailure, ConnectError, QueryError, TlsFailure, TlsMode, Transport};
+use dadb_core::{
+    AuthFailure, ConnectError, LoginMethod, QueryError, TlsFailure, TlsMode, Transport,
+};
 
 use crate::command::run_command;
 use crate::handshake::{AuthPath, Established, establish};
@@ -278,6 +280,7 @@ async fn socket_path_is_unreachable() {
         host: "/var/run/mysqld/mysqld.sock".into(),
         port: 3306,
         user: USER.into(),
+        login: LoginMethod::Password,
         password: dadb_core::Password::new(PASSWORD),
         database: String::new(),
         tls: TlsMode::Disable,

@@ -8,7 +8,9 @@ use dadb_config::{
     PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, TypedPassword,
     TypedSecrets, secret_changes,
 };
-use dadb_core::{AccessMode, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport};
+use dadb_core::{
+    AccessMode, LoginMethod, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport,
+};
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::confirm_keys::assert_keys_keep_dialog;
@@ -72,6 +74,7 @@ fn save_ssh_profile(
         target: ProfileTarget::Network(NetworkProfile {
             host: "db.internal".into(),
             port: 5432,
+            login: LoginMethod::Password,
             user: "dev".into(),
             database: "app".into(),
             password,

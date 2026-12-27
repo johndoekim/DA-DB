@@ -1,12 +1,12 @@
 //! 저장된 연결 하나(프로필)와 편집 입력값 검증.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, CommitMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth,
-    SshConfig, Target, TargetKind, TlsMode, tr, tr_format,
+    AccessMode, CommitMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password,
+    Route, SshAuth, SshConfig, Target, TargetKind, TlsMode, split_instance, tr, tr_format,
 };
 use serde::{Deserialize, Serialize};
 
@@ -228,13 +228,15 @@ impl ProfileTarget {
 pub struct NetworkProfile {
     /// 호스트 이름이나 IP 주소.
     pub host: String,
-    /// 포트.
+    /// 포트. `host`에 인스턴스를 적었으면(`서버\\인스턴스`, #181) 쓰지 않는다.
     pub port: u16,
-    /// 사용자 이름.
+    /// 로그인하는 방법(#181).
+    pub login: LoginMethod,
+    /// 사용자 이름. Windows 계정으로 로그인하면 비어 있다.
     pub user: String,
     /// 연결할 DB 이름. 빈 값이면 기본 DB 없이 연결한다.
     pub database: String,
-    /// 비밀번호를 두는 곳.
+    /// 비밀번호를 두는 곳. Windows 계정으로 로그인하면 쓰지 않는다. [`ConnectionProfile::password_storage`]로 본다.
     pub password: PasswordStorage,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
@@ -254,11 +256,12 @@ impl ConnectionProfile {
     }
 
     /// 연결 대상. 네트워크는 `사용자@호스트:포트/DB`(DB가 비면 `/DB` 없음), 파일은 경로다. 비밀번호는 넣지
-    /// 않는다.
+    /// 않는다. Windows 계정이면 사용자가, 인스턴스를 적었으면 포트가 없다(#181).
     #[must_use]
     pub fn target(&self) -> String {
         match &self.target {
             ProfileTarget::Network(network) => target_text(
+                network.login,
                 &network.user,
                 &network.host,
                 network.port,
@@ -283,10 +286,12 @@ impl ConnectionProfile {
         self.network().and_then(|network| network.ssh.as_ref())
     }
 
-    /// 비밀번호를 두는 곳. 파일 대상은 비밀번호가 없어 `None`이다.
+    /// 비밀번호를 두는 곳. 파일 대상과 Windows 계정으로 로그인하는 연결은 비밀번호가 없어 `None`이다.
     #[must_use]
     pub fn password_storage(&self) -> Option<PasswordStorage> {
-        self.network().map(|network| network.password)
+        self.network()
+            .filter(|network| network.login == LoginMethod::Password)
+            .map(|network| network.password)
     }
 
     /// 이 연결이 쓰는 SSH 비밀값의 종류. 터널을 쓰지 않으면 `None`이다.
@@ -372,6 +377,7 @@ impl ConnectionProfile {
                 host: network.host.clone(),
                 port: network.port,
                 user: network.user.clone(),
+                login: network.login,
                 password: password.unwrap_or_else(|| Password::new("")),
                 database: network.database.clone(),
                 tls: network.tls.clone(),
@@ -413,6 +419,8 @@ pub struct ProfileInput {
     pub host: String,
     /// 포트(숫자 문자열).
     pub port: String,
+    /// 로그인하는 방법. Windows 계정이면 사용자와 비밀번호 칸은 쓰지 않는다.
+    pub login: LoginMethod,
     /// 사용자 이름.
     pub user: String,
     /// DB 이름.
@@ -460,6 +468,8 @@ pub enum FieldError {
     EmptyKeyFile,
     /// 유닉스 소켓 경로를 SSH 터널과 함께 썼다.
     SocketWithSsh,
+    /// 인스턴스 이름(`서버\\인스턴스`)을 SSH 터널과 함께 썼다(#181).
+    InstanceWithSsh,
     /// CA 파일이 상대 경로다(#72). 앱을 띄운 폴더에 따라 가리키는 파일이 달라진다.
     RelativeCaFile,
     /// SSH 키 파일이 상대 경로다(#72).
@@ -502,6 +512,11 @@ impl FieldError {
                     "A socket path cannot be reached through an SSH tunnel. Enter a host name"
                 )
             }
+            Self::InstanceWithSsh => tr!(
+                "SSH 터널로는 인스턴스의 포트를 찾을 수 없습니다. 인스턴스 이름을 빼고 포트를 입력하세요",
+                "The port of an instance cannot be found through an SSH tunnel. Remove the \
+                 instance name and enter the port"
+            ),
             Self::RelativeCaFile => tr!(
                 "CA 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
                 "Enter an absolute path for the CA file (it can start with ~)"
@@ -529,6 +544,7 @@ impl FieldError {
             | Self::CaFileRequired
             | Self::EmptyPath
             | Self::SocketWithSsh
+            | Self::InstanceWithSsh
             | Self::RelativeCaFile => false,
         }
     }
@@ -539,7 +555,8 @@ impl FieldError {
 /// 네트워크 모양: CA 파일은 검증 모드에서만 쓰고 다른 모드에서는 버린다. 파일에 쓰지 않는 칸이 남으면
 /// 다음에 읽지 못한다. "인증서 검증(전체)"에서 비우면 OS 인증서 저장소로 검증한다. 호스트에 접속
 /// 주소(`postgres://사용자:비밀번호@호스트`)를 붙여 넣으면 비밀번호가 파일과 목록에 평문으로 남으므로 `@`와
-/// `://`를 받지 않는다. 호스트 이름과 IP 주소에는 둘 다 없다. 유닉스 소켓 경로(`/…`)는 받는다.
+/// `://`를 받지 않는다. 호스트 이름과 IP 주소에는 둘 다 없다. 유닉스 소켓 경로(`/…`)는 받는다. 인스턴스를 적었으면
+/// (`서버\인스턴스`, #181) 포트 칸을 보지 않는다. Windows 계정으로 로그인하면 사용자와 비밀번호 칸은 버린다.
 ///
 /// # Errors
 ///
@@ -578,6 +595,9 @@ pub fn build_profile(
     Ok(profile)
 }
 
+/// 인스턴스를 적어 쓰지 않는 포트 칸이 비었을 때 저장하는 값. 연결 파일의 네트워크 항목에는 포트가 있어야 한다.
+const UNUSED_PORT: u16 = 1433;
+
 fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
     let host = input.host.trim();
     if host.is_empty() {
@@ -586,7 +606,12 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
     if host.contains('@') || host.contains("://") {
         return Err(FieldError::BadHost);
     }
-    let port = parse_port(&input.port).ok_or(FieldError::BadPort)?;
+    let port = parse_port(&input.port);
+    let port = match split_instance(host) {
+        (_, None) => port.ok_or(FieldError::BadPort)?,
+        (_, Some(_)) if input.ssh.enabled => return Err(FieldError::InstanceWithSsh),
+        (_, Some(_)) => port.unwrap_or(UNUSED_PORT),
+    };
     let ca_file = clean_path(&input.ca_file);
     let ca_path = (!ca_file.is_empty()).then(|| PathBuf::from(ca_file));
     if input.tls.uses_ca_file() && ca_path.as_deref().is_some_and(|path| !is_usable_path(path)) {
@@ -604,9 +629,16 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
     Ok(NetworkProfile {
         host: host.to_owned(),
         port,
-        user: input.user.trim().to_owned(),
+        login: input.login,
+        user: match input.login {
+            LoginMethod::Password => input.user.trim().to_owned(),
+            LoginMethod::WindowsAccount => String::new(),
+        },
         database: input.database.trim().to_owned(),
-        password: input.password,
+        password: match input.login {
+            LoginMethod::Password => input.password,
+            LoginMethod::WindowsAccount => PasswordStorage::Ask,
+        },
         tls,
         ssh: ssh_profile(&input.ssh, host)?,
     })
@@ -637,11 +669,12 @@ pub(crate) fn parse_port(text: &str) -> Option<u16> {
 }
 
 /// 연결을 보여 주는 라벨. 네트워크는 `사용자@호스트:포트/DB`(DB가 비면 `/DB` 없음), 파일은 경로다.
-/// 비밀번호는 넣지 않는다.
+/// 비밀번호는 넣지 않는다. Windows 계정이면 사용자가, 인스턴스를 적었으면 포트가 없다.
 #[must_use]
 pub fn connection_label(config: &ConnectionConfig) -> String {
     match &config.target {
         Target::Network(network) => target_text(
+            network.login,
             &network.user,
             &network.host,
             network.port,
@@ -651,12 +684,18 @@ pub fn connection_label(config: &ConnectionConfig) -> String {
     }
 }
 
-fn target_text(user: &str, host: &str, port: u16, database: &str) -> String {
-    if database.is_empty() {
-        format!("{user}@{host}:{port}")
-    } else {
-        format!("{user}@{host}:{port}/{database}")
+fn target_text(login: LoginMethod, user: &str, host: &str, port: u16, database: &str) -> String {
+    let mut text = match login {
+        LoginMethod::Password => format!("{user}@{host}"),
+        LoginMethod::WindowsAccount => host.to_owned(),
+    };
+    if split_instance(host).1.is_none() {
+        let _ = write!(text, ":{port}");
     }
+    if !database.is_empty() {
+        let _ = write!(text, "/{database}");
+    }
+    text
 }
 
 /// 프로필을 저장할 때 키체인의 항목 하나에 할 일.
@@ -805,8 +844,8 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth, Target,
-        TargetKind, TlsMode,
+        AccessMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password, Route,
+        SshAuth, Target, TargetKind, TlsMode,
     };
 
     use super::{
@@ -825,6 +864,7 @@ mod tests {
             kind: TargetKind::Network,
             host: host.into(),
             port: port.into(),
+            login: LoginMethod::Password,
             user: " postgres ".into(),
             database: " postgres ".into(),
             password: PasswordStorage::Keychain,
@@ -1268,10 +1308,65 @@ mod tests {
             FieldError::EmptyHost,
             FieldError::BadPort,
             FieldError::SocketWithSsh,
+            FieldError::InstanceWithSsh,
             FieldError::CaFileRequired,
         ] {
             assert!(!error.is_ssh(), "{error:?}");
         }
+    }
+
+    /// Windows 계정으로 로그인하면 사용자와 비밀번호 칸을 버리고, 비밀번호를 저장하거나 묻지 않는다(#181).
+    #[test]
+    fn windows_account_has_no_user_or_password() {
+        let mut typed = input("db01", "1433");
+        let saved = build_profile(ConnectionId(1), "sqlserver", &typed).unwrap();
+        typed.name = String::new();
+        typed.login = LoginMethod::WindowsAccount;
+
+        let profile = build_profile(ConnectionId(1), "sqlserver", &typed).unwrap();
+
+        assert_eq!(profile.name, "db01:1433/postgres");
+        assert_eq!(network(&profile).user, "");
+        assert_eq!(profile.password_storage(), None);
+        let config = profile.config(None);
+        assert_eq!(connection_label(&config), "db01:1433/postgres");
+        assert!(matches!(
+            config.target,
+            Target::Network(target) if target.login == LoginMethod::WindowsAccount
+        ));
+        // 키체인에 있던 비밀번호는 지운다.
+        let typed = TypedSecrets {
+            password: TypedPassword::Typed(""),
+            ssh_password: "",
+            ssh_passphrase: "",
+        };
+        let changes = secret_changes(Some(&saved), &profile, &typed);
+        assert!(matches!(
+            changes.get(SecretKind::Password),
+            SecretChange::Delete
+        ));
+    }
+
+    /// 인스턴스를 적으면 포트 칸을 보지 않고 주소에도 보이지 않는다.
+    #[test]
+    fn an_instance_replaces_the_port() {
+        for port in ["1433", "", "포트"] {
+            let typed = ProfileInput {
+                name: String::new(),
+                ..input(r" db01\SALES ", port)
+            };
+            let profile = build_profile(ConnectionId(1), "sqlserver", &typed).unwrap();
+            assert_eq!(profile.name, r"postgres@db01\SALES/postgres", "{port}");
+            assert_eq!(network(&profile).host, r"db01\SALES");
+        }
+        assert_eq!(
+            build_profile(ConnectionId(1), "sqlserver", &input(r"db01\", "")),
+            Err(FieldError::BadPort)
+        );
+        assert_eq!(
+            build_profile(ConnectionId(1), "sqlserver", &ssh_input(r"db01\SALES")),
+            Err(FieldError::InstanceWithSsh)
+        );
     }
 
     /// 터널을 쓰는 연결의 설정은 터널을 열기 전에 드라이버가 받지 않는다.
@@ -1424,6 +1519,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("s3cr3t"),
                 database: "postgres".into(),
                 tls: TlsMode::Disable,

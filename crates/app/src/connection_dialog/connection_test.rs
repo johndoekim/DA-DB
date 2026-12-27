@@ -129,8 +129,9 @@ impl ConnectionForm {
         if self.kind != TargetKind::Network {
             return Vec::new();
         }
-        let password =
-            (self.password_storage == PasswordStorage::Ask).then_some(SecretKind::Password);
+        let password = (self.login.uses_password()
+            && self.password_storage == PasswordStorage::Ask)
+            .then_some(SecretKind::Password);
         password
             .into_iter()
             .chain(self.ssh.read(cx).asked_kind())

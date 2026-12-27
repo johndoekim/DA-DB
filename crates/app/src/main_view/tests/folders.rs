@@ -4,7 +4,7 @@ use dadb_config::{
     ConnectionFolder, ConnectionId, ConnectionList, ConnectionProfile, ConnectionTag, FolderId,
     NetworkProfile, PasswordStorage, ProfileTarget, SecretChange, SecretChanges,
 };
-use dadb_core::{AccessMode, CommitMode, TlsMode};
+use dadb_core::{AccessMode, CommitMode, LoginMethod, TlsMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ElementId, Entity, TestAppContext};
 
@@ -26,6 +26,7 @@ fn profile(id: u64, name: &str) -> ConnectionProfile {
         target: ProfileTarget::Network(NetworkProfile {
             host: "localhost".into(),
             port: 5432,
+            login: LoginMethod::Password,
             user: "postgres".into(),
             database: "postgres".into(),
             password: PasswordStorage::Ask,

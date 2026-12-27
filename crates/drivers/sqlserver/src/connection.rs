@@ -462,7 +462,7 @@ impl SqlServerConnection {
                 EnvChange::Database(name) => self.database.set(name),
                 _ => {}
             },
-            Token::Columns(None) | Token::LoginAck | Token::Skipped => {}
+            Token::Columns(None) | Token::LoginAck | Token::Sspi(_) | Token::Skipped => {}
         }
     }
 

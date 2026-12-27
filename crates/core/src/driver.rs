@@ -14,7 +14,7 @@ use crate::catalog::{
     ColumnMeta, Ddl, DdlTarget, GroupParent, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
     RelationDetails, RelationInfo, SchemaInfo,
 };
-use crate::connection::{ConnectionConfig, TargetKind};
+use crate::connection::{ConnectionConfig, LoginMethod, TargetKind};
 use crate::database::{DatabaseInfo, DatabaseWatch, OtherDatabases};
 use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
 use crate::find_name::{FoundName, NameQuery};
@@ -111,6 +111,15 @@ impl TargetForm {
     }
 }
 
+/// 호스트 칸에 적을 수 있는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostForm {
+    /// 서버의 이름이나 주소.
+    Address,
+    /// 서버의 이름이나 주소, 또는 `서버\인스턴스`(#181). 인스턴스를 적으면 드라이버가 포트를 찾으므로 포트 칸을 쓰지 않는다.
+    AddressOrInstance,
+}
+
 /// 네트워크 서버 연결 폼의 처음 값.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkDefaults {
@@ -120,6 +129,10 @@ pub struct NetworkDefaults {
     pub user: &'static str,
     /// DB 이름. 빈 값이면 기본 DB 없이 연결한다.
     pub database: &'static str,
+    /// 이 OS에서 받는 로그인 방법(#181). 첫 값이 새 연결의 처음 값이다. 하나면 화면은 고르는 상자를 그리지 않는다.
+    pub logins: &'static [LoginMethod],
+    /// 호스트 칸에 적을 수 있는 것.
+    pub host: HostForm,
 }
 
 /// 서버와 주고받는 내용이 암호화되는지. 설정한 모드가 아니라 실제로 맺은 연결의 값이다.

@@ -78,13 +78,14 @@ use dadb_core::{
     ColumnInfo, ColumnKey, ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError,
     Connection, ConnectionConfig, ConstraintKind, CreateFileError, DatabaseInfo, DatabaseWatch,
     Date, Ddl, DdlTarget, Driver, Execution, FoundKind, FoundName, GroupLevel, GroupParent,
-    MaintenanceTool, MessageLog, NameQuery, NameScope, NetworkDefaults, Nullability, ObjectDetail,
-    ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError,
-    ReferencingKey, RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route,
-    SchemaInfo, SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop,
-    SessionTools, SqlDialect, SshFailure, StatusGraph, StatusSample, StopOutcome, TableLink,
-    TableShape, Target, TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus,
-    TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
+    HostForm, LoginMethod, MaintenanceTool, MessageLog, NameQuery, NameScope, NetworkDefaults,
+    Nullability, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, PlanMode,
+    ProductVersion, QueryError, ReferencingKey, RelationDetails, RelationInfo, RelationKind,
+    ResultChunk, ResultStream, Route, SchemaInfo, SchemaMap, SchemaOutline, ServerError,
+    ServerMessage, SessionKey, SessionStop, SessionTools, SqlDialect, SshFailure, StatusGraph,
+    StatusSample, StopOutcome, TableLink, TableShape, Target, TargetForm, Time, TimestampTz,
+    TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS, Value,
+    begins_implicitly, rank_names,
 };
 use tokio::sync::Notify;
 
@@ -558,6 +559,8 @@ impl Default for FakeDriver {
                 port: 5432,
                 user: "postgres",
                 database: "postgres",
+                logins: LoginMethod::PASSWORD_ONLY,
+                host: HostForm::Address,
             }),
         )
     }
@@ -2405,9 +2408,9 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ColumnKey, ConnectionConfig, Ddl, DdlGap, DdlTarget, Driver, GroupParent,
-        IndexKey, NameScope, NetworkTarget, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-        ObjectScope, Password, QueryError, RelationDetails, RelationKind, Route, RoutineKind,
-        Target, TlsMode, TransactionStatus,
+        IndexKey, LoginMethod, NameScope, NetworkTarget, Nullability, ObjectDetail, ObjectGroup,
+        ObjectInfo, ObjectScope, Password, QueryError, RelationDetails, RelationKind, Route,
+        RoutineKind, Target, TlsMode, TransactionStatus,
     };
 
     use super::FakeDriver;
@@ -2419,6 +2422,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,

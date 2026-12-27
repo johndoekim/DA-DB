@@ -351,8 +351,8 @@ fn digit(value: u8) -> char {
 mod tests {
     use dadb_core::{
         BackupCaution, BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools as _,
-        NetworkTarget, Password, ProductVersion, Route, TlsMode, ToolCommand, ToolEndpoint,
-        ToolJob, ToolOutcome, ToolRefusal, ToolTask, ToolText, Transport,
+        LoginMethod, NetworkTarget, Password, ProductVersion, Route, TlsMode, ToolCommand,
+        ToolEndpoint, ToolJob, ToolOutcome, ToolRefusal, ToolTask, ToolText, Transport,
     };
 
     use super::{PgTools, server_version};
@@ -368,6 +368,7 @@ mod tests {
             host: "db.example.com".into(),
             port: 5433,
             user: "app".into(),
+            login: LoginMethod::Password,
             password: Password::new("s3cr3t-pw"),
             database: "it's\\one".into(),
             tls,
@@ -477,6 +478,7 @@ mod tests {
         }
 
         let secret = NetworkTarget {
+            login: LoginMethod::Password,
             password: Password::new("비밀"),
             ..target(TlsMode::Prefer)
         };

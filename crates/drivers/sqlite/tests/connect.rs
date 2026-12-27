@@ -6,8 +6,8 @@ mod common;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, ConnectError, ConnectionConfig, Driver, NetworkTarget, Password, Route, SqlDialect,
-    Target, TargetForm, TlsMode, Transport, Value,
+    AccessMode, ConnectError, ConnectionConfig, Driver, LoginMethod, NetworkTarget, Password,
+    Route, SqlDialect, Target, TargetForm, TlsMode, Transport, Value,
 };
 use dadb_driver_sqlite::SqliteDriver;
 
@@ -106,6 +106,7 @@ async fn network_target_is_unsupported() {
             host: "localhost".into(),
             port: 1,
             user: "u".into(),
+            login: LoginMethod::Password,
             password: Password::new("p"),
             database: String::new(),
             tls: TlsMode::Disable,

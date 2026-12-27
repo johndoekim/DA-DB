@@ -614,7 +614,7 @@ async fn late_ready_after_error_is_awaited() {
 async fn unix_socket_tracks_status_and_cancels() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use dadb_core::{ConnectionConfig, NetworkTarget, Password, Route, Target, Value};
+    use dadb_core::{ConnectionConfig, LoginMethod, NetworkTarget, Password, Route, Target, Value};
     use testcontainers_modules::postgres::Postgres;
     use testcontainers_modules::testcontainers::ImageExt as _;
     use testcontainers_modules::testcontainers::core::Mount;
@@ -635,6 +635,7 @@ async fn unix_socket_tracks_status_and_cancels() {
             host: socket_dir,
             port: 5432,
             user: "postgres".into(),
+            login: LoginMethod::Password,
             password: Password::new("postgres"),
             database: "postgres".into(),
             tls: TlsMode::Prefer,
