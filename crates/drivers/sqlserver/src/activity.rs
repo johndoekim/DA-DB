@@ -56,9 +56,11 @@ const OWN_SESSIONS_SQL: &str = "SELECT s.session_id, CONVERT(varchar(30), s.logi
      FROM sys.dm_exec_sessions s WHERE s.is_user_process = 1";
 
 /// 막고 막힌 관계. 음수인 번호는 주인이 없는 분산 트랜잭션이나 서버 자신이라 세션이 아니다. 대상은 지금 DB의 것만 이름을 안다.
+/// 서버의 시스템 작업이 기다리는 것은 뺀다. 세션 목록에 없는 번호이고, 서버가 막 떴을 때 여럿이 서로를 기다린다.
 const WAITS_SQL: &str = "SELECT r.session_id, r.blocking_session_id, \
             COALESCE(o.name, LOWER(l.resource_type)), l.request_mode \
      FROM sys.dm_exec_requests r \
+     JOIN sys.dm_exec_sessions u ON u.session_id = r.session_id AND u.is_user_process = 1 \
      OUTER APPLY (SELECT TOP (1) * FROM sys.dm_tran_locks k \
                   WHERE k.request_session_id = r.session_id AND k.request_status <> 'GRANT') l \
      LEFT JOIN sys.partitions p \
