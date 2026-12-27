@@ -148,6 +148,13 @@ async fn basic_checks(tag: &str) {
             [[text(encrypted), Value::Int(1)]],
             "{mode:?}"
         );
+        // 패킷이 여럿인 긴 SQL도 암호화한 채로 간다.
+        let long = "가나다 😀 ".repeat(10_000);
+        assert_eq!(
+            scalar(conn.as_mut(), &format!("SELECT N'{long}'")).await,
+            text(&long),
+            "{mode:?}"
+        );
     }
 
     who_we_are(&config).await;

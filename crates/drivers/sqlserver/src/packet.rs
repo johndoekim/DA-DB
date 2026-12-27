@@ -207,6 +207,8 @@ pub(crate) struct Sender<W> {
     /// 보낼 바이트. `out[sent..]`가 아직 보내지 않은 것이다.
     out: Vec<u8>,
     sent: usize,
+    /// `sent`가 든 패킷의 끝. `sent`와 같으면 그 자리에서 다음 패킷이 시작한다.
+    packet_end: usize,
 }
 
 impl<W: AsyncWrite + Unpin> Sender<W> {
@@ -216,6 +218,7 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
             packet_size,
             out: Vec::new(),
             sent: 0,
+            packet_end: 0,
         }
     }
 
@@ -232,12 +235,20 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
     }
 
     /// 보내다 멈춘 바이트를 마저 보낸다.
+    ///
+    /// 패킷을 하나씩 쓴다(#217). TLS에서는 쓰기 하나가 기록 하나가 되고, SQL Server는 기록 하나에 패킷이 정확히 하나가 아니면
+    /// 연결을 끊는다. 앞 패킷을 내보낸 뒤에 써야 TLS의 버퍼가 차서 패킷이 두 기록으로 나뉘는 일이 없다.
     pub(crate) async fn finish(&mut self) -> io::Result<()> {
         if self.out.is_empty() {
             return Ok(());
         }
         while self.sent < self.out.len() {
-            let n = self.io.write(&self.out[self.sent..]).await?;
+            if self.sent == self.packet_end {
+                self.io.flush().await?;
+                let len = [self.out[self.sent + 2], self.out[self.sent + 3]];
+                self.packet_end += usize::from(u16::from_be_bytes(len));
+            }
+            let n = self.io.write(&self.out[self.sent..self.packet_end]).await?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -246,6 +257,7 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
         self.io.flush().await?;
         self.out.clear();
         self.sent = 0;
+        self.packet_end = 0;
         if self.out.capacity() > KEEP_CAPACITY {
             self.out = Vec::new();
         }
@@ -256,9 +268,11 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+    use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, duplex};
     use tokio::time::timeout;
 
     use super::{HEADER, Message, RESPONSE, Reader, Sender, frame};
@@ -357,6 +371,56 @@ mod tests {
                 }
             };
             assert_eq!(err.kind(), expected, "{bytes:?}");
+        }
+    }
+
+    /// TLS처럼 쓰기마다 기록을 하나 만든다. 버퍼에 빈 만큼만 받고, 비워야 다시 받는다.
+    #[derive(Default)]
+    struct Records {
+        made: Vec<Vec<u8>>,
+        buffered: usize,
+    }
+
+    impl Records {
+        const ROOM: usize = 100;
+    }
+
+    impl AsyncWrite for &mut Records {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let taken = bytes.len().min(Records::ROOM - self.buffered);
+            self.buffered += taken;
+            self.made.push(bytes[..taken].to_vec());
+            Poll::Ready(Ok(taken))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.buffered = 0;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 기록 하나에 패킷이 둘 들거나 패킷이 두 기록으로 나뉘면 서버가 연결을 끊는다(#217).
+    #[tokio::test]
+    async fn each_packet_is_one_tls_record() {
+        let mut records = Records::default();
+        let mut sender = Sender::new(&mut records, 64);
+
+        sender.send(Message::SqlBatch, &[7; 500]).await.unwrap();
+        sender.send(Message::Attention, &[]).await.unwrap();
+
+        let lens: Vec<_> = records.made.iter().map(Vec::len).collect();
+        assert_eq!(lens, [64, 64, 64, 64, 64, 64, 64, 64, 60, 8]);
+        for record in &records.made {
+            let len = u16::from_be_bytes([record[2], record[3]]);
+            assert_eq!(usize::from(len), record.len());
         }
     }
 
