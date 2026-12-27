@@ -7,6 +7,7 @@
 mod backup;
 mod catalog;
 mod comment;
+mod compare;
 mod complete;
 mod connection;
 mod copy_out;
@@ -53,6 +54,10 @@ pub use catalog::{
     sort_objects,
 };
 pub use comment::{CommentEdit, toggle_line_comments};
+pub use compare::{
+    Aspect, Change, DiffCounts, DiffPlace, PartNames, Presence, RelationDiff, SchemaDiff, compare,
+    compare_one, compare_relations,
+};
 pub use complete::{
     BuiltinFunction, CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn,
     DerivedColumns, DerivedKind, ExpectedObject, FunctionKind, KeywordCase, KeywordCaseMode,
