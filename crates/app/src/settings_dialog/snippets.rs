@@ -13,13 +13,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, px,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
+    px,
 };
 
 use crate::single_line::single_line_input;
 
-const LIST_WIDTH: Pixels = px(112.);
+const LIST_WIDTH: Pixels = px(176.);
 const LIST_HEIGHT: Pixels = px(300.);
 
 /// 저장할 수 없는 이유.
@@ -80,6 +81,7 @@ pub struct SnippetForm {
     name: Entity<InputState>,
     about: Entity<InputState>,
     body: Entity<TextareaState>,
+    scroll: ScrollHandle,
     _subscriptions: [Subscription; 3],
 }
 
@@ -109,6 +111,7 @@ impl SnippetForm {
             name,
             about,
             body,
+            scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         form.set(saved, window, cx);
@@ -170,6 +173,7 @@ impl SnippetForm {
         });
         self.body
             .update(cx, |input, cx| input.set_value(body.to_owned(), window, cx));
+        self.scroll.scroll_to_item(ix);
         cx.notify();
     }
 
@@ -193,23 +197,44 @@ impl SnippetForm {
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
+        let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
         let rows = self.snippets.iter().enumerate().map(|(ix, snippet)| {
-            let name = if snippet.name.is_empty() {
-                tr!("(이름 없음)", "(no name)").to_owned()
+            let name: SharedString = if snippet.name.is_empty() {
+                tr!("(이름 없음)", "(no name)").into()
             } else {
-                snippet.name.to_string()
+                snippet.name.to_string().into()
             };
+            let about: SharedString = snippet.about.to_string().into();
             Button::new(("settings-snippet", ix))
                 .ghost()
                 .small()
                 .w_full()
-                .label(name)
+                .accessibility_label(format!("{name} {about}"))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            Label::new(name)
+                                .id(("settings-snippet-row", ix))
+                                .flex_none(),
+                        )
+                        .child(
+                            Label::new(about)
+                                .id(("settings-snippet-note", ix))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted),
+                        ),
+                )
                 .selected(self.chosen == Some(ix))
                 .on_click(cx.listener(move |form, _, window, cx| form.choose(ix, window, cx)))
         });
         v_flex()
             .id("settings-snippets")
+            .test_support()
             .w(LIST_WIDTH)
             .h(LIST_HEIGHT)
             .flex_none()
@@ -219,6 +244,7 @@ impl SnippetForm {
             .border_color(border)
             .rounded_md()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .children(rows)
     }
 

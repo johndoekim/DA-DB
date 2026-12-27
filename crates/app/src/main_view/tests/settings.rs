@@ -443,6 +443,32 @@ fn an_added_snippet_is_saved_and_used(cx: &mut TestAppContext) {
     assert_eq!(read_settings(fx.dir.path()).settings.snippets, None);
 }
 
+/// 목록이 길어 끝이 가려 있어도, 추가하면 새 줄이 다 보인다.
+#[gpui_kit::test]
+fn an_added_snippet_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let (handle, _view, _fx) = open_with_settings(cx, "version = 5\n");
+    open_snippets(cx, handle);
+    for _ in 0..3 {
+        click(cx, handle, "settings-snippet-add");
+        cx.run_until_parked();
+        type_keys(cx, handle, "zz");
+    }
+    let last = dadb_core::builtin_snippets().len() + 2;
+    let (view_box, row) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find("settings-snippets").bounds(),
+                window.find(("settings-snippet", last)).bounds(),
+            )
+        })
+        .unwrap();
+    assert!(
+        view_box.top() <= row.top() && row.bottom() <= view_box.bottom(),
+        "{view_box:?} {row:?}"
+    );
+}
+
 /// 저장할 수 없는 이름이면 다른 묶음에서도 이유가 보이고 저장이 막힌다. 그 템플릿을 지우면 풀린다.
 #[gpui_kit::test]
 fn a_taken_name_blocks_saving(cx: &mut TestAppContext) {
