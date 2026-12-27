@@ -5,6 +5,7 @@
 //! 않는다. 이 드라이버는 둘 다 켜지 않아, 서버가 한 번에 문장 하나만 실행하고 클라이언트 파일을 읽지 않는다.
 //! TLS는 PostgreSQL 드라이버와 같은 설정(`dadb-driver-net`)이다.
 
+mod activity;
 mod auth;
 mod backup;
 mod cancel;

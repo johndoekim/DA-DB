@@ -5,13 +5,14 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 
 use dadb_core::{
-    BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
+    Activity, BoxError, CancelHandle, ChunkLimit, ClientCopy, ColumnInfo, ColumnMeta, ColumnOrigin,
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
     FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
     OriginName, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
     RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SchemaOutline,
-    SqlDialect, TableShape, Text, TransactionStatus, TransactionWatch, Transport,
-    begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
+    SessionKey, SessionStop, SessionTools, SqlDialect, StopOutcome, TableShape, Text,
+    TransactionStatus, TransactionWatch, Transport, begins_implicitly, client_copy, is_commit,
+    is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -19,6 +20,7 @@ use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{Client, Column, RowStream, SimpleQueryMessage, Statement};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+use crate::activity;
 use crate::cancel::{CancelTarget, PgCancelHandle};
 use crate::catalog;
 use crate::copy_out;
@@ -386,6 +388,22 @@ impl Connection for PgConnection {
 
     async fn databases(&mut self) -> Result<Vec<DatabaseInfo>, QueryError> {
         catalog::databases(&self.client, &self.cancel).await
+    }
+
+    fn session_tools(&self) -> SessionTools {
+        SessionTools::CancelAndEnd
+    }
+
+    async fn activity(&mut self) -> Result<Activity, QueryError> {
+        activity::activity(&self.client, &self.cancel).await
+    }
+
+    async fn stop_session(
+        &mut self,
+        key: &SessionKey,
+        stop: SessionStop,
+    ) -> Result<StopOutcome, QueryError> {
+        activity::stop(&self.client, &self.cancel, key, stop).await
     }
 
     async fn relations(&mut self, schema: &str) -> Result<Vec<RelationInfo>, QueryError> {

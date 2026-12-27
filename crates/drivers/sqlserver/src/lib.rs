@@ -6,6 +6,7 @@
 //!
 //! SQL 로그인만 받는다. Windows 통합 인증, 명명된 인스턴스(SQL Browser), TDS 8.0(`Encrypt=Strict`)은 지원하지 않는다.
 
+mod activity;
 mod cancel;
 mod catalog;
 mod collation;
