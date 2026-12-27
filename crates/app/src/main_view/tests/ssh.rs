@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, KNOWN_HOSTS_FILE, NetworkProfile,
-    PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, TypedPassword,
-    TypedSecrets, secret_changes,
+    PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, SshServerProfile,
+    TypedPassword, TypedSecrets, secret_changes,
 };
 use dadb_core::{
     AccessMode, LoginMethod, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport,
@@ -80,13 +80,13 @@ fn save_ssh_profile(
             password,
             tls: TlsMode::Prefer,
             client_cert: None,
-            ssh: Some(SshProfile {
+            ssh: Some(Box::new(SshProfile::direct(SshServerProfile {
                 host: "bastion.example.com".into(),
                 port: 2222,
                 user: "dev".into(),
                 auth,
                 secret,
-            }),
+            }))),
         }),
         access: AccessMode::ReadWrite,
         tag: ConnectionTag::Untagged,
@@ -98,6 +98,7 @@ fn save_ssh_profile(
         ssh_password: SSH_SECRET,
         ssh_passphrase: SSH_SECRET,
         client_key_passphrase: "",
+        jumps: &[],
     };
     let secrets = secret_changes(None, &profile, &typed);
     store.update(cx, |store, cx| store.upsert(profile, secrets, cx));

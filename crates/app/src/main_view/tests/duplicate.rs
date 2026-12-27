@@ -3,6 +3,7 @@
 use dadb_config::{
     ConnectionFolder, ConnectionId, ConnectionList, ConnectionProfile, ConnectionTag, FolderId,
     NetworkProfile, PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile,
+    SshServerProfile,
 };
 use dadb_core::{AccessMode, CommitMode, LoginMethod, Password, TlsMode};
 use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
@@ -28,13 +29,13 @@ fn production(id: u64) -> ConnectionProfile {
             password: PasswordStorage::Keychain,
             tls: TlsMode::Require,
             client_cert: None,
-            ssh: Some(SshProfile {
+            ssh: Some(Box::new(SshProfile::direct(SshServerProfile {
                 host: "bastion".into(),
                 port: 2222,
                 user: "jump".into(),
                 auth: SshAuthProfile::Password,
                 secret: PasswordStorage::Keychain,
-            }),
+            }))),
         }),
         access: AccessMode::ReadOnly,
         tag: ConnectionTag::Production,

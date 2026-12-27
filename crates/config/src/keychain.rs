@@ -1,4 +1,5 @@
-//! OS 키체인에 둔 연결의 비밀값: DB 비밀번호, SSH 비밀번호, SSH 키 암호, 클라이언트 인증서의 키 암호.
+//! OS 키체인에 둔 연결의 비밀값: DB 비밀번호, SSH 비밀번호, SSH 키 암호, 클라이언트 인증서의 키 암호, 점프 서버의
+//! 비밀번호와 키 암호.
 //!
 //! 항목 이름은 서비스 [`KEYCHAIN_SERVICE`], 사용자 `connection/{id}/{종류}`다([`SecretKind`]). 이름을 바꿔도
 //! 비밀값이 따라가게 연결 id를 쓴다.
@@ -13,12 +14,13 @@ use dadb_core::{Password, tr, tr_format};
 use keyring_core::{CredentialStore, Entry, Error};
 
 use crate::profile::ConnectionId;
+use crate::ssh::{JumpSlot, MAX_JUMPS};
 
 /// 키체인 항목의 서비스 이름.
 pub const KEYCHAIN_SERVICE: &str = "DA-DB";
 
 /// 연결 하나가 키체인에 두는 비밀값의 종류.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretKind {
     /// DB 비밀번호.
     Password,
@@ -28,16 +30,54 @@ pub enum SecretKind {
     SshPassphrase,
     /// 클라이언트 인증서 개인 키의 암호(#182).
     ClientKeyPassphrase,
+    /// 이 번호의 점프 서버의 비밀번호(#183).
+    JumpPassword(JumpSlot),
+    /// 이 번호의 점프 서버에 쓰는 개인 키의 암호.
+    JumpPassphrase(JumpSlot),
 }
+
+/// 점프 서버의 것이 아닌 종류의 수.
+const FIXED_KINDS: usize = 4;
 
 impl SecretKind {
     /// 모든 종류. 연결을 지울 때 모두 지운다.
-    pub const ALL: [SecretKind; 4] = [
-        SecretKind::Password,
-        SecretKind::SshPassword,
-        SecretKind::SshPassphrase,
-        SecretKind::ClientKeyPassphrase,
-    ];
+    pub const ALL: [SecretKind; FIXED_KINDS + 2 * MAX_JUMPS] = {
+        let mut all = [SecretKind::Password; FIXED_KINDS + 2 * MAX_JUMPS];
+        all[1] = SecretKind::SshPassword;
+        all[2] = SecretKind::SshPassphrase;
+        all[3] = SecretKind::ClientKeyPassphrase;
+        let mut at = 0;
+        while at < MAX_JUMPS {
+            all[FIXED_KINDS + at] = SecretKind::JumpPassword(JumpSlot::ALL[at]);
+            all[FIXED_KINDS + MAX_JUMPS + at] = SecretKind::JumpPassphrase(JumpSlot::ALL[at]);
+            at += 1;
+        }
+        all
+    };
+
+    /// 점프 서버의 비밀값이면 그 번호.
+    #[must_use]
+    pub fn jump(self) -> Option<JumpSlot> {
+        match self {
+            Self::JumpPassword(slot) | Self::JumpPassphrase(slot) => Some(slot),
+            Self::Password
+            | Self::SshPassword
+            | Self::SshPassphrase
+            | Self::ClientKeyPassphrase => None,
+        }
+    }
+
+    /// [`SecretKind::ALL`]에서의 자리.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Password => 0,
+            Self::SshPassword => 1,
+            Self::SshPassphrase => 2,
+            Self::ClientKeyPassphrase => 3,
+            Self::JumpPassword(slot) => FIXED_KINDS + slot.index(),
+            Self::JumpPassphrase(slot) => FIXED_KINDS + MAX_JUMPS + slot.index(),
+        }
+    }
 
     /// 화면에 보일 이름.
     #[must_use]
@@ -52,6 +92,8 @@ impl SecretKind {
                     "client certificate key passphrase"
                 )
             }
+            Self::JumpPassword(_) => tr!("점프 서버 비밀번호", "jump server password"),
+            Self::JumpPassphrase(_) => tr!("점프 서버 키 암호", "jump server key passphrase"),
         }
     }
 
@@ -62,6 +104,12 @@ impl SecretKind {
             Self::SshPassword => "ssh-password",
             Self::SshPassphrase => "ssh-passphrase",
             Self::ClientKeyPassphrase => "client-key-passphrase",
+            Self::JumpPassword(slot) => {
+                return format!("connection/{id}/jump-{}-password", slot.number());
+            }
+            Self::JumpPassphrase(slot) => {
+                return format!("connection/{id}/jump-{}-passphrase", slot.number());
+            }
         };
         format!("connection/{id}/{name}")
     }
@@ -80,13 +128,13 @@ impl Secrets {
 
     /// `kind`의 비밀값을 넣는다. 있던 것은 바꾼다.
     pub fn set(&mut self, kind: SecretKind, secret: Password) {
-        self.0[kind as usize] = Some(secret);
+        self.0[kind.index()] = Some(secret);
     }
 
     /// `kind`의 비밀값. 모으지 못했거나 그 연결이 쓰지 않으면 `None`이다.
     #[must_use]
     pub fn get(&self, kind: SecretKind) -> Option<&Password> {
-        self.0[kind as usize].as_ref()
+        self.0[kind.index()].as_ref()
     }
 
     /// `other`를 더한다. 같은 종류가 둘 다 있으면 `other`의 것이다.
@@ -392,6 +440,7 @@ mod tests {
 
     use super::{InjectedFailure, KEYCHAIN_SERVICE, Keychain, KeychainError, SecretKind, Secrets};
     use crate::profile::ConnectionId;
+    use crate::ssh::{JumpSlot, MAX_JUMPS};
 
     const ID: ConnectionId = ConnectionId(7);
 
@@ -400,6 +449,20 @@ mod tests {
             .get_secret(id, SecretKind::Password)
             .unwrap()
             .map(|password| password.expose().to_owned())
+    }
+
+    /// 종류마다 자리가 하나씩이다. 겹치면 한 서버의 비밀번호를 다른 서버에 보낸다.
+    #[test]
+    fn every_kind_has_its_own_place() {
+        let all: Secrets = SecretKind::ALL
+            .into_iter()
+            .map(|kind| (kind, Password::new(format!("{kind:?}"))))
+            .collect();
+
+        for kind in SecretKind::ALL {
+            let secret = all.get(kind).map(Password::expose);
+            assert_eq!(secret, Some(format!("{kind:?}").as_str()));
+        }
     }
 
     /// 키체인에서 얻은 것과 물어서 얻은 것을 합친다. 한쪽에만 있는 종류는 그대로다.
@@ -422,7 +485,8 @@ mod tests {
         let all = stored.merged(typed);
 
         let shown = SecretKind::ALL.map(|kind| all.get(kind).map(Password::expose));
-        assert_eq!(shown, [Some("db"), None, Some("ssh 2"), Some("cert")]);
+        assert_eq!(shown[..4], [Some("db"), None, Some("ssh 2"), Some("cert")]);
+        assert_eq!(shown[4..], [None; 2 * MAX_JUMPS]);
     }
 
     #[test]
@@ -517,6 +581,18 @@ mod tests {
             (SecretKind::Password, "connection/42/password"),
             (SecretKind::SshPassword, "connection/42/ssh-password"),
             (SecretKind::SshPassphrase, "connection/42/ssh-passphrase"),
+            (
+                SecretKind::ClientKeyPassphrase,
+                "connection/42/client-key-passphrase",
+            ),
+            (
+                SecretKind::JumpPassword(JumpSlot::ALL[0]),
+                "connection/42/jump-1-password",
+            ),
+            (
+                SecretKind::JumpPassphrase(JumpSlot::ALL[4]),
+                "connection/42/jump-5-passphrase",
+            ),
         ] {
             keychain
                 .set_secret(ConnectionId(42), kind, &Password::new(account))

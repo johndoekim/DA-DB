@@ -1,8 +1,8 @@
 //! 연결 편집 대화상자의 "SSH 터널" 탭.
 
 use dadb_config::{
-    ConnectionProfile, PasswordStorage, SSH_DEFAULT_PORT, SecretKind, SshAuthKind, SshAuthProfile,
-    SshInput,
+    ConnectionProfile, JumpServers, JumpSlot, PasswordStorage, SSH_DEFAULT_PORT, SecretKind,
+    SshAuthKind, SshAuthProfile, SshInput, SshServerInput, SshServerProfile,
 };
 use dadb_core::{Text, tr};
 use gpui_kit::component::button::Button;
@@ -49,6 +49,8 @@ pub struct SshForm {
     keychain_supported: bool,
     /// 편집이면 키체인에 이미 있는 비밀값의 종류. 같은 방식이면 비워 두어도 남는다.
     kept: Option<SecretKind>,
+    /// 점프 서버.
+    jumps: JumpServers,
     _auth_events: Subscription,
 }
 
@@ -60,15 +62,16 @@ impl SshForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let ssh = profile.and_then(ConnectionProfile::ssh);
-        let auth = ssh.map_or(SshAuthKind::Password, |ssh| SshAuthKind::of(&ssh.auth));
-        let key_file = match ssh.map(|ssh| &ssh.auth) {
+        let server = ssh.map(|ssh| &ssh.server);
+        let auth = server.map_or(SshAuthKind::Password, |ssh| SshAuthKind::of(&ssh.auth));
+        let key_file = match server.map(|ssh| &ssh.auth) {
             Some(SshAuthProfile::KeyFile { path }) => path.display().to_string(),
-            Some(SshAuthProfile::Password) | None => String::new(),
+            Some(SshAuthProfile::Password | SshAuthProfile::Agent) | None => String::new(),
         };
-        let port = ssh.map_or(SSH_DEFAULT_PORT, |ssh| ssh.port).to_string();
-        let host = ssh.map_or("", |ssh| ssh.host.as_str());
-        let user = ssh.map_or("", |ssh| ssh.user.as_str());
-        let storage = ssh.map(|ssh| ssh.secret);
+        let port = server.map_or(SSH_DEFAULT_PORT, |ssh| ssh.port).to_string();
+        let host = server.map_or("", |ssh| ssh.host.as_str());
+        let user = server.map_or("", |ssh| ssh.user.as_str());
+        let storage = server.map(|ssh| ssh.secret);
         let kept = profile
             .filter(|_| storage == Some(PasswordStorage::Keychain))
             .and_then(ConnectionProfile::ssh_secret_kind);
@@ -90,6 +93,7 @@ impl SshForm {
             },
             keychain_supported,
             kept,
+            jumps: ssh.map_or_else(JumpServers::default, |ssh| ssh.jumps.clone()),
             _auth_events: auth_events,
         };
         form.apply_states(window, cx);
@@ -101,12 +105,15 @@ impl SshForm {
         let value = |state: &Entity<InputState>| state.read(cx).value().to_string();
         SshInput {
             enabled: self.enabled,
-            host: value(&self.host),
-            port: value(&self.port),
-            user: value(&self.user),
-            auth: self.auth,
-            key_file: value(&self.key_file),
-            secret: self.storage,
+            server: SshServerInput {
+                host: value(&self.host),
+                port: value(&self.port),
+                user: value(&self.user),
+                auth: self.auth,
+                key_file: value(&self.key_file),
+                secret: self.storage,
+            },
+            jumps: self.jumps.clone(),
         }
     }
 
@@ -120,20 +127,37 @@ impl SshForm {
         self.passphrase.read(cx).value()
     }
 
-    /// 지금 방식의 비밀값 칸.
-    fn secret_input(&self) -> &Entity<InputState> {
+    /// 지금 방식의 비밀값 칸. 에이전트 방식은 비밀값이 없다.
+    fn secret_input(&self) -> Option<&Entity<InputState>> {
         match self.auth {
-            SshAuthKind::Password => &self.password,
-            SshAuthKind::Key => &self.passphrase,
+            SshAuthKind::Password => Some(&self.password),
+            SshAuthKind::Key => Some(&self.passphrase),
+            SshAuthKind::Agent => None,
         }
     }
 
-    /// 연결할 때 묻는 비밀값의 종류. 터널을 쓰지 않거나 키체인에 두면 없다.
-    pub fn asked_kind(&self) -> Option<SecretKind> {
-        (self.enabled && self.storage == PasswordStorage::Ask).then_some(match self.auth {
-            SshAuthKind::Password => SecretKind::SshPassword,
-            SshAuthKind::Key => SecretKind::SshPassphrase,
-        })
+    /// 연결할 때 묻는 비밀값의 종류. 거칠 순서대로다. 터널을 쓰지 않거나 키체인에 두면 없다.
+    pub fn asked_kinds(&self) -> Vec<SecretKind> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let server = match self.auth {
+            SshAuthKind::Password => Some(SecretKind::SshPassword),
+            SshAuthKind::Key => Some(SecretKind::SshPassphrase),
+            SshAuthKind::Agent => None,
+        };
+        let jumps = (self.jumps.iter()).filter_map(|jump| {
+            let kind = jump.server.auth.jump_secret(jump.slot)?;
+            (jump.server.secret == PasswordStorage::Ask).then_some(kind)
+        });
+        jumps
+            .chain(server.filter(|_| self.storage == PasswordStorage::Ask))
+            .collect()
+    }
+
+    /// `slot`의 점프 서버의 주소.
+    pub fn jump_address(&self, slot: JumpSlot) -> Option<String> {
+        self.jumps.get(slot).map(SshServerProfile::address)
     }
 
     fn set_enabled(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -209,8 +233,10 @@ impl SshForm {
     /// 지금 방식의 비밀값 칸의 안내.
     #[cfg(test)]
     pub fn secret_placeholder(&self, cx: &App) -> String {
-        let state = self.secret_input().read(cx);
-        state.presentation().placeholder().to_string()
+        self.secret_input().map_or_else(String::new, |state| {
+            let state = state.read(cx);
+            state.presentation().placeholder().to_string()
+        })
     }
 
     #[cfg(test)]
@@ -250,10 +276,12 @@ impl SshForm {
             )
     }
 
-    /// 지금 방식의 비밀번호나 키 암호 칸과 키체인에 저장할지.
-    fn render_secret(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 지금 방식의 비밀번호나 키 암호 칸과 키체인에 저장할지. 에이전트 방식은 비밀값이 없다.
+    fn render_secret(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let muted = cx.theme().muted_foreground;
+        let state = self.secret_input()?;
         let (label, id, save_label) = match self.auth {
+            SshAuthKind::Agent => return None,
             SshAuthKind::Password => (
                 tr!("SSH 비밀번호", "SSH password"),
                 "conn-form-ssh-password",
@@ -272,23 +300,25 @@ impl SshForm {
             .on_click(cx.listener(|this, checked: &bool, window, cx| {
                 this.set_save_secret(*checked, window, cx);
             }));
-        v_flex()
-            .gap_2()
-            .child(field(
-                label,
-                id,
-                self.secret_input(),
-                !self.enabled || self.storage == PasswordStorage::Ask,
-            ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .pl(indent())
-                    .child(save)
-                    .when(!self.keychain_supported, |row| {
-                        row.child(Label::new(KEYCHAIN_UNSUPPORTED.get()).text_color(muted))
-                    }),
-            )
+        Some(
+            v_flex()
+                .gap_2()
+                .child(field(
+                    label,
+                    id,
+                    state,
+                    !self.enabled || self.storage == PasswordStorage::Ask,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .pl(indent())
+                        .child(save)
+                        .when(!self.keychain_supported, |row| {
+                            row.child(Label::new(KEYCHAIN_UNSUPPORTED.get()).text_color(muted))
+                        }),
+                ),
+        )
     }
 }
 
@@ -361,7 +391,7 @@ impl Render for SshForm {
                     ),
             )
             .children(key_file)
-            .child(self.render_secret(cx))
+            .children(self.render_secret(cx))
             .child(Label::new(TARGET_HELP.get()).text_xs().text_color(muted))
     }
 }

@@ -23,7 +23,10 @@ use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage, ProfileInput, SecretChanges,
     TlsKind, build_profile,
 };
-use crate::ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshInput};
+use crate::ssh::{
+    JumpServers, MAX_JUMPS, SSH_DEFAULT_PORT, SshAuthKind, SshInput, SshServerInput,
+    check_ssh_server,
+};
 
 /// DBeaver (provider, driver) → DA-DB 드라이버. DB를 더할 때는 여기에 한 줄을 더한다(앱은 고치지 않는다).
 struct Database {
@@ -108,9 +111,6 @@ const BUILTIN_TYPES: [BuiltinType; 3] = [
     },
 ];
 
-/// DBeaver 앱이 `jumpServer.count`가 없을 때 읽는 점프 서버 수(`SSHUtils.MAX_JUMP_SERVERS`).
-const MAX_JUMP_SERVERS: u32 = 5;
-
 pub(super) const DUPLICATE_NOTE: Text = Text::new(
     "같은 이름의 연결이 있습니다. 선택하면 이름에 번호를 붙입니다",
     "A connection with this name already exists. If you select this one, a number is added to its \
@@ -128,6 +128,10 @@ const NO_PASSWORD_NOTE: Text = Text::new(
 const NO_SSH_PASSWORD_NOTE: Text = Text::new(
     "DBeaver에 저장된 SSH 비밀번호가 없어 연결할 때 묻습니다",
     "DBeaver has no saved SSH password, so you will be asked when you connect",
+);
+const NO_JUMP_PASSWORD_NOTE: Text = Text::new(
+    "DBeaver에 저장된 점프 서버 비밀번호가 없어 연결할 때 묻습니다",
+    "DBeaver has no saved jump server password, so you will be asked when you connect",
 );
 const BOOTSTRAP_NOTE: Text = Text::new(
     "연결 시작 설정(기본 스키마·카탈로그, 시작 쿼리, 격리 수준)은 옮기지 않았습니다",
@@ -462,15 +466,7 @@ fn fill_network(
         secrets.set(SecretKind::ClientKeyPassphrase, Password::new(""));
     }
     if let Some(handler) = ssh {
-        let (ssh, secret) = ssh_input(handler, stored, keychain, notes)?;
-        if let Some(secret) = secret {
-            let kind = match ssh.auth {
-                SshAuthKind::Password => SecretKind::SshPassword,
-                SshAuthKind::Key => SecretKind::SshPassphrase,
-            };
-            secrets.set(kind, secret);
-        }
-        input.ssh = ssh;
+        input.ssh = ssh_input(handler, stored, keychain, &mut secrets, notes)?;
     }
     Ok(secrets)
 }
@@ -516,17 +512,30 @@ fn network_handlers<'a>(
     Ok(ssh)
 }
 
-/// SSH 터널이 점프 서버를 거치는지. DBeaver 앱(`SSHUtils.loadHostConfigurations`)은 `jumpServer.count`(없으면
-/// [`MAX_JUMP_SERVERS`])까지 `jumpServer{i}.enabled`가 켜진 동안 점프 서버를 읽는다. 수가 0보다 크면 켜짐 표시가
-/// 없어도 막는다(옛 꼴).
-fn uses_jump_server(handler: &Handler) -> bool {
-    match handler
+/// 켜진 점프 서버의 수. DBeaver 앱(`SSHUtils.loadHostConfigurations`)은 `jumpServer.count`(없으면 [`MAX_JUMPS`])까지
+/// `jumpServer{i}.enabled`가 켜진 동안 점프 서버를 읽는다. 수가 적혀 있는데 그만큼 켜져 있지 않으면 어느 서버를 거치는지
+/// 알 수 없어 옮기지 않는다.
+fn jump_count(handler: &Handler) -> Result<usize, String> {
+    let written = handler
         .text("jumpServer.count")
-        .and_then(|count| count.parse::<u32>().ok())
-    {
-        Some(count) => count > 0,
-        None => (0..MAX_JUMP_SERVERS)
-            .any(|index| handler.flag(&format!("jumpServer{index}.enabled")) == Some(true)),
+        .and_then(|count| count.parse::<usize>().ok());
+    if written.is_some_and(|count| count > MAX_JUMPS) {
+        return Err(tr_format!(
+            "SSH 점프 서버가 {MAX_JUMPS}개를 넘어 옮기지 못합니다",
+            "It has more than {MAX_JUMPS} SSH jump servers, so it cannot be imported"
+        ));
+    }
+    let enabled = (0..MAX_JUMPS)
+        .take_while(|index| handler.flag(&format!("jumpServer{index}.enabled")) == Some(true))
+        .count();
+    match written {
+        Some(count) if count > enabled => Err(tr_format!(
+            "SSH 점프 서버 {}의 설정이 없어 옮기지 못합니다",
+            "The settings of SSH jump server {} are missing, so it cannot be imported",
+            enabled + 1
+        )),
+        Some(count) => Ok(count),
+        None => Ok(enabled),
     }
 }
 
@@ -623,20 +632,14 @@ fn db_password(
     }
 }
 
-/// SSH 칸과 옮길 비밀값(SSH 비밀번호나 키 암호). 옮기지 못하는 터널이면 까닭.
+/// SSH 칸. 키체인에 넣을 비밀값(서버마다 비밀번호나 키 암호)은 `secrets`에 넣는다. 옮기지 못하는 터널이면 까닭.
 fn ssh_input(
     handler: &Handler,
     stored: super::credentials::StoredSecrets,
     keychain: bool,
+    secrets: &mut Secrets,
     notes: &mut Vec<String>,
-) -> Result<(SshInput, Option<Password>), String> {
-    if uses_jump_server(handler) {
-        return Err(tr!(
-            "SSH 점프 서버는 옮기지 못합니다",
-            "SSH jump servers cannot be imported"
-        )
-        .to_owned());
-    }
+) -> Result<SshInput, String> {
     if handler.text("remoteHost").is_some() || handler.text("remotePort").is_some() {
         return Err(tr!(
             "SSH 터널의 원격 주소 지정(remoteHost, remotePort)은 옮기지 못합니다",
@@ -644,14 +647,91 @@ fn ssh_input(
         )
         .to_owned());
     }
-    let auth_type = handler
-        .text("authType")
-        .unwrap_or_else(|| "PASSWORD".to_owned());
+    let mut jumps = JumpServers::default();
+    for (index, jump) in stored
+        .jumps
+        .into_iter()
+        .enumerate()
+        .take(jump_count(handler)?)
+    {
+        let in_server = |reason: String| {
+            tr_format!(
+                "SSH 점프 서버 {}: {reason}",
+                "SSH jump server {}: {reason}",
+                index + 1
+            )
+        };
+        let source = SshSource {
+            handler,
+            prefix: format!("jumpServer{index}."),
+            user: handler.text(&format!("jumpServer{index}.name")),
+            password: jump.password,
+            key_inside: jump.key_inside,
+            // DBeaver 앱은 점프 서버의 비밀번호를 늘 저장한다.
+            saved: keychain,
+        };
+        let (input, secret) =
+            ssh_server(source, NO_JUMP_PASSWORD_NOTE, notes).map_err(in_server)?;
+        let server = check_ssh_server(&input).map_err(|err| in_server(err.text().to_owned()))?;
+        let auth = server.auth.clone();
+        // 많아야 MAX_JUMPS개라 늘 들어간다.
+        if let (Some(slot), Some(secret)) = (jumps.add(server), secret)
+            && let Some(kind) = auth.jump_secret(slot)
+        {
+            secrets.set(kind, secret);
+        }
+    }
+    let source = SshSource {
+        handler,
+        prefix: String::new(),
+        user: stored.ssh_user.or_else(|| handler.text("user")),
+        password: stored.ssh_password,
+        key_inside: stored.ssh_key_inside,
+        saved: keychain && handler.save_password,
+    };
+    let (server, secret) = ssh_server(source, NO_SSH_PASSWORD_NOTE, notes)?;
+    let kind = match server.auth {
+        SshAuthKind::Password => Some(SecretKind::SshPassword),
+        SshAuthKind::Key => Some(SecretKind::SshPassphrase),
+        SshAuthKind::Agent => None,
+    };
+    if let (Some(kind), Some(secret)) = (kind, secret) {
+        secrets.set(kind, secret);
+    }
+    Ok(SshInput {
+        enabled: true,
+        server,
+        jumps,
+    })
+}
+
+/// `DBeaver`의 SSH 서버 하나를 읽을 곳.
+struct SshSource<'a> {
+    handler: &'a Handler,
+    /// 처리기 속성 이름의 앞부분. 점프 서버는 `jumpServer0.` 꼴이고, 마지막 서버는 비었다.
+    prefix: String,
+    user: Option<String>,
+    /// 저장된 비밀번호나 키 암호.
+    password: Option<Password>,
+    /// 키를 DBeaver 안에 두었는지.
+    key_inside: bool,
+    /// 비밀값을 키체인에 옮길지.
+    saved: bool,
+}
+
+/// SSH 서버 하나의 칸과 옮길 비밀값. 비밀번호 방식인데 저장된 비밀번호가 없으면 `no_password`를 알린다.
+fn ssh_server(
+    source: SshSource<'_>,
+    no_password: Text,
+    notes: &mut Vec<String>,
+) -> Result<(SshServerInput, Option<Password>), String> {
+    let text = |key: &str| source.handler.text(&format!("{}{key}", source.prefix));
+    let auth_type = text("authType").unwrap_or_else(|| "PASSWORD".to_owned());
     let (auth, key_file) = match auth_type.as_str() {
         "PASSWORD" => (SshAuthKind::Password, String::new()),
-        "PUBLIC_KEY" => match handler.text("keyPath") {
+        "PUBLIC_KEY" => match text("keyPath") {
             Some(path) => (SshAuthKind::Key, path),
-            None if handler.text("keyValue").is_some() => {
+            None if source.key_inside || text("keyValue").is_some() => {
                 return Err(tr!(
                     "SSH 키가 파일이 아니라 DBeaver 안에 저장되어 있어 옮기지 못합니다",
                     "The SSH key is stored inside DBeaver instead of in a file, so it cannot \
@@ -661,13 +741,7 @@ fn ssh_input(
             }
             None => (SshAuthKind::Key, String::new()),
         },
-        "AGENT" => {
-            return Err(tr!(
-                "SSH 에이전트 인증은 옮기지 못합니다",
-                "SSH agent authentication cannot be imported"
-            )
-            .to_owned());
-        }
+        "AGENT" => (SshAuthKind::Agent, String::new()),
         other => {
             return Err(tr_format!(
                 "SSH 인증 방식({other})은 옮기지 못합니다",
@@ -675,28 +749,24 @@ fn ssh_input(
             ));
         }
     };
-    let user = stored
-        .ssh_user
-        .or_else(|| handler.text("user"))
-        .unwrap_or_default();
-    let saved = keychain && handler.save_password;
     // 키 방식에서 저장했는데 키 암호가 없으면 암호 없는 키다. DA-DB 새 연결처럼 빈 키 암호를 키체인에 둔다.
-    let secret = match (auth, stored.ssh_password) {
-        (_, Some(secret)) if saved => Some(secret),
-        (SshAuthKind::Key, None) if saved => Some(Password::new("")),
-        (SshAuthKind::Password, None) if saved => {
-            notes.push(NO_SSH_PASSWORD_NOTE.get().to_owned());
+    let secret = match (auth, source.password) {
+        (SshAuthKind::Agent, _) => None,
+        (_, Some(secret)) if source.saved => Some(secret),
+        (SshAuthKind::Key, None) if source.saved => Some(Password::new("")),
+        (SshAuthKind::Password, None) if source.saved => {
+            let note = no_password.get();
+            if !notes.iter().any(|noted| noted == note) {
+                notes.push(note.to_owned());
+            }
             None
         }
         _ => None,
     };
-    let input = SshInput {
-        enabled: true,
-        host: handler.text("host").unwrap_or_default(),
-        port: handler
-            .text("port")
-            .unwrap_or_else(|| SSH_DEFAULT_PORT.to_string()),
-        user,
+    let input = SshServerInput {
+        host: text("host").unwrap_or_default(),
+        port: text("port").unwrap_or_else(|| SSH_DEFAULT_PORT.to_string()),
+        user: source.user.unwrap_or_default(),
         auth,
         key_file,
         secret: if secret.is_some() {

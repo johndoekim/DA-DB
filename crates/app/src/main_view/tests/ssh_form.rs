@@ -221,16 +221,20 @@ fn saving_ssh_connection_writes_file_and_keychain(cx: &mut TestAppContext) {
     let profile = profiles(cx, &view).remove(0);
     let ssh = profile.ssh().expect("SSH 설정이 있어야 한다");
     assert_eq!(
-        (ssh.host.as_str(), ssh.port, ssh.user.as_str()),
+        (
+            ssh.server.host.as_str(),
+            ssh.server.port,
+            ssh.server.user.as_str()
+        ),
         ("bastion.example.com", 2222, "dev")
     );
     assert_eq!(
-        ssh.auth,
+        ssh.server.auth,
         SshAuthProfile::KeyFile {
             path: abs("id_ed25519").into()
         }
     );
-    assert_eq!(ssh.secret, PasswordStorage::Keychain);
+    assert_eq!(ssh.server.secret, PasswordStorage::Keychain);
     let file = fx.file();
     assert!(file.contains("[connections.ssh]"), "{file}");
     for leaked in ["key-pass", "db-pw", "ssh-pw"] {
@@ -341,7 +345,7 @@ fn editing_ssh_keeps_secret_when_left_blank(cx: &mut TestAppContext) {
     click(cx, handle, "conn-form-save");
     wait_saved(cx, &view);
 
-    assert_eq!(profiles(cx, &view)[0].ssh().unwrap().user, "ops");
+    assert_eq!(profiles(cx, &view)[0].ssh().unwrap().server.user, "ops");
     assert_eq!(
         secret(&fx, id, SecretKind::SshPassphrase).as_deref(),
         Some("key-pass")
