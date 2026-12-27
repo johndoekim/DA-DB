@@ -8,6 +8,7 @@
 //! - `stuck`: 답하지 않는다
 //! - `closed`: 닿지 않는다
 //! - `forbidden`: 포워딩을 막는다
+//! - `127.0.0.1`: 이 PC의 그 포트에 실제로 잇는다(점프 서버)
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -15,11 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use russh::server::{self, Auth, ChannelOpenHandle, Msg, Response, Session, VerifiedPublicKey};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
+use russh::server::{
+    self, Auth, ChannelOpenHandle, Msg, PublicKeyOffer, Response, Session, VerifiedPublicKey,
+};
 use russh::{Channel, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, MethodSet};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -37,6 +40,8 @@ pub(crate) enum Rule {
     },
     /// 아무 키나.
     AnyKey,
+    /// 이 키만.
+    Key(PublicKey),
     /// 키 방식만 내고 모두 거절한다.
     NoKey,
     /// 키를 받은 뒤 비밀번호도 요구한다.
@@ -50,6 +55,8 @@ pub(crate) struct Options {
     pub max_logins: usize,
     /// 이 순번(1부터)의 로그인은 인증 성공을 보낸 직후 끊는다.
     pub drop_after_auth: Option<usize>,
+    /// 거절이 이만큼 쌓이면 연결을 끊는다.
+    pub max_auth_attempts: usize,
 }
 
 impl Options {
@@ -59,6 +66,7 @@ impl Options {
             host_keys: vec![Algorithm::Ed25519],
             max_logins: usize::MAX,
             drop_after_auth: None,
+            max_auth_attempts: 10,
         }
     }
 }
@@ -66,6 +74,8 @@ impl Options {
 #[derive(Default)]
 struct State {
     log: Mutex<Vec<String>>,
+    /// 클라이언트가 받을지 물은 키의 지문. 물은 순서다.
+    offered: Mutex<Vec<String>>,
     logins: AtomicUsize,
     /// 세션마다 소켓을 옮기는 작업. 멈추면 그 세션의 소켓이 닫힌다.
     sockets: Mutex<Vec<AbortHandle>>,
@@ -99,12 +109,15 @@ impl TestServer {
         let offered: &[MethodKind] = match options.rule {
             Rule::Password(_) => &[MethodKind::Password, MethodKind::KeyboardInteractive],
             Rule::Interactive { .. } => &[MethodKind::KeyboardInteractive],
-            Rule::AnyKey | Rule::NoKey | Rule::KeyThenPassword => &[MethodKind::PublicKey],
+            Rule::AnyKey | Rule::Key(_) | Rule::NoKey | Rule::KeyThenPassword => {
+                &[MethodKind::PublicKey]
+            }
         };
         let config = Arc::new(server::Config {
             methods: MethodSet::from(offered),
             keys,
             auth_rejection_time: Duration::ZERO,
+            max_auth_attempts: options.max_auth_attempts,
             nodelay: true,
             ..Default::default()
         });
@@ -143,6 +156,11 @@ impl TestServer {
 
     pub(crate) fn log(&self) -> Vec<String> {
         self.state.log.lock().unwrap().clone()
+    }
+
+    /// 클라이언트가 받을지 물은 키의 지문. 키 파일 방식은 묻지 않는다.
+    pub(crate) fn offered(&self) -> Vec<String> {
+        self.state.offered.lock().unwrap().clone()
     }
 
     pub(crate) fn count(&self, event: &str) -> usize {
@@ -289,6 +307,22 @@ impl server::Handler for Peer {
         })
     }
 
+    async fn auth_publickey_offered(
+        &mut self,
+        _: &str,
+        key: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
+        self.state.offered.lock().unwrap().push(fingerprint);
+        Ok(match &self.rule {
+            Rule::Key(accepted) if accepted.key_data() != key.public_key.key_data() => {
+                Auth::reject()
+            }
+            Rule::NoKey => Auth::reject(),
+            _ => Auth::Accept,
+        })
+    }
+
     async fn auth_publickey(
         &mut self,
         _: &str,
@@ -296,7 +330,7 @@ impl server::Handler for Peer {
     ) -> Result<Auth, Self::Error> {
         self.state.record(format!("publickey {}", key.algorithm));
         Ok(match self.rule {
-            Rule::AnyKey => self.accept(),
+            Rule::AnyKey | Rule::Key(_) => self.accept(),
             Rule::KeyThenPassword => Auth::Reject {
                 proceed_with_methods: Some((&[MethodKind::Password][..]).into()),
                 partial_success: true,
@@ -369,6 +403,18 @@ impl server::Handler for Peer {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     drop((channel, reply));
+                });
+            }
+            "127.0.0.1" => {
+                let port = u16::try_from(port).unwrap();
+                let Ok(mut next) = TcpStream::connect((host, port)).await else {
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return Ok(());
+                };
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut channel = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut channel, &mut next).await;
                 });
             }
             _ => {

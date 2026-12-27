@@ -2278,7 +2278,7 @@ mod tests {
     use dadb_core::{
         AccessMode, ChunkLimit, CommandOutcome, CommitMode, ConnectError, ConnectionConfig,
         LoginMethod, NetworkTarget, Password, QueryError, ResultChunk, Route, SqlDialect, SshAuth,
-        SshConfig, SshFailure, Target, TlsMode, TransactionStatus, Transport,
+        SshConfig, SshFailure, SshServer, Target, TlsMode, TransactionStatus, Transport,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -4232,10 +4232,13 @@ mod tests {
         let request = TunnelRequest {
             opener: Arc::clone(opener) as Arc<dyn TunnelOpener>,
             config: SshConfig {
-                host: "bastion".into(),
-                port: 22,
-                user: "dev".into(),
-                auth: SshAuth::Password(Password::new("ssh-pw")),
+                jumps: Vec::new(),
+                server: SshServer {
+                    host: "bastion".into(),
+                    port: 22,
+                    user: "dev".into(),
+                    auth: SshAuth::Password(Password::new("ssh-pw")),
+                },
             },
         };
         (config, request)

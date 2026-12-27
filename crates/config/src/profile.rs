@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
     AccessMode, ClientCert, CommitMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget,
-    Password, Route, SshAuth, SshConfig, Target, TargetKind, TlsMode, split_instance, tr,
-    tr_format,
+    Password, Route, SshAuth, SshConfig, SshServer, Target, TargetKind, TlsMode, split_instance,
+    tr, tr_format,
 };
 use serde::{Deserialize, Serialize};
 
@@ -373,14 +373,17 @@ impl ConnectionProfile {
         let ssh = self.ssh()?;
         let secret = secrets.or_empty(self.ssh_secret_kind()?);
         Some(SshConfig {
-            host: ssh.host.clone(),
-            port: ssh.port,
-            user: ssh.user.clone(),
-            auth: match &ssh.auth {
-                SshAuthProfile::Password => SshAuth::Password(secret),
-                SshAuthProfile::KeyFile { path } => SshAuth::KeyFile {
-                    path: path.clone(),
-                    passphrase: secret,
+            jumps: Vec::new(),
+            server: SshServer {
+                host: ssh.host.clone(),
+                port: ssh.port,
+                user: ssh.user.clone(),
+                auth: match &ssh.auth {
+                    SshAuthProfile::Password => SshAuth::Password(secret),
+                    SshAuthProfile::KeyFile { path } => SshAuth::KeyFile {
+                        path: path.clone(),
+                        passphrase: secret,
+                    },
                 },
             },
         })
@@ -1596,16 +1599,20 @@ mod tests {
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
         let config = profile.ssh_config(&secrets).unwrap();
         assert_eq!(
-            (config.host.as_str(), config.port, config.user.as_str()),
+            (
+                config.server.host.as_str(),
+                config.server.port,
+                config.server.user.as_str()
+            ),
             ("bastion.example.com", 2222, "dev")
         );
-        assert!(matches!(config.auth, SshAuth::Password(p) if p.expose() == "ssh-s3cr3t"));
+        assert!(matches!(config.server.auth, SshAuth::Password(p) if p.expose() == "ssh-s3cr3t"));
 
         typed.ssh.auth = SshAuthKind::Key;
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
         let config = profile.ssh_config(&secrets).unwrap();
         assert!(matches!(
-            config.auth,
+            config.server.auth,
             SshAuth::KeyFile { path, passphrase }
                 if path == abs("id_ed25519") && passphrase.expose() == "ssh-phrase"
         ));

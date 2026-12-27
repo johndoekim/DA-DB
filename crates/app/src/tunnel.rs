@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use dadb_config::{read_known_hosts, user_known_hosts};
 use dadb_core::{
-    ConnectionConfig, HostKey, KeyFileProblem, QueryError, Route, SshConfig, SshFailure, Target,
-    Tunnel, tr, tr_format,
+    AgentProblem, ConnectionConfig, HostKey, KeyFileProblem, QueryError, Route, SshConfig,
+    SshFailure, Target, Tunnel, tr, tr_format,
 };
 use dadb_ssh::KnownHostsFile;
 
@@ -97,6 +97,12 @@ pub fn explain_lost(error: QueryError, tunnel: Option<&dyn Tunnel>) -> QueryErro
 /// 터널 실패를 사용자가 할 일과 함께 보일 문장으로 바꾼다.
 pub fn ssh_failure_text(failure: &SshFailure) -> String {
     match failure {
+        SshFailure::AtJump {
+            host,
+            port,
+            failure,
+        } => jump_failure_text(host, *port, failure),
+        SshFailure::Agent(problem) => agent_problem_text(problem),
         SshFailure::Unreachable(source) => {
             tr_format!(
                 "SSH 서버에 연결하지 못했습니다: {source}. SSH 호스트와 포트를 확인하세요",
@@ -183,6 +189,70 @@ pub fn ssh_failure_text(failure: &SshFailure) -> String {
     }
 }
 
+/// 점프 서버에서 난 실패.
+fn jump_failure_text(host: &str, port: u16, failure: &SshFailure) -> String {
+    match failure {
+        // 여기서 닿지 못한 곳은 DB가 아니라 다음 SSH 서버다.
+        SshFailure::TargetUnreachable {
+            host: next,
+            port: next_port,
+        } => tr_format!(
+            "점프 서버 {host}:{port}에서 {next}:{next_port}에 연결하지 못했습니다. 다음 SSH 서버의 \
+             호스트와 포트를 이 점프 서버에서 본 주소로 쓰세요",
+            "Could not connect to {next}:{next_port} from the jump server {host}:{port}. Enter the \
+             host and port of the next SSH server as seen from this jump server"
+        ),
+        failure => {
+            let failure = ssh_failure_text(failure);
+            tr_format!(
+                "점프 서버 {host}:{port}: {failure}",
+                "Jump server {host}:{port}: {failure}"
+            )
+        }
+    }
+}
+
+fn agent_problem_text(problem: &AgentProblem) -> String {
+    match problem {
+        AgentProblem::NotRunning if cfg!(windows) => tr!(
+            "실행 중인 SSH 에이전트가 없습니다. Windows의 OpenSSH Authentication Agent 서비스를 \
+             시작하고 ssh-add로 키를 등록하거나, Pageant에 키를 추가하세요",
+            "No SSH agent is running. Start the OpenSSH Authentication Agent service of Windows \
+             and add your key with ssh-add, or add your key to Pageant"
+        )
+        .to_owned(),
+        AgentProblem::NotRunning => tr!(
+            "실행 중인 SSH 에이전트가 없습니다. 에이전트를 실행하고 ssh-add로 키를 등록하세요. \
+             SSH_AUTH_SOCK 환경 변수로 에이전트를 찾습니다",
+            "No SSH agent is running. Start an agent and add your key with ssh-add. The agent is \
+             found through the SSH_AUTH_SOCK environment variable"
+        )
+        .to_owned(),
+        AgentProblem::NoKeys => tr!(
+            "SSH 에이전트에 등록된 키가 없습니다. ssh-add로 키를 등록하세요",
+            "The SSH agent has no keys. Add your key with ssh-add"
+        )
+        .to_owned(),
+        AgentProblem::TooManyKeys { offered } => tr_format!(
+            "SSH 에이전트의 키 {offered}개를 확인하는 동안 서버가 연결을 끊었습니다. 쓰지 않는 키를 \
+             에이전트에서 빼거나 개인 키 파일로 인증하세요",
+            "The server closed the connection while {offered} keys of the SSH agent were being \
+             tried. Remove unused keys from the agent, or authenticate with a private key file"
+        ),
+        AgentProblem::NoAnswer => tr!(
+            "SSH 에이전트가 시간 안에 답하지 않았습니다. 에이전트의 확인 창이나 보안 키를 \
+             확인하세요",
+            "The SSH agent did not answer in time. Check for a confirmation prompt from the agent \
+             or for your security key"
+        )
+        .to_owned(),
+        AgentProblem::Failed(reason) => tr_format!(
+            "SSH 에이전트를 쓰지 못했습니다: {reason}",
+            "Could not use the SSH agent: {reason}"
+        ),
+    }
+}
+
 fn key_file_text(path: &dyn std::fmt::Display, problem: &KeyFileProblem) -> String {
     match problem {
         KeyFileProblem::Unreadable(reason) => {
@@ -215,7 +285,9 @@ fn key_file_text(path: &dyn std::fmt::Display, problem: &KeyFileProblem) -> Stri
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{KeyFileProblem, Language, QueryError, SshFailure, with_language};
+    use dadb_core::{
+        AgentProblem, KeyFileProblem, Language, QueryError, SshFailure, with_language,
+    };
 
     use super::{explain_lost, ssh_failure_text};
     use crate::fake_tunnel::fake_host_key;
@@ -319,6 +391,52 @@ mod tests {
                 &["no common algorithm"],
             ),
         ];
+        check_texts(cases);
+    }
+
+    /// 에이전트의 문제와 점프 서버에서 난 실패(#183).
+    #[test]
+    fn agent_and_jump_failures_tell_what_to_do() {
+        let agent = SshFailure::Agent;
+        let at_jump = |failure| SshFailure::AtJump {
+            host: "jump.example.com".into(),
+            port: 2200,
+            failure: Box::new(failure),
+        };
+        check_texts([
+            (agent(AgentProblem::NotRunning), &["실행 중인", "ssh-add"]),
+            (agent(AgentProblem::NoKeys), &["등록된 키가 없습니다"]),
+            (
+                agent(AgentProblem::TooManyKeys { offered: 6 }),
+                &["키 6개", "개인 키 파일로"],
+            ),
+            (agent(AgentProblem::NoAnswer), &["확인 창", "보안 키"]),
+            (
+                agent(AgentProblem::Failed("접근 거부".into())),
+                &["SSH 에이전트를 쓰지", "접근 거부"],
+            ),
+            (
+                at_jump(SshFailure::MoreStepsRequired),
+                &["점프 서버 jump.example.com:2200: ", "추가 인증"],
+            ),
+            (
+                at_jump(SshFailure::ForwardingRefused),
+                &["점프 서버 jump.example.com:2200: ", "AllowTcpForwarding"],
+            ),
+            (
+                at_jump(SshFailure::TargetUnreachable {
+                    host: "inner.example.com".into(),
+                    port: 22,
+                }),
+                &[
+                    "jump.example.com:2200에서 inner.example.com:22에",
+                    "다음 SSH 서버의 호스트와 포트",
+                ],
+            ),
+        ]);
+    }
+
+    fn check_texts<const N: usize>(cases: [(SshFailure, &[&str]); N]) {
         for (failure, expected) in cases {
             let text = ssh_failure_text(&failure);
 

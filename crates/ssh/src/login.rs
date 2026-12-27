@@ -1,25 +1,28 @@
-//! SSH 세션 하나: TCP 연결, 키 교환, 호스트 키 확인, 인증.
+//! SSH 세션 하나: 연결(TCP나 앞 점프 서버의 채널), 키 교환, 호스트 키 확인, 인증.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use dadb_core::{HostKey, Password, SshAuth, SshConfig, SshFailure, tr, tr_format};
+use dadb_core::{AgentProblem, HostKey, Password, SshAuth, SshFailure, SshServer, tr, tr_format};
 use russh::client::{
     self, AuthResult, ChannelOpenHandle, DisconnectReason, KeyboardInteractiveAuthResponse, Msg,
 };
 use russh::keys::{
     Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
-use russh::{Channel, Limits, MethodKind, MethodSet, Preferred};
+use russh::{Channel, ChannelOpenFailure, Limits, MethodKind, MethodSet, Preferred};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, timeout_at};
 
+use crate::agent::{self, AcceptedKey, AgentPlaces};
+use crate::key_file::load_key;
 use crate::known_hosts::{KnownHostsFile, Verdict, host_key_algorithms, host_keys, verdict};
 use crate::link::Link;
 
-/// SSH 로그인 하나의 시간 제한. 주소 조회부터 인증까지다.
+/// SSH 로그인 하나의 시간 제한. 주소 조회부터 인증까지다. 점프 서버마다 따로 센다.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 이만큼 받은 것이 없으면 살아 있는지 묻는다.
@@ -39,51 +42,115 @@ pub(crate) type Session = client::Handle<SshClient>;
 
 /// 로그인 하나에 필요한 것. 같은 값으로 두 세션을 연다. 버리면 비밀값도 버려진다.
 pub(crate) struct Login {
-    pub config: SshConfig,
-    /// 키 방식이면 암호를 푼 키.
-    pub key: Option<Arc<PrivateKey>>,
+    /// DB로 이어 줄 서버에 닿기 전에 차례로 거칠 점프 서버.
+    pub jumps: Vec<Server>,
+    pub server: Server,
     pub known_hosts: Arc<[KnownHostsFile]>,
     pub link: Arc<Link>,
+    /// 에이전트를 찾는 곳.
+    pub agents: AgentPlaces,
+}
+
+/// 로그인할 서버 하나.
+pub(crate) struct Server {
+    config: SshServer,
+    /// 키 방식이면 암호를 푼 키.
+    key: Option<Arc<PrivateKey>>,
+    /// 에이전트 방식이면 앞 로그인에서 통한 키.
+    accepted: AcceptedKey,
+}
+
+/// 이 서버가 터널에서 맡은 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// 다음 SSH 서버로 이어 준다.
+    Jump,
+    /// DB로 이어 준다.
+    Target,
+}
+
+impl Server {
+    /// 키 방식이면 키 파일을 읽어 둔다.
+    pub(crate) async fn prepare(config: SshServer, role: Role) -> Result<Self, SshFailure> {
+        let key = match &config.auth {
+            SshAuth::KeyFile { path, passphrase } => {
+                let loaded = load_key(path, passphrase).await;
+                Some(Arc::new(loaded.map_err(|failure| match role {
+                    Role::Jump => at_jump(&config, failure),
+                    Role::Target => failure,
+                })?))
+            }
+            SshAuth::Password(_) | SshAuth::Agent => None,
+        };
+        Ok(Self {
+            config,
+            key,
+            accepted: AcceptedKey::default(),
+        })
+    }
+}
+
+/// 점프 서버에서 난 실패에 그 주소를 붙인다. 호스트 키의 실패에는 서버의 주소가 이미 있다.
+pub(crate) fn at_jump(jump: &SshServer, failure: SshFailure) -> SshFailure {
+    match failure {
+        SshFailure::UnknownHostKey(_)
+        | SshFailure::HostKeyChanged { .. }
+        | SshFailure::RevokedHostKey(_) => failure,
+        failure => SshFailure::AtJump {
+            host: jump.host.clone(),
+            port: jump.port,
+            failure: Box::new(failure),
+        },
+    }
 }
 
 impl Login {
-    /// 세션 하나를 연다.
+    /// 점프 서버를 차례로 거쳐 세션 하나를 연다. 거친 세션은 돌려준 세션이 끝나면 함께 닫힌다.
     pub(crate) async fn run(&self) -> Result<Session, SshFailure> {
-        tokio::time::timeout(LOGIN_TIMEOUT, self.connect())
-            .await
-            .map_err(|_| {
-                SshFailure::Unreachable(
-                    tr_format!(
-                        "{}초 안에 로그인을 마치지 못했습니다",
-                        "The login did not finish within {} seconds",
-                        LOGIN_TIMEOUT.as_secs()
-                    )
-                    .into(),
-                )
-            })?
+        let mut jumped: Option<(Session, &SshServer)> = None;
+        for jump in &self.jumps {
+            let session = self.log_in(jump, Role::Jump, jumped.take()).await.map_err(
+                |failure| match failure {
+                    // 앞의 점프 서버가 이어 주지 않은 것이다.
+                    SshFailure::AtJump { .. } => failure,
+                    failure => at_jump(&jump.config, failure),
+                },
+            )?;
+            jumped = Some((session, &jump.config));
+        }
+        self.log_in(&self.server, Role::Target, jumped).await
     }
 
-    async fn connect(&self) -> Result<Session, SshFailure> {
-        let SshConfig { host, port, .. } = &self.config;
-        let socket = TcpStream::connect((host.as_str(), *port))
-            .await
-            .map_err(|err| SshFailure::Unreachable(Box::new(err)))?;
-        // 실패해도 느려질 뿐이다.
-        let _ = socket.set_nodelay(true);
-        let algorithms = host_key_algorithms(&host_keys(&self.known_hosts, host, *port));
-        let state = Arc::new(LoginState::default());
-        let client = SshClient {
-            host: host.clone(),
-            port: *port,
-            known_hosts: Arc::clone(&self.known_hosts),
-            link: Arc::clone(&self.link),
-            state: Arc::clone(&state),
+    /// `server`에 로그인한다. `jumped`가 있으면 그 점프 서버의 채널로 닿는다.
+    async fn log_in(
+        &self,
+        server: &Server,
+        role: Role,
+        jumped: Option<(Session, &SshServer)>,
+    ) -> Result<Session, SshFailure> {
+        let deadline = Instant::now() + LOGIN_TIMEOUT;
+        let too_slow = |_| {
+            SshFailure::Unreachable(
+                tr_format!(
+                    "{}초 안에 로그인을 마치지 못했습니다",
+                    "The login did not finish within {} seconds",
+                    LOGIN_TIMEOUT.as_secs()
+                )
+                .into(),
+            )
         };
-        let mut session =
-            client::connect_stream(client_config(algorithms), buffered(socket), client)
+        let (mut session, state) = timeout_at(deadline, self.connect(server, role, jumped))
+            .await
+            .map_err(too_slow)??;
+        let authentication = self.authenticate(server, &mut session);
+        match server.config.auth {
+            SshAuth::Agent => tokio::time::timeout(self.agents.wait, authentication)
                 .await
-                .map_err(handshake_failure)?;
-        self.authenticate(&mut session).await?;
+                .map_err(|_| SshFailure::Agent(AgentProblem::NoAnswer))??,
+            SshAuth::Password(_) | SshAuth::KeyFile { .. } => timeout_at(deadline, authentication)
+                .await
+                .map_err(too_slow)??,
+        }
         if !state.log_in() {
             // 서버에는 닿았다. `Unreachable`의 "호스트와 포트를 확인한다"는 맞지 않는다.
             return Err(SshFailure::Other(
@@ -97,20 +164,54 @@ impl Login {
         Ok(session)
     }
 
-    async fn authenticate(&self, session: &mut Session) -> Result<(), SshFailure> {
-        let user = self.config.user.as_str();
-        match (&self.config.auth, &self.key) {
+    /// 닿아서 키를 교환하고 호스트 키를 확인한다.
+    async fn connect(
+        &self,
+        server: &Server,
+        role: Role,
+        jumped: Option<(Session, &SshServer)>,
+    ) -> Result<(Session, Arc<LoginState>), SshFailure> {
+        let SshServer { host, port, .. } = &server.config;
+        let algorithms = host_key_algorithms(&host_keys(&self.known_hosts, host, *port));
+        let config = client_config(algorithms);
+        let state = Arc::new(LoginState::default());
+        let client = SshClient {
+            host: host.clone(),
+            port: *port,
+            role,
+            known_hosts: Arc::clone(&self.known_hosts),
+            link: Arc::clone(&self.link),
+            state: Arc::clone(&state),
+        };
+        let connected = match jumped {
+            None => {
+                let socket = TcpStream::connect((host.as_str(), *port))
+                    .await
+                    .map_err(|err| SshFailure::Unreachable(Box::new(err)))?;
+                // 실패해도 느려질 뿐이다.
+                let _ = socket.set_nodelay(true);
+                client::connect_stream(config, buffered(socket, None), client).await
+            }
+            Some((jump, address)) => {
+                let channel = jump
+                    .channel_open_direct_tcpip(host.clone(), u32::from(*port), "127.0.0.1", 0)
+                    .await
+                    .map_err(|err| at_jump(address, forward_failure(err, host, *port)))?;
+                let stream = buffered(channel.into_stream(), Some(jump));
+                client::connect_stream(config, stream, client).await
+            }
+        };
+        Ok((connected.map_err(handshake_failure)?, state))
+    }
+
+    async fn authenticate(&self, server: &Server, session: &mut Session) -> Result<(), SshFailure> {
+        let user = server.config.user.as_str();
+        match (&server.config.auth, &server.key) {
+            (SshAuth::Agent, _) => {
+                agent::login(session, user, &self.agents, &server.accepted).await
+            }
             (SshAuth::KeyFile { .. }, Some(key)) => {
-                let hash = if key.algorithm().is_rsa() {
-                    // 서버가 알리지 않으면 SHA-512로 해 본다. SHA-1로는 서명하지 않는다.
-                    let supported = session
-                        .best_supported_rsa_hash()
-                        .await
-                        .map_err(|err| auth_interrupted(&err))?;
-                    Some(supported.flatten().unwrap_or(HashAlg::Sha512))
-                } else {
-                    None
-                };
+                let hash = rsa_hash(session, key.algorithm()).await?;
                 let key = PrivateKeyWithHashAlg::new(Arc::clone(key), hash);
                 let result = session
                     .authenticate_publickey(user, key)
@@ -123,6 +224,47 @@ impl Login {
                 tr!("키를 읽지 않았습니다", "The key was not read").into(),
             )),
         }
+    }
+}
+
+/// RSA 키의 서명에 쓸 해시. 다른 키면 `None`이다.
+pub(crate) async fn rsa_hash(
+    session: &Session,
+    algorithm: Algorithm,
+) -> Result<Option<HashAlg>, SshFailure> {
+    if !algorithm.is_rsa() {
+        return Ok(None);
+    }
+    // 서버가 알리지 않으면 SHA-512로 해 본다. SHA-1로는 서명하지 않는다.
+    let supported = session
+        .best_supported_rsa_hash()
+        .await
+        .map_err(|err| auth_interrupted(&err))?;
+    Ok(Some(supported.flatten().unwrap_or(HashAlg::Sha512)))
+}
+
+/// SSH 서버가 `host`로 이어 주지 않은 까닭.
+pub(crate) fn forward_failure(err: russh::Error, host: &str, port: u16) -> SshFailure {
+    match err {
+        russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited) => {
+            SshFailure::ForwardingRefused
+        }
+        russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed) => {
+            SshFailure::TargetUnreachable {
+                host: host.to_owned(),
+                port,
+            }
+        }
+        russh::Error::SendError | russh::Error::Disconnect | russh::Error::RecvError => {
+            SshFailure::Unreachable(
+                tr!(
+                    "SSH 서버가 연결을 끊었습니다",
+                    "The SSH server closed the connection"
+                )
+                .into(),
+            )
+        }
+        err => SshFailure::Other(Box::new(err)),
     }
 }
 
@@ -155,8 +297,14 @@ fn client_config(algorithms: Vec<Algorithm>) -> Arc<client::Config> {
 ///
 /// 로그인하다 버려도 소켓이 남지 않아야 한다. 남으면 SSH 서버가 로그인 시간 초과로 세어 이 PC의 주소를 막을 수
 /// 있다(OpenSSH `PerSourcePenalties`). 그래서 방향마다 `duplex`를 쓴다. `simplex`는 한쪽을 버려도 다른 쪽이 모른다.
-fn buffered(socket: TcpStream) -> impl AsyncRead + AsyncWrite + Unpin + Send + 'static {
-    let (mut from_server, mut to_server) = socket.into_split();
+///
+/// 소켓이 점프 서버의 채널이면 `jump`가 그 세션이다. 소켓을 쓰는 동안 들고 있다가 함께 놓는다. 손잡이와 채널이 모두
+/// 없어지면 그 세션이 끝나고, 그 세션의 소켓(더 앞의 점프 서버)도 차례로 닫힌다.
+fn buffered(
+    socket: impl AsyncRead + AsyncWrite + Send + 'static,
+    jump: Option<Session>,
+) -> impl AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    let (mut from_server, mut to_server) = tokio::io::split(socket);
     let (session_write, mut outgoing) = tokio::io::duplex(OUTGOING_BYTES);
     let (session_read, mut incoming) = tokio::io::duplex(INCOMING_BYTES);
     let receiving = tokio::spawn(async move {
@@ -172,6 +320,7 @@ fn buffered(socket: TcpStream) -> impl AsyncRead + AsyncWrite + Unpin + Send + '
         // 서버가 닫지 않아도 소켓을 놓는다. 서버가 남긴 말(끊은 까닭)은 그동안 읽힌다.
         tokio::time::sleep(CLOSE_WAIT).await;
         receiving.abort();
+        drop((to_server, jump));
     });
     tokio::io::join(session_read, session_write)
 }
@@ -249,7 +398,7 @@ fn finish(session: &Session, result: AuthResult) -> Result<(), SshFailure> {
 }
 
 /// 인증이 거절됐다. 세션이 끊겨도 `russh`는 받는 방식이 없는 거절로 알리므로 가려낸다.
-fn rejected(session: &Session, methods: &MethodSet) -> SshFailure {
+pub(crate) fn rejected(session: &Session, methods: &MethodSet) -> SshFailure {
     if session.is_closed() {
         return auth_interrupted(&tr!(
             "SSH 서버가 인증 중에 연결을 끊었습니다",
@@ -264,7 +413,7 @@ fn rejected(session: &Session, methods: &MethodSet) -> SshFailure {
     }
 }
 
-fn auth_interrupted(err: &impl ToString) -> SshFailure {
+pub(crate) fn auth_interrupted(err: &impl ToString) -> SshFailure {
     SshFailure::Unreachable(err.to_string().into())
 }
 
@@ -340,6 +489,7 @@ impl LoginState {
 pub(crate) struct SshClient {
     host: String,
     port: u16,
+    role: Role,
     known_hosts: Arc<[KnownHostsFile]>,
     link: Arc<Link>,
     /// 로그인 상태. 로그인 전의 끊김은 로그인 실패이지 터널이 끊긴 것이 아니다.
@@ -348,8 +498,17 @@ pub(crate) struct SshClient {
 
 impl SshClient {
     fn lost(&self, reason: &str) {
-        if self.state.end() {
-            self.link.fail(reason);
+        if !self.state.end() {
+            return;
+        }
+        match self.role {
+            Role::Target => self.link.fail(reason),
+            Role::Jump => self.link.fail(&tr_format!(
+                "점프 서버 {}:{}: {reason}",
+                "Jump server {}:{}: {reason}",
+                self.host,
+                self.port
+            )),
         }
     }
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dadb_core::{Password, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
+use dadb_core::{Password, SshAuth, SshConfig, SshFailure, SshServer, Tunnel, TunnelStream};
 use russh::keys::{Algorithm, HashAlg};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::timeout;
@@ -13,13 +13,13 @@ use crate::known_hosts::KnownHostsFile;
 use crate::test_server::{Options, Rule, TestServer, wait_until};
 use crate::{SshTunnel, open};
 
-const PASSWORD: &str = "s3cr3t-ssh";
+pub(crate) const PASSWORD: &str = "s3cr3t-ssh";
 
-fn password_auth(password: &str) -> SshAuth {
+pub(crate) fn password_auth(password: &str) -> SshAuth {
     SshAuth::Password(Password::new(password))
 }
 
-fn key_auth(name: &str) -> SshAuth {
+pub(crate) fn key_auth(name: &str) -> SshAuth {
     SshAuth::KeyFile {
         path: key_path(name),
         passphrase: Password::new(""),
@@ -32,12 +32,19 @@ fn key_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn config(port: u16, auth: SshAuth) -> SshConfig {
-    SshConfig {
+pub(crate) fn address(port: u16, auth: SshAuth) -> SshServer {
+    SshServer {
         host: "127.0.0.1".into(),
         port,
         user: "dev".into(),
         auth,
+    }
+}
+
+pub(crate) fn config(port: u16, auth: SshAuth) -> SshConfig {
+    SshConfig {
+        jumps: Vec::new(),
+        server: address(port, auth),
     }
 }
 
@@ -49,7 +56,7 @@ async fn failure(server: &TestServer, auth: SshAuth) -> SshFailure {
     expect_failure(try_open(server, auth).await)
 }
 
-fn expect_failure<T>(result: Result<T, SshFailure>) -> SshFailure {
+pub(crate) fn expect_failure<T>(result: Result<T, SshFailure>) -> SshFailure {
     match result {
         Ok(_) => panic!("실패해야 한다"),
         Err(failure) => failure,
@@ -64,11 +71,11 @@ async fn tunnels(server: &TestServer) -> (Arc<dyn Tunnel>, Arc<dyn Tunnel>) {
     both
 }
 
-async fn password_server() -> TestServer {
+pub(crate) async fn password_server() -> TestServer {
     TestServer::start(Options::new(Rule::Password(PASSWORD))).await
 }
 
-async fn echo(stream: &mut Box<dyn TunnelStream>, text: &[u8]) -> Vec<u8> {
+pub(crate) async fn echo(stream: &mut Box<dyn TunnelStream>, text: &[u8]) -> Vec<u8> {
     stream.write_all(text).await.unwrap();
     let mut back = vec![0; text.len()];
     timeout(Duration::from_secs(5), stream.read_exact(&mut back))
