@@ -77,6 +77,9 @@ pub trait Connection: Send {
     async fn table_shape(&mut self, schema: &str, table: &str) -> Result<Option<TableShape>, QueryError>;  // 구조 바꾸기가 다시 적을 열(#172)
     async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError>;  // 스키마의 테이블, 열, 외래 키 전체(#173)
     async fn schema_outline(&mut self, schema: &str, relation: Option<&str>) -> Result<SchemaOutline, QueryError>;  // 견줄 구조(#174)
+    fn session_tools(&self) -> SessionTools;                                    // 다른 세션에 할 수 있는 일(#175). 기본은 없음
+    async fn activity(&mut self) -> Result<Activity, QueryError>;               // 서버의 세션과 락(#175)
+    async fn stop_session(&mut self, key: &SessionKey, stop: SessionStop) -> Result<StopOutcome, QueryError>;
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
     async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
@@ -888,9 +891,19 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **app `compare_view`**: 두 쪽의 구조를 저마다의 트리 연결에 묻고 백그라운드에서 견준다. 구조는 버리고 다른 곳만 남긴다. 연결을 끊어도 결과는 남는다. 비교는 단추를 눌러야 시작한다. 운영 DB의 카탈로그를 읽는 일이라 메뉴를 고른 것만으로 시작하지 않는다.
 - **시험**: 드라이버의 `tests/schema_outline.rs`가 실제 서버에서 같은 문장으로 만든 두 스키마가 같은지, 속성을 하나씩 바꾸면 그 줄만 달라지는지 본다. 속성을 더 읽게 하거나 조회문을 고쳤으면 사례를 더하고 꼭 돌린다. 여기 없는 속성은 달라도 같다고 나올 수 있다.
 
+## 세션과 락
+
+연결 메뉴의 `세션과 락`이 서버의 세션, 실행 중인 SQL, 막고 막힌 락을 보이고 다른 세션을 멈춘다(#175). 검토한 안은 [Task #175 수행계획서](../plans/task_175.md) 3절에 있다.
+
+- **드라이버 `activity`**: 세션과 락 대기를 읽는다. 볼 권한이 없으면 실패하지 않고 볼 수 있는 것만 주며, 무엇을 못 보았는지 `hidden`과 `locks`로 알린다. PostgreSQL은 `pg_blocking_pids`가 서버의 락 표를 잠깐 잠그므로 락을 기다리는 세션에만 부른다. MySQL 8.0부터는 `performance_schema`, MariaDB와 MySQL 5.7은 `information_schema`에서 락을 읽는다.
+- **드라이버 `stop_session`**: PostgreSQL과 SQL Server는 세션 번호를 다시 쓴다. 번호와 연결한 시각(`SessionKey`)이 모두 맞는 세션만 멈추고, 맞지 않으면 `StopOutcome::Gone`이다. 견주기와 멈추기를 한 번에 보낸다. 나누면 그사이에 번호의 주인이 바뀔 수 있다.
+- **app `sessions_view`**: 트리 연결에 묻는다. 자동 새로고침은 탭과 창이 보이는 동안에만 하고, 앞의 답이 온 뒤에 다음 시간을 센다. 고른 세션은 `SessionKey`로 따라가므로 순서가 바뀌거나 번호의 주인이 바뀌어도 다른 세션으로 옮겨 가지 않는다. 읽기 전용 연결에서는 보기만 한다.
+- **다른 사용자의 SQL**에는 비밀번호가 들어 있을 수 있다. 화면에만 보이고, `ServerSession`의 `Debug`는 SQL을 가린다. 로그나 파일에 남기는 코드를 더하지 않는다.
+- **시험**: 드라이버의 `tests/activity.rs`가 공통 본문(`crates/core/tests/common/activity.rs`)으로 실제 서버에서 락 대기를 만들어 누가 누구를 막는지 보고, 멈춘다.
+
 ## 도구 탭
 
-다이어그램과 구조 비교는 편집 탭들의 오른쪽에 있는 도구 탭에 보인다(`main_view/tool_tabs.rs`).
+다이어그램, 구조 비교, 세션과 락은 편집 탭들의 오른쪽에 있는 도구 탭에 보인다(`main_view/tool_tabs.rs`).
 
 - 종류(`ToolKind`)마다 탭 하나다. 다시 열면 그 탭의 내용이 바뀐다. 파일에 남기지 않는다.
 - 보이는 동안 실행, 저장, 커밋 같은 에디터의 동작을 받지 않는다(`with_editor_actions`). 에디터의 동작을 더할 때는 여기에 넣는다. 편집 탭이 앞으로 나오면 물러난다.

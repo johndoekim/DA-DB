@@ -13,7 +13,7 @@ use dadb_config::{
 };
 use dadb_core::{
     AccessMode, AuthFailure, BackupScope, BackupUnit, CommitMode, ConnectError, ObjectDetail,
-    ObjectInfo, RelationKind, SqlDialect, StatementKind, Text, TlsFailure, TlsMode,
+    ObjectInfo, RelationKind, SessionTools, SqlDialect, StatementKind, Text, TlsFailure, TlsMode,
     TransactionStatus, Transport, can_drop, display_label, plural, preview_select, qualified_name,
     quote_identifier, scoped_name, table_select, tr, tr_format,
 };
@@ -141,6 +141,9 @@ const MENU_NEW_FOLDER: Text = Text::new("새 폴더…", "New folder…");
 const MENU_RENAME_FOLDER: Text = Text::new("이름 바꾸기…", "Rename…");
 /// 스키마나 테이블의 ER 다이어그램(#173).
 pub const MENU_DIAGRAM: Text = Text::new("다이어그램 보기", "View diagram");
+/// 서버의 세션과 락(#175).
+pub const MENU_SESSIONS: Text = Text::new("세션과 락", "Sessions and locks");
+/// 스키마와 테이블, 뷰의 구조 비교(#174).
 pub const MENU_COMPARE: Text = Text::new("구조 비교…", "Compare structure…");
 /// 테이블을 만드는 창(#172).
 pub const MENU_CREATE_TABLE: Text = Text::new("테이블 만들기…", "Create table…");
@@ -249,6 +252,8 @@ pub enum PanelEvent {
     Diagram(DiagramRequest),
     /// 스키마나 관계의 구조를 다른 것과 비교한다(#174).
     Compare(CompareRequest),
+    /// 서버의 세션과 락을 연다(#175).
+    Sessions(LiveKey),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -2112,6 +2117,12 @@ impl ConnectionPanel {
         Some((MENU_DIAGRAM, Ok(PanelEvent::Diagram(request))))
     }
 
+    /// 서버에 볼 세션이 있는지(#175). 파일로 여는 DB에는 없다.
+    fn has_sessions(&self, live: LiveKey, cx: &App) -> bool {
+        self.catalog(live)
+            .is_some_and(|model| model.read(cx).session_tools() != SessionTools::None)
+    }
+
     /// 스키마 행과 테이블, 뷰 행의 구조 비교(#174).
     fn compare_item(
         &self,
@@ -3123,6 +3134,13 @@ fn connection_menu(
         entity.read(cx).database_backup(LiveKey::Saved(id), cx)
     });
     menu = menu.item(PopupMenuItem::new(MENU_FIND.get()).on_click(find));
+    let sessions = panel
+        .upgrade()
+        .is_some_and(|entity| entity.read(cx).has_sessions(LiveKey::Saved(id), cx));
+    if sessions {
+        let open = emit(PanelEvent::Sessions(LiveKey::Saved(id)));
+        menu = menu.item(PopupMenuItem::new(MENU_SESSIONS.get()).on_click(open));
+    }
     menu = with_backup_items(menu, panel, backup);
     let panel = panel.clone();
     menu.item(

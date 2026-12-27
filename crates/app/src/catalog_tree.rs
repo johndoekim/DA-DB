@@ -672,6 +672,8 @@ impl CatalogTree {
             | Loaded::TableDesign(_)
             | Loaded::SchemaMap(_)
             | Loaded::SchemaOutline(_)
+            | Loaded::Activity(_)
+            | Loaded::Stopped(_)
             | Loaded::ReadColumns(_) => {
                 return;
             }

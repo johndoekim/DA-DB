@@ -4,7 +4,7 @@
 //! 연결할 때 만들고 연결을 버릴 때 함께 버린다. 버리면 트리 연결을 맺던 일도 멈추고, 맺었으면 닫히고, 결과를
 //! 받던 작업도 멈춘다. 그래서 다시 연결했을 때 옛 연결의 늦은 결과가 새 모델에 붙지 않는다.
 
-use dadb_core::{QueryError, SqlDialect};
+use dadb_core::{QueryError, SessionTools, SqlDialect};
 use gpui_kit::{Context, EventEmitter, Task};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -139,6 +139,14 @@ impl CatalogModel {
 
     pub fn dialect(&self) -> SqlDialect {
         self.dialect
+    }
+
+    /// 서버의 다른 세션에 할 수 있는 일(#175). 트리 연결이 열리기 전이면 없음이다.
+    pub fn session_tools(&self) -> SessionTools {
+        match &self.link {
+            CatalogLink::Open(session) => session.session_tools(),
+            CatalogLink::Connecting(_) | CatalogLink::Unavailable(_) => SessionTools::None,
+        }
     }
 
     pub fn status(&self) -> CatalogStatus<'_> {

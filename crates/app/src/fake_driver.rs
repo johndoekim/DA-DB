@@ -74,16 +74,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, BackupTools, CancelError, CancelHandle, ChunkLimit, ColumnFill, ColumnInfo,
-    ColumnKey, ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError, Connection,
-    ConnectionConfig, ConstraintKind, CreateFileError, DatabaseInfo, DatabaseWatch, Date, Ddl,
-    DdlTarget, Driver, Execution, FoundKind, FoundName, GroupLevel, GroupParent, MessageLog,
-    NameQuery, NameScope, NetworkDefaults, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
-    ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
+    AccessMode, Activity, BackupTools, CancelError, CancelHandle, ChunkLimit, ColumnFill,
+    ColumnInfo, ColumnKey, ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError,
+    Connection, ConnectionConfig, ConstraintKind, CreateFileError, DatabaseInfo, DatabaseWatch,
+    Date, Ddl, DdlTarget, Driver, Execution, FoundKind, FoundName, GroupLevel, GroupParent,
+    MessageLog, NameQuery, NameScope, NetworkDefaults, Nullability, ObjectDetail, ObjectGroup,
+    ObjectInfo, ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
     RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
-    SchemaMap, SchemaOutline, ServerError, ServerMessage, SqlDialect, SshFailure, TableLink,
-    TableShape, Target, TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus,
-    TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
+    SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop, SessionTools,
+    SqlDialect, SshFailure, StopOutcome, TableLink, TableShape, Target, TargetForm, Time,
+    TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS,
+    Value, begins_implicitly, rank_names,
 };
 use tokio::sync::Notify;
 
@@ -113,6 +114,10 @@ pub struct FakeCatalog {
     pub rows: HashMap<String, Vec<Vec<Value>>>,
     /// 스키마 → 구조 비교(#174)가 읽는 구조.
     pub outlines: HashMap<String, SchemaOutline>,
+    /// 서버의 세션과 락(#175).
+    pub activity: Activity,
+    /// 다른 세션을 멈추라고 했을 때의 답(#175).
+    pub stop_outcome: StopOutcome,
     /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
     pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
@@ -141,6 +146,8 @@ impl FakeCatalog {
             value_counts: HashMap::new(),
             rows: HashMap::new(),
             outlines: HashMap::new(),
+            activity: Activity::default(),
+            stop_outcome: StopOutcome::Sent,
         }
     }
 
@@ -1215,6 +1222,29 @@ impl Connection for FakeConnection {
             (&a.schema, &a.table, &a.columns).cmp(&(&b.schema, &b.table, &b.columns))
         });
         Ok(SchemaMap::of(relations, columns, links))
+    }
+
+    fn session_tools(&self) -> SessionTools {
+        match self.state.dialect.get() {
+            Some(SqlDialect::Sqlite) => SessionTools::None,
+            Some(SqlDialect::SqlServer) => SessionTools::End,
+            _ => SessionTools::CancelAndEnd,
+        }
+    }
+
+    async fn activity(&mut self) -> Result<Activity, QueryError> {
+        self.catalog_call("activity".to_owned()).await?;
+        Ok(self.catalog().activity.clone())
+    }
+
+    async fn stop_session(
+        &mut self,
+        key: &SessionKey,
+        stop: SessionStop,
+    ) -> Result<StopOutcome, QueryError> {
+        self.catalog_call(format!("stop:{stop:?}:{}", key.id))
+            .await?;
+        Ok(self.catalog().stop_outcome)
     }
 
     async fn schema_outline(

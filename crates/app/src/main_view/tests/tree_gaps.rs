@@ -133,6 +133,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
             "삭제",
             "끊기",
             "서버에서 찾기…",
+            "세션과 락",
             "새로고침"
         ]
     );
