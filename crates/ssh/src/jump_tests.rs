@@ -16,6 +16,7 @@ use crate::{SshTunnel, open_with};
 
 pub(crate) const NO_AGENT: AgentPlaces = AgentPlaces {
     openssh: None,
+    #[cfg(windows)]
     pageant: false,
     wait: Duration::ZERO,
 };

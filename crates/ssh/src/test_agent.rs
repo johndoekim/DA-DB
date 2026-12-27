@@ -68,6 +68,7 @@ impl TestAgent {
     pub(crate) fn places(&self) -> AgentPlaces {
         AgentPlaces {
             openssh: Some(self.path.clone()),
+            #[cfg(windows)]
             pageant: false,
             wait: Duration::from_secs(10),
         }

@@ -256,7 +256,7 @@ impl SshForm {
             .child(
                 Button::new("conn-jumps-add")
                     .small()
-                    .label(tr!("점프 서버 추가…", "Add jump server…"))
+                    .label(tr!("추가…", "Add…"))
                     .disabled(off || full)
                     .on_click(cx.listener(|form, _, window, cx| {
                         form.open_jump(None, window, cx);

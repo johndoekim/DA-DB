@@ -30,7 +30,8 @@ const OPENSSH_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 pub(crate) struct AgentPlaces {
     /// OpenSSH 에이전트의 파이프나 소켓. 알 수 없으면 `None`이다.
     pub openssh: Option<PathBuf>,
-    /// Pageant도 본다(Windows).
+    /// Pageant도 본다.
+    #[cfg(windows)]
     pub pageant: bool,
     /// 로그인을 기다리는 시간. 에이전트의 확인 창이나 보안 키는 사람을 기다린다.
     pub wait: Duration,
@@ -52,7 +53,6 @@ impl AgentPlaces {
     pub(crate) fn of_this_pc() -> Self {
         Self {
             openssh: std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from),
-            pageant: false,
             wait: AGENT_TIMEOUT,
         }
     }
