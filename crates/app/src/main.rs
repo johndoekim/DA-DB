@@ -83,6 +83,7 @@ mod settings;
 mod settings_dialog;
 mod single_line;
 mod skim;
+mod snippet_fill;
 mod sql_editor;
 mod sql_file;
 mod sql_tab;

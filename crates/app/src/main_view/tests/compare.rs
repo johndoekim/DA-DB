@@ -15,7 +15,7 @@ use super::multi::click_tab;
 use super::tree_gaps::menu_texts;
 use super::{
     add_marked_connection, calls, click, clipboard, connect_item, disabled, exists, let_settle,
-    menu_named, press, set_catalog, settle, shown, wait_gone, wait_shown,
+    menu_named, press, set_catalog, settle, shown, wait_gone, wait_shown, wait_tree,
 };
 use crate::fake_driver::FakeCatalog;
 use crate::test_window::cell_id;
@@ -352,6 +352,7 @@ fn target_may_answer_first(cx: &mut TestAppContext) {
     add_marked_connection(cx, handle, view, "다른 PG", false, false);
     press(cx, handle, "ctrl-t");
     connect_item(cx, handle, view, &screen.state, 1);
+    wait_tree(cx, handle, view);
     screen.compare(cx);
     screen.pick_target(cx, "compare-schema", "staging");
     let held = &screen.state.held_catalog_calls;

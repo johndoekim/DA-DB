@@ -214,9 +214,7 @@ impl CompareView {
     /// 읽거나 견주던 것을 그만둔다.
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Stage::Reading { outlines, .. } = &mut self.stage {
-            for outline in outlines {
-                outline.withdraw(cx);
-            }
+            withdraw_both(outlines, cx);
             self.stage = Stage::Choosing;
         }
         if matches!(self.stage, Stage::Comparing { .. }) {
@@ -556,9 +554,7 @@ impl CompareView {
                 _ => None,
             });
         if let Some(failed) = failed {
-            for outline in outlines {
-                outline.withdraw(cx);
-            }
+            withdraw_both(outlines, cx);
             self.stage = Stage::Failed(failed);
             return;
         }
@@ -699,6 +695,14 @@ fn side(
         relation: relation.cloned(),
     };
     (side, load)
+}
+
+/// 두 쪽의 조회를 거둔다. 한 연결은 받은 순서대로 읽으므로 줄 선 뒤쪽부터 거둔다. 앞쪽부터 거두면 앞쪽이 끝나는 사이에
+/// 뒤쪽이 시작될 수 있다.
+fn withdraw_both(outlines: &mut [Asked<SchemaOutline>; 2], cx: &mut App) {
+    for outline in outlines.iter_mut().rev() {
+        outline.withdraw(cx);
+    }
 }
 
 fn place_name(schema: &str, relation: Option<&str>) -> String {

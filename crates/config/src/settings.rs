@@ -1,7 +1,7 @@
 //! 앱 설정 파일(`settings.toml`, #84).
 //!
 //! 묶음마다 표 하나를 둔다(`[completion]`, 형식 2의 `[export]`, 형식 3의 `[update]`, 형식 4의 `[ui]`, 형식 5의
-//! `[tool_folders]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이 생기기 전의 동작이다.
+//! `[tool_folders]`, 형식 6의 `[[snippets]]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이 생기기 전의 동작이다.
 //!
 //! 호환 규칙은 연결 목록과 같다. 칸을 더할 때마다 [`SETTINGS_VERSION`]을 올린다. 더 높은 버전이나 모르는 칸이 있는
 //! 파일, 문법이 틀린 파일, 읽지 못한 파일은 기본값으로 쓰고 덮어쓰지 않는다([`LoadedSettings::problem`]). 옛 빌드가
@@ -12,7 +12,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode};
+use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode, Snippet};
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::replace_file;
@@ -20,7 +20,7 @@ use crate::workspace::replace_file;
 /// 설정 파일 이름(설정 폴더 바로 아래).
 pub const SETTINGS_FILE: &str = "settings.toml";
 /// 이 빌드가 쓰는 설정 파일 형식 버전.
-pub const SETTINGS_VERSION: u32 = 5;
+pub const SETTINGS_VERSION: u32 = 6;
 
 /// 앱 설정.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -35,6 +35,8 @@ pub struct Settings {
     pub language: LanguageSetting,
     /// 백업 도구가 있는 폴더 가운데 사용자가 고른 것(형식 5). 드라이버의 이름마다 하나다.
     pub tool_folders: BTreeMap<String, PathBuf>,
+    /// SQL 템플릿(형식 6). `None`이면 앱의 기본 템플릿이고 파일에 적지 않는다. 모두 지웠으면 빈 목록이다.
+    pub snippets: Option<Vec<Snippet>>,
 }
 
 /// 화면 글의 언어 설정(#152). 앱을 켤 때 읽어 켜져 있는 동안 쓴다.
@@ -152,6 +154,32 @@ struct SettingsFile {
     ui: Option<UiFile>,
     /// 형식 4까지는 없다.
     tool_folders: Option<BTreeMap<String, PathBuf>>,
+    /// 형식 5까지는 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippets: Option<Vec<SnippetFile>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SnippetFile {
+    name: Box<str>,
+    #[serde(default)]
+    about: Box<str>,
+    body: Box<str>,
+}
+
+impl From<Snippet> for SnippetFile {
+    fn from(snippet: Snippet) -> Self {
+        let Snippet { name, about, body } = snippet;
+        Self { name, about, body }
+    }
+}
+
+impl From<SnippetFile> for Snippet {
+    fn from(file: SnippetFile) -> Self {
+        let SnippetFile { name, about, body } = file;
+        Self { name, about, body }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -382,6 +410,7 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
         || (version < 3 && file.update.is_some())
         || (version < 4 && file.ui.is_some())
         || (version < 5 && file.tool_folders.is_some())
+        || (version < 6 && file.snippets.is_some())
     {
         return Err(SettingsProblem::Invalid);
     }
@@ -391,6 +420,9 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
         update: file.update.unwrap_or_default().into(),
         language: file.ui.unwrap_or_default().language.into(),
         tool_folders: file.tool_folders.unwrap_or_default(),
+        snippets: file
+            .snippets
+            .map(|snippets| snippets.into_iter().map(Snippet::from).collect()),
     })
 }
 
@@ -435,6 +467,10 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
             language: settings.language.into(),
         }),
         tool_folders: Some(settings.tool_folders.clone()),
+        snippets: settings
+            .snippets
+            .as_ref()
+            .map(|snippets| snippets.iter().cloned().map(SnippetFile::from).collect()),
     })
     .map_err(io::Error::other)?;
     replace_file(&config_dir.join(SETTINGS_FILE), text.as_bytes())
@@ -445,7 +481,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode};
+    use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode, Snippet};
 
     use super::{
         CompletionSettings, ExportSettings, LanguageSetting, LoadedSettings, SETTINGS_FILE,
@@ -474,6 +510,18 @@ mod tests {
                 ("postgres".to_owned(), PathBuf::from("/opt/pg/bin")),
             ]
             .into(),
+            snippets: Some(vec![
+                snippet("sf", "모든 열", "SELECT *\nFROM ${테이블};"),
+                snippet("quote", "", "SELECT '''\"\"\"\\n\t'"),
+            ]),
+        }
+    }
+
+    fn snippet(name: &str, about: &str, body: &str) -> Snippet {
+        Snippet {
+            name: name.into(),
+            about: about.into(),
+            body: body.into(),
         }
     }
 
@@ -497,7 +545,7 @@ mod tests {
         assert_eq!(loaded.settings, changed());
         assert!(loaded.writable());
         let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(text.starts_with("version = 5\n"), "{text}");
+        assert!(text.starts_with("version = 6\n"), "{text}");
         assert!(text.contains("keyword_case = \"lower\""), "{text}");
 
         write_settings(dir.path(), &Settings::default()).unwrap();
@@ -585,6 +633,38 @@ mod tests {
         assert_eq!(loaded.settings.language, LanguageSetting::System);
     }
 
+    /// 고치지 않은 템플릿은 적지 않고, 모두 지운 것은 다시 읽어도 빈 목록이다.
+    #[test]
+    fn default_snippets_are_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        write_settings(dir.path(), &Settings::default()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("snippets"), "{text}");
+
+        let none = Settings {
+            snippets: Some(Vec::new()),
+            ..Settings::default()
+        };
+        write_settings(dir.path(), &none).unwrap();
+        assert_eq!(read_settings(dir.path()).settings, none);
+
+        // 손으로 쓴 파일. 설명은 없어도 된다.
+        fs::write(
+            &path,
+            "version = 6\n[[snippets]]\nname = \"a\"\nbody = \"b\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_settings(dir.path()).settings.snippets,
+            Some(vec![snippet("a", "", "b")])
+        );
+        fs::write(&path, "version = 5\n[tool_folders]\nmysql = \"/opt\"\n").unwrap();
+        let old = read_settings(dir.path());
+        assert!(old.writable());
+        assert_eq!(old.settings.snippets, None);
+    }
+
     /// 형식 4는 앞의 값을 지키고 백업 도구의 폴더는 비어 있다.
     #[test]
     fn version_4_file_keeps_values() {
@@ -644,8 +724,16 @@ mod tests {
         let path = dir.path().join(SETTINGS_FILE);
         let cases = [
             (
-                "version = 6\n[completion]\nauto_popup = false\nnew_thing = 1\n",
-                SettingsProblem::NewerVersion { found: 6 },
+                "version = 7\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::NewerVersion { found: 7 },
+            ),
+            (
+                "version = 5\n[[snippets]]\nname = \"a\"\nbody = \"b\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 6\n[[snippets]]\nname = \"a\"\n",
+                SettingsProblem::Invalid,
             ),
             (
                 "version = 1\n[export]\nformat = \"csv\"\n",
