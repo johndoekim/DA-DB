@@ -54,8 +54,7 @@ pub async fn start_with(tag: &str, files: Files) -> Running {
     }
     let running = Running(image.start().await.expect(DOCKER_HINT));
     // "준비됐다"고 한 뒤에도 시스템 DB를 올리는 동안에는 로그인을 거절한다.
-    let mut config = running.config().await;
-    config.net().tls = TlsMode::Prefer;
+    let config = running.config().await;
     tokio::time::timeout(STARTUP, async {
         while SqlServerDriver.connect(&config).await.is_err() {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -67,7 +66,7 @@ pub async fn start_with(tag: &str, files: Files) -> Running {
 }
 
 impl Running {
-    /// `sa`로 붙는 설정. 호스트는 `localhost`, TLS는 끈다.
+    /// `sa`로 붙는 설정. 호스트는 `localhost`, TLS는 새 연결의 처음 값과 같다. 서버가 스스로 만든 인증서로 암호화된다.
     pub async fn config(&self) -> ConnectionConfig {
         let port = self
             .0
@@ -81,7 +80,7 @@ impl Running {
                 user: "sa".into(),
                 password: Password::new(PASSWORD),
                 database: String::new(),
-                tls: TlsMode::Disable,
+                tls: TlsMode::Prefer,
                 route: Route::Direct,
             }),
             access: AccessMode::ReadWrite,
