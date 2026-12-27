@@ -24,6 +24,28 @@ pub(super) struct ResultBase {
     pub dialect: SqlDialect,
 }
 
+impl ResultBase {
+    /// 나중에 다시 실행할 글. 서버에 건 것이 있으면 감싼 글이다. 비밀번호 이름의 매개변수는 값 대신 이름을 둔다. 감쌀 수 없으면
+    /// `None`이다.
+    pub fn rerun_sql(&self) -> Option<String> {
+        let ServerRun {
+            statement,
+            columns,
+            view,
+            recorded,
+            ..
+        } = &self.run;
+        let statement = recorded.as_ref().unwrap_or(statement);
+        if view.is_empty() {
+            return Some(statement.clone());
+        }
+        let zone = pc_time_zone();
+        server_view_sql(statement, self.dialect, columns, view, &zone)
+            .ok()
+            .map(|server| server.sql)
+    }
+}
+
 impl ServerRun {
     /// 서버에 건 것의 안내: `서버에서 필터하고 정렬했습니다(id 내림차순)`. 받은 행을 다시 정렬했으면(`resorted`) 서버의
     /// 정렬은 말하지 않는다. 보일 것이 없으면 `None`.

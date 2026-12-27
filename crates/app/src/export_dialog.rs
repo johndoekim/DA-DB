@@ -16,14 +16,14 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
 #[cfg(test)]
 use crate::choice::confirm;
-use crate::choice::{LABEL_WIDTH, LabelSelect, choice_select, select_row};
-use crate::dialog_style::open_dialog;
+use crate::choice::{LabelSelect, choice_select, form_label, select_row};
+use crate::dialog_style::{footer_gap, open_dialog};
 use crate::export::{CsvEncoding, ExportFormat, ExportSpec, separator_label};
 use crate::single_line::single_line_input;
 
@@ -417,12 +417,7 @@ impl Render for ExportForm {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .w(LABEL_WIDTH)
-                            .flex_none()
-                            .child(tr!("테이블", "Table")),
-                    )
+                    .child(form_label(tr!("테이블", "Table")))
                     .child(div().id("export-table").flex_1().child(
                         single_line_input(&self.table).aria_label(tr!("테이블 이름", "Table name")),
                     )),
@@ -456,28 +451,44 @@ impl Render for ExportForm {
     }
 }
 
-/// `저장 위치 고르기…`를 눌렀다: 고른 것.
+/// 단추를 눌렀다: 고른 것.
 pub type OnChoose = Rc<dyn Fn(ExportChoice, &mut Window, &mut App)>;
 
 /// 내보내기 창을 연다. `저장 위치 고르기…`를 누르면 창을 닫고 `on_choose`에 고른 것을 넘긴다. [취소]와 Esc는
-/// 아무것도 하지 않는다.
+/// 아무것도 하지 않는다. 다시 실행할 수 있는 결과면 `작업으로 저장…`(#179)도 있고, 누르면 창을 닫고 `on_save_task`를 부른다.
 pub fn open_export_dialog(
     window: &mut Window,
     cx: &mut App,
     form: &Entity<ExportForm>,
     on_choose: OnChoose,
+    on_save_task: OnChoose,
 ) {
     let content = form.clone();
     open_dialog(window, cx, move |dialog, _, cx| {
         let form = content.clone();
         let can_save = form.read(cx).can_save(cx);
-        let on_choose = Rc::clone(&on_choose);
+        let close_with = |then: &OnChoose| {
+            let (form, then) = (content.clone(), Rc::clone(then));
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let choice = form.read(cx).choice(cx);
+                window.close_dialog(cx);
+                then(choice, window, cx);
+            }
+        };
+        let save_task = form.read(cx).scope.is_some().then(|| {
+            Button::new("export-save-task")
+                .label(tr!("작업으로 저장…", "Save as task…"))
+                .disabled(!can_save)
+                .on_click(close_with(&on_save_task))
+        });
         dialog
             .title(tr!("내보내기", "Export"))
             .w(px(460.))
             .child(content.clone())
             .footer(
                 DialogFooter::new()
+                    .children(save_task)
+                    .child(footer_gap())
                     .child(
                         Button::new("export-cancel")
                             .label(tr!("취소", "Cancel"))
@@ -488,11 +499,7 @@ pub fn open_export_dialog(
                             .primary()
                             .label(tr!("저장 위치 고르기…", "Choose location…"))
                             .disabled(!can_save)
-                            .on_click(move |_, window, cx| {
-                                let choice = form.read(cx).choice(cx);
-                                window.close_dialog(cx);
-                                on_choose(choice, window, cx);
-                            }),
+                            .on_click(close_with(&on_choose)),
                     ),
             )
             .on_ok(|_, _, _| false)

@@ -6,7 +6,6 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -21,7 +20,7 @@ use super::{
     ToolState, Work, shown_name, title,
 };
 use crate::backup::find::ChosenFolder;
-use crate::choice::{LABEL_WIDTH, select_row};
+use crate::choice::{form_label, select_row, value_line};
 use crate::confirm_dialog::{FocusOnDialog, close_finished, confirm_footer};
 use crate::dialog_style::{dialog_body, footer_gap, open_dialog};
 use crate::object_panel::bytes_text;
@@ -349,21 +348,6 @@ impl Render for BackupForm {
             )
             .child(stage)
     }
-}
-
-/// 왼쪽의 이름표 자리.
-fn form_label(label: &'static str) -> impl IntoElement {
-    div().w(LABEL_WIDTH).flex_none().child(label)
-}
-
-/// 한 줄로 줄여 보이는 값. 올려 두면 모두 보인다.
-fn value_line(id: &'static str, text: SharedString, full: SharedString) -> impl IntoElement {
-    div()
-        .id((id, 0_usize))
-        .flex_1()
-        .min_w_0()
-        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-        .child(Label::new(text).id(id).truncate())
 }
 
 /// 창을 연다. Esc와 닫기는 창만 닫는다. 도는 일은 뒤에서 계속되고, 취소는 단추로만 한다. Enter는 아무것도 하지 않는다.

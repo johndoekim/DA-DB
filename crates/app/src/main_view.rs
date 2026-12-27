@@ -744,6 +744,9 @@ impl MainView {
             WorkspaceEvent::RerunExport(tab, request) => {
                 self.run_rerun_export(*tab, request.clone(), window, cx);
             }
+            WorkspaceEvent::SaveExport(tab, request) => {
+                self.save_export_task(*tab, request, window, cx);
+            }
             WorkspaceEvent::EditTarget(tab) => self.edit_target(*tab, window, cx),
             WorkspaceEvent::LinkedRows(tab, request) => {
                 self.find_linked(*tab, request.clone(), window, cx);
@@ -1335,7 +1338,7 @@ impl MainView {
         }
         let text = RunText::new(source, ranges);
         match origin {
-            RunOrigin::Editor | RunOrigin::Plan(_) => {
+            RunOrigin::Editor | RunOrigin::File(_) | RunOrigin::Plan(_) => {
                 self.ask_values((tab, key), dialect, text, origin, window, cx);
             }
             // 결과를 낸 글은 값을 이미 끼운 것이다.
@@ -3969,7 +3972,7 @@ impl MainView {
             return;
         };
         // 서버에서 정렬·필터하거나 다시 실행해 내보낸 실행의 글은 에디터 글이 아니다(#82, #83).
-        if last.run != run || !matches!(last.origin, RunOrigin::Editor | RunOrigin::Plan(_)) {
+        if last.run != run || !last.origin.is_editor_text() {
             return;
         }
         // 서버는 보낸 문장 안의 글자 위치를 준다. 에디터 글 전체의 위치로 바꾼다.
@@ -5283,6 +5286,7 @@ mod tests {
     mod switch;
     mod table_design;
     mod tabs;
+    mod task_export;
     mod tasks;
     mod toolbar;
     mod total_rows;

@@ -20,14 +20,14 @@ use super::{
 use crate::connection_store::ConnectionStore;
 use crate::main_view::MainView;
 
-const TASKS_FILE: &str = "tasks.toml";
+pub(super) const TASKS_FILE: &str = "tasks.toml";
 
 fn save_as_task(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     pick_run_menu(cx, handle, "작업으로 저장…");
     cx.run_until_parked();
 }
 
-fn open_list(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+pub(super) fn open_list(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     pick_run_menu(cx, handle, "저장한 작업…");
     settle(cx, |cx| {
         exists(cx, handle, "tasks-close")
@@ -36,7 +36,7 @@ fn open_list(cx: &mut TestAppContext, handle: AnyWindowHandle) {
 }
 
 /// 칸 `id`의 글을 `text`로 바꾼다.
-fn fill(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str, text: &str) {
+pub(super) fn fill(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str, text: &str) {
     click(cx, handle, id);
     press(cx, handle, "ctrl-a");
     type_keys(cx, handle, text);
@@ -97,7 +97,7 @@ fn run_first(cx: &mut TestAppContext, handle: AnyWindowHandle) {
     click(cx, handle, ("task-run", 0usize));
 }
 
-fn has_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
+pub(super) fn has_dialog(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
     cx.update_window(handle, |_, window, cx| window.has_active_dialog(cx))
         .unwrap()
 }

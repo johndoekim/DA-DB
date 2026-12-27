@@ -37,6 +37,7 @@ use crate::choice::{LabelSelect, choice_select};
 use crate::diagnostics::{self, Event};
 use crate::export::check_target;
 use crate::live::LiveKey;
+use crate::output_file::safe_file_name;
 use crate::runtime;
 use crate::tunnel::TunnelRequest;
 
@@ -802,10 +803,7 @@ fn file_name(
         BackupScope::Schema(schema) => schema.clone(),
         BackupScope::Relation { schema, name } => format!("{schema}.{name}"),
     };
-    let name = name.replace(
-        |letter: char| letter.is_control() || r#"<>:"/\|?*"#.contains(letter),
-        "_",
-    );
+    let name = safe_file_name(&name);
     let (at, extension) = (at.format("%Y%m%d_%H%M%S"), format.extension());
     format!("{name}_{at}.{extension}")
 }

@@ -56,6 +56,7 @@ mod maintenance_dialog;
 mod note;
 mod object_dialog;
 mod object_panel;
+mod output_file;
 mod panel_layout;
 mod panel_rows;
 mod parameter_dialog;

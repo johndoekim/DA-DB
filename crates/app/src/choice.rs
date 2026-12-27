@@ -1,10 +1,13 @@
 //! 정해진 것 가운데 하나를 고르는 상자. 내보내기(#83), CSV 가져오기(#169), DB 간 복사(#170) 창이 쓴다.
 
+use gpui_kit::component::label::Label;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IndexPath, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, SharedString,
-    Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 
 /// 이름표 칸의 폭.
@@ -109,6 +112,21 @@ pub fn fill_names(
     });
 }
 
+/// 왼쪽의 이름표 칸.
+pub fn form_label(label: &'static str) -> impl IntoElement {
+    div().w(LABEL_WIDTH).flex_none().child(label)
+}
+
+/// 한 줄로 줄여 보이는 값. 올려 두면 모두 보인다.
+pub fn value_line(id: &'static str, text: SharedString, full: SharedString) -> impl IntoElement {
+    div()
+        .id((id, 0_usize))
+        .flex_1()
+        .min_w_0()
+        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+        .child(Label::new(text).id(id).truncate())
+}
+
 /// 이름표와 선택 상자 한 줄.
 pub fn select_row(
     label: &'static str,
@@ -118,7 +136,7 @@ pub fn select_row(
     h_flex()
         .gap_2()
         .items_center()
-        .child(div().w(LABEL_WIDTH).flex_none().child(label))
+        .child(form_label(label))
         .child(
             div()
                 .flex_1()

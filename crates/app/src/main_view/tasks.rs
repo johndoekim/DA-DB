@@ -4,11 +4,12 @@
 //! 요청에 작업을 담아 보내고([`ConnectRequest::task`]), 연결되면 이어서 실행한다.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use dadb_config::{
-    ConnectionTag, SavedTask, ScriptTask, SettingsProblem, TaskChange, TaskId, TaskJob, TaskPlace,
-    TasksError, change_tasks, read_tasks,
+    ConnectionTag, ExportTask, FileNaming, OutputFile, SavedTask, ScriptTask, SettingsProblem,
+    TaskChange, TaskId, TaskJob, TaskPlace, TasksError, change_tasks, read_tasks,
 };
 use dadb_core::{SqlDialect, Text, tr, tr_format};
 use gpui_kit::component::WindowExt as _;
@@ -17,9 +18,14 @@ use gpui_kit::{App, AppContext as _, Context, Entity, WeakEntity, Window};
 
 use super::{MainView, OnPrepared, PROMPT_BLOCKED_TEXT, Prepared, Waiting};
 use crate::confirm_dialog::close_finished;
-use crate::live::{ConnectLabel, LiveKey, RunOrigin};
+use crate::export_dialog::{ExportChoice, ExportScope};
+use crate::live::{ConnectLabel, LiveKey, RunOrigin, SaveExportRequested};
 use crate::note::push_note;
-use crate::task_dialog::{ShownPlace, TaskForm, TaskFormKind, open_task_form};
+use crate::output_file::{safe_file_name, target_path};
+use crate::result_panel::RerunFile;
+use crate::session::Session;
+use crate::sql_tab::TabKey;
+use crate::task_dialog::{ShownPlace, TaskForm, TaskFormKind, open_task_form, sql_problem};
 use crate::task_list::{TaskList, TaskListEvent, TaskRow, open_task_list};
 
 const NO_CONNECTION_TEXT: Text = Text::new(
@@ -35,6 +41,10 @@ const NO_FOLDER_TEXT: Text = Text::new(
     "Tasks cannot be saved because the settings folder is not available",
 );
 const STOPPED_TEXT: Text = Text::new("파일 작업이 멈췄습니다", "The file worker stopped");
+const NO_TABLE_TEXT: Text = Text::new(
+    "SQL INSERT로 쓸 테이블 이름이 없어 실행하지 않았습니다",
+    "Not run because the task has no table name for SQL INSERT",
+);
 const GONE_TEXT: Text = Text::new(
     "연결을 찾을 수 없습니다. 삭제한 연결이면 작업도 삭제하세요",
     "The connection was not found. If you deleted it, delete this task too",
@@ -97,6 +107,39 @@ impl MainView {
             return refuse(EMPTY_TEXT.get().to_owned(), window, cx);
         }
         self.ask_task_name(key, &name, TaskJob::Script(ScriptTask { sql }), window, cx);
+    }
+
+    /// 결과의 내보내기를 작업으로 저장하는 창을 연다. 파일 이름의 처음 값은 테이블 이름이고, 없으면 탭의 이름이다.
+    pub(super) fn save_export_task(
+        &mut self,
+        tab: TabKey,
+        request: &SaveExportRequested,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (key, tab_name) = {
+            let workspace = self.workspace.read(cx);
+            (workspace.connection_of(tab), workspace.name_of(tab))
+        };
+        let choice = &request.choice;
+        let name = if choice.table.is_empty() {
+            tab_name.unwrap_or_default()
+        } else {
+            choice.table.clone()
+        };
+        let job = TaskJob::Export(ExportTask {
+            sql: request.sql.clone(),
+            format: choice.format,
+            separator: choice.separator,
+            encoding: choice.encoding,
+            table: choice.table.clone(),
+            output: OutputFile {
+                folder: request.folder.clone(),
+                name: safe_file_name(&name),
+                naming: FileNaming::default(),
+            },
+        });
+        self.ask_task_name(key, &name, job, window, cx);
     }
 
     /// `key` 연결의 새 작업을 저장하는 창을 연다. `name`은 이름 칸의 처음 값이다.
@@ -398,14 +441,78 @@ impl MainView {
     ) {
         match &task.job {
             TaskJob::Script(script) => {
-                self.hide_tool(window, cx);
-                let Some(tab) = self.open_ddl_tab(&script.sql, key, window, cx) else {
-                    return;
-                };
-                let (sql, all) = (script.sql.clone(), 0..script.sql.len());
-                self.request_run(tab, sql, all, RunOrigin::Editor, window, cx);
+                self.run_in_new_tab(key, script.sql.clone(), RunOrigin::Editor, window, cx);
             }
-            TaskJob::Export(_) | TaskJob::ImportCsv(_) | TaskJob::Backup(_) => {}
+            TaskJob::Export(export) => self.start_export(key, export.clone(), window, cx),
+            TaskJob::ImportCsv(_) | TaskJob::Backup(_) => {}
+        }
+    }
+
+    /// 만들 파일을 정한 뒤 문장을 새 탭에서 실행해 그 파일에 쓴다. 쓸 수 없는 곳이면 실행하지 않는다.
+    fn start_export(
+        &mut self,
+        key: LiveKey,
+        export: ExportTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.live(key).and_then(|live| live.session.as_ref());
+        let Some(dialect) = session.map(Session::dialect) else {
+            return;
+        };
+        let ExportTask {
+            sql,
+            format,
+            separator,
+            encoding,
+            table,
+            output,
+        } = export.clone();
+        // 파일을 손으로 고쳤을 수 있다.
+        if let Some(problem) = sql_problem(&TaskJob::Export(export), dialect) {
+            return refuse(problem.get().to_owned(), window, cx);
+        }
+        let choice = ExportChoice {
+            format,
+            separator,
+            encoding,
+            table,
+            scope: ExportScope::Rerun,
+        };
+        let Some(spec) = choice.spec(Some(dialect)) else {
+            return refuse(NO_TABLE_TEXT.get().to_owned(), window, cx);
+        };
+        let now = chrono::Local::now().naive_local();
+        let target = cx
+            .background_executor()
+            .spawn(async move { target_path(&output, now, format.extension()) });
+        cx.spawn_in(window, async move |view, cx| {
+            let target = target.await;
+            view.update_in(cx, |view, window, cx| match target {
+                Ok(path) => {
+                    let file = Arc::new(RerunFile::whole(path, spec));
+                    view.run_in_new_tab(key, sql, RunOrigin::File(file), window, cx);
+                }
+                Err(problem) => refuse(problem, window, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `sql`을 `key` 연결의 새 탭에 넣고 모두 실행한다.
+    fn run_in_new_tab(
+        &mut self,
+        key: LiveKey,
+        sql: String,
+        origin: RunOrigin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hide_tool(window, cx);
+        if let Some(tab) = self.open_ddl_tab(&sql, key, window, cx) {
+            let all = 0..sql.len();
+            self.request_run(tab, sql, all, origin, window, cx);
         }
     }
 }

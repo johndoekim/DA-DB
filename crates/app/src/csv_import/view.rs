@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use super::{CsvImportForm, SAMPLES, Sample};
-use crate::choice::{LABEL_WIDTH, select_row};
+use crate::choice::{form_label, select_row};
 use crate::dialog_style::dialog_body;
 use crate::object_panel::bytes_text;
 use crate::single_line::single_line_input;
@@ -168,11 +168,6 @@ impl CsvImportForm {
             .children(render_problem(self.problem.as_ref(), cx))
             .into_any_element()
     }
-}
-
-/// 왼쪽의 이름표 칸.
-fn form_label(label: &'static str) -> impl IntoElement {
-    div().w(LABEL_WIDTH).flex_none().child(label)
 }
 
 /// 앞줄의 값 하나.
