@@ -228,6 +228,7 @@ fn real_workspace() {
                 database: "",
                 logins: LoginMethod::PASSWORD_ONLY,
                 host: HostForm::Address,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             }),
         ),
         (
@@ -238,6 +239,7 @@ fn real_workspace() {
                 database: "",
                 logins: LoginMethod::PASSWORD_ONLY,
                 host: HostForm::Address,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             }),
         ),
         ("sqlite", TargetForm::File),

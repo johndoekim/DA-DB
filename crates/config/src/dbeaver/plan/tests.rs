@@ -19,6 +19,7 @@ fn network(port: u16) -> TargetForm {
         database: "",
         logins: LoginMethod::PASSWORD_ONLY,
         host: HostForm::Address,
+        client_cert: dadb_core::ClientCertSupport::Unsupported,
     })
 }
 
@@ -31,6 +32,7 @@ fn sqlserver(host: HostForm, logins: &'static [LoginMethod]) -> TargetForm {
         database: "",
         logins,
         host,
+        client_cert: dadb_core::ClientCertSupport::Unsupported,
     })
 }
 

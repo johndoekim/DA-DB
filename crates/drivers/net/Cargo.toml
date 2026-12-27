@@ -9,9 +9,11 @@ workspace = true
 
 [dependencies]
 dadb-core = { path = "../../core" }
+pkcs8.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
-tokio = { workspace = true, features = ["net", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

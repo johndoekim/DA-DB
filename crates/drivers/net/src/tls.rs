@@ -7,26 +7,54 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use dadb_core::{Date, TlsFailure, TlsMode, tr, tr_format};
+use dadb_core::{ClientCert, ClientCertRefusal, Date, TlsFailure, TlsMode, tr, tr_format};
+use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{WebPkiServerVerifier, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::{self, PemObject as _};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore,
+    SignatureScheme,
 };
+
+use crate::client_cert;
 
 /// 모드에 맞는 검증기로 rustls 설정을 만든다. 드라이버는 본 연결과 취소 연결에 같은 설정을 쓴다.
 ///
-/// `Disable`에도 만들 수 있다(검증하지 않는 설정이다). TLS를 쓰지 않는 것은 드라이버가 정한다.
+/// `Disable`에도 만들 수 있다(검증하지 않는 설정이다). TLS를 쓰지 않는 것은 드라이버가 정한다. `client`는 서버가 요구하면
+/// 내밀 인증서다(#182). 받지 않는 드라이버는 `None`을 준다.
+///
+/// 인증서와 키는 여기서 한 번만 읽는다. 키 암호를 푸는 계산은 막혀도 되는 스레드에서 한다.
 ///
 /// # Errors
 ///
-/// CA 파일을 읽지 못하거나 검증기를 만들지 못하면 [`TlsFailure`].
-pub fn client_config(mode: &TlsMode) -> Result<ClientConfig, TlsFailure> {
+/// CA 파일, 인증서, 키를 읽지 못하거나 검증기를 만들지 못하면 [`TlsFailure`].
+pub async fn client_config(
+    mode: &TlsMode,
+    client: Option<&ClientCert>,
+) -> Result<ClientConfig, TlsFailure> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let identity = match client.cloned() {
+        Some(client) => {
+            let provider = Arc::clone(&provider);
+            let loaded =
+                tokio::task::spawn_blocking(move || client_cert::load(&client, &provider)).await;
+            Some(loaded.map_err(|err| other_failure(err, mode))??)
+        }
+        None => None,
+    };
+    build_config(mode, provider, identity)
+}
+
+fn build_config(
+    mode: &TlsMode,
+    provider: Arc<CryptoProvider>,
+    identity: Option<Arc<CertifiedKey>>,
+) -> Result<ClientConfig, TlsFailure> {
     let verifier: Arc<dyn ServerCertVerifier> = match mode {
         TlsMode::Disable | TlsMode::Prefer | TlsMode::Require => {
             Arc::new(NoVerification(Arc::clone(&provider)))
@@ -48,20 +76,34 @@ pub fn client_config(mode: &TlsMode) -> Result<ClientConfig, TlsFailure> {
                 .map_err(|err| other_failure(err, mode))?,
         ),
     };
-    let config = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| other_failure(err, mode))?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(verifier);
+    let mut config = match identity {
+        Some(identity) => {
+            builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(identity)))
+        }
+        None => builder.with_no_client_auth(),
+    };
+    // 취소 연결이 같은 설정을 쓴다. 앞 연결의 세션을 이으면 서버가 인증서를 다시 보지 않으므로 늘 새로 핸드셰이크한다.
+    config.resumption = Resumption::disabled();
     Ok(config)
 }
 
-/// 인증서 검증 실패를 화면이 안내할 갈래로 바꾼다. 안내할 갈래가 없는 rustls 에러는 `None`이다.
+/// 인증서 때문에 실패한 것을 화면이 안내할 갈래로 바꾼다. 우리가 서버 인증서를 믿지 못한 것과, 서버가 우리 인증서를 받지
+/// 않고 경고를 보낸 것(#182)이다. 안내할 갈래가 없는 rustls 에러는 `None`이다.
+///
+/// TLS 1.3에서는 우리가 핸드셰이크를 마친 뒤에 서버의 경고가 온다. 드라이버는 첫 응답을 읽다가 받은 에러도 여기에 준다.
 #[must_use]
 pub fn certificate_failure(err: &rustls::Error, host: &str) -> Option<TlsFailure> {
-    let rustls::Error::InvalidCertificate(cert) = err else {
-        return None;
+    let cert = match err {
+        rustls::Error::InvalidCertificate(cert) => cert,
+        rustls::Error::AlertReceived(alert) => {
+            return refusal(*alert).map(TlsFailure::ClientCertRefused);
+        }
+        _ => return None,
     };
     let name_mismatch = |presented: &[String]| TlsFailure::NameMismatch {
         host: host.to_owned(),
@@ -85,6 +127,21 @@ pub fn certificate_failure(err: &rustls::Error, host: &str) -> Option<TlsFailure
         CertificateError::Revoked => TlsFailure::Revoked,
         _ => return None,
     })
+}
+
+/// 서버가 보낸 경고가 우리 인증서 이야기면 그 까닭.
+fn refusal(alert: AlertDescription) -> Option<ClientCertRefusal> {
+    match alert {
+        AlertDescription::CertificateRequired => Some(ClientCertRefusal::Required),
+        AlertDescription::UnknownCA => Some(ClientCertRefusal::UnknownIssuer),
+        AlertDescription::CertificateExpired => Some(ClientCertRefusal::Expired),
+        AlertDescription::CertificateRevoked => Some(ClientCertRefusal::Revoked),
+        AlertDescription::BadCertificate
+        | AlertDescription::UnsupportedCertificate
+        | AlertDescription::CertificateUnknown
+        | AlertDescription::AccessDenied => Some(ClientCertRefusal::Other),
+        _ => None,
+    }
 }
 
 /// 인증서의 이름 하나를 화면에 보일 모양으로 바꾼다. rustls는 `DnsName("db.example.com")`,
@@ -151,12 +208,17 @@ pub fn load_ca_roots(path: &Path) -> Result<RootCertStore, TlsFailure> {
     Ok(roots)
 }
 
-fn pem_error_text(err: &pem::Error) -> String {
+pub(crate) fn pem_error_text(err: &pem::Error) -> String {
     match err {
-        pem::Error::Io(io) if io.kind() == io::ErrorKind::NotFound => {
-            tr!("파일이 없습니다", "The file does not exist").to_owned()
-        }
+        pem::Error::Io(io) => io_error_text(io),
         other => other.to_string(),
+    }
+}
+
+pub(crate) fn io_error_text(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => tr!("파일이 없습니다", "The file does not exist").to_owned(),
+        _ => err.to_string(),
     }
 }
 
@@ -290,18 +352,24 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use dadb_core::{TlsFailure, TlsMode};
-    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    use dadb_core::{ClientCert, ClientCertRefusal, Password, TlsFailure, TlsMode};
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
     use rustls::sign::CertifiedKey;
     use rustls::version::{TLS12, TLS13};
     use rustls::{
-        CertificateError, ClientConnection, ServerConfig, ServerConnection,
+        CertificateError, ClientConnection, HandshakeKind, ServerConfig, ServerConnection,
         SupportedProtocolVersion,
     };
 
-    use super::{certificate_failure, client_config, load_ca_roots};
+    use super::{build_config, certificate_failure, client_config, load_ca_roots};
+
+    /// 클라이언트 인증서 없이 만든 설정.
+    fn config(mode: &TlsMode) -> Result<rustls::ClientConfig, TlsFailure> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        build_config(mode, provider, None)
+    }
 
     fn ca_certificate(name: &str) -> rcgen::Certificate {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -460,6 +528,141 @@ mod tests {
         assert!(certificate_failure(&rustls::Error::General("x".into()), "h").is_none());
     }
 
+    #[test]
+    fn server_alerts_about_our_certificate_have_reasons() {
+        use rustls::AlertDescription as A;
+
+        let refusal = |alert| certificate_failure(&rustls::Error::AlertReceived(alert), "h");
+        for (alert, expected) in [
+            (A::CertificateRequired, ClientCertRefusal::Required),
+            (A::UnknownCA, ClientCertRefusal::UnknownIssuer),
+            (A::CertificateExpired, ClientCertRefusal::Expired),
+            (A::CertificateRevoked, ClientCertRefusal::Revoked),
+            (A::BadCertificate, ClientCertRefusal::Other),
+            (A::AccessDenied, ClientCertRefusal::Other),
+        ] {
+            match refusal(alert) {
+                Some(TlsFailure::ClientCertRefused(reason)) => assert_eq!(reason, expected),
+                other => panic!("{alert:?}: {other:?}"),
+            }
+        }
+        // 인증서와 관계없는 경고다.
+        assert!(refusal(A::ProtocolVersion).is_none());
+    }
+
+    /// `client_ca`의 인증서를 요구하는 서버.
+    fn demanding_server(
+        client_ca: &Issuer,
+        version: &'static SupportedProtocolVersion,
+    ) -> ServerConfig {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(client_ca.der().clone()).unwrap();
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .unwrap();
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["db.example.test".to_owned()]).unwrap();
+        let certificate = params.self_signed(&key).unwrap().der().clone();
+        ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![certificate],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap()
+    }
+
+    type Issuer = CertifiedIssuer<'static, KeyPair>;
+
+    fn issuer(name: &str) -> Issuer {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+    }
+
+    /// `issuer`가 서명한 클라이언트 인증서를 파일로 두고 읽은 설정.
+    async fn identified(issuer: &Issuer) -> rustls::ClientConfig {
+        let dir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        let client = ClientCert {
+            cert_file: dir.path().join("client.crt"),
+            key_file: dir.path().join("client.key"),
+            passphrase: Password::new(""),
+        };
+        let certificate = params.signed_by(&key, issuer).unwrap();
+        fs::write(&client.cert_file, certificate.pem()).unwrap();
+        fs::write(&client.key_file, key.serialize_pem()).unwrap();
+        client_config(&TlsMode::Require, Some(&client))
+            .await
+            .unwrap()
+    }
+
+    /// 두 쪽이 더 보낼 것이 없을 때까지 주고받는다. 클라이언트가 받은 에러와, 이어진 세션인지를 본 서버를 준다.
+    fn talk(
+        client: &Arc<rustls::ClientConfig>,
+        server: &Arc<ServerConfig>,
+    ) -> (Result<(), rustls::Error>, ServerConnection) {
+        let name = ServerName::try_from("db.example.test").unwrap();
+        let mut client = ClientConnection::new(Arc::clone(client), name).unwrap();
+        let mut server = ServerConnection::new(Arc::clone(server)).unwrap();
+        while client.wants_write() || server.wants_write() {
+            let mut bytes = Vec::new();
+            client.write_tls(&mut bytes).unwrap();
+            server.read_tls(&mut bytes.as_slice()).unwrap();
+            // 거절한 까닭은 경고로 나간다.
+            let _refused = server.process_new_packets();
+            let mut bytes = Vec::new();
+            server.write_tls(&mut bytes).unwrap();
+            client.read_tls(&mut bytes.as_slice()).unwrap();
+            if let Err(err) = client.process_new_packets() {
+                return (Err(err), server);
+            }
+        }
+        (Ok(()), server)
+    }
+
+    /// 요구하는 서버에 인증서를 내민다. 취소 연결처럼 같은 설정으로 다시 붙어도 앞 세션을 잇지 않고 또 내민다.
+    #[tokio::test]
+    async fn certificate_is_presented_on_every_connection() {
+        let ca = issuer("클라이언트 CA");
+        let client = Arc::new(identified(&ca).await);
+        for version in [&TLS12, &TLS13] {
+            let server = Arc::new(demanding_server(&ca, version));
+            for _ in 0..2 {
+                let (outcome, server) = talk(&client, &server);
+                outcome.unwrap();
+                assert_eq!(server.peer_certificates().map(<[_]>::len), Some(1));
+                assert_eq!(server.handshake_kind(), Some(HandshakeKind::Full));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_certificate_is_told_apart() {
+        let ca = issuer("클라이언트 CA");
+        let stranger = Arc::new(identified(&issuer("다른 CA")).await);
+        let nobody = Arc::new(config(&TlsMode::Require).unwrap());
+        for version in [&TLS12, &TLS13] {
+            let server = Arc::new(demanding_server(&ca, version));
+            for (client, expected) in [
+                (&stranger, ClientCertRefusal::UnknownIssuer),
+                (&nobody, ClientCertRefusal::Required),
+            ] {
+                let err = talk(client, &server).0.unwrap_err();
+                match certificate_failure(&err, "db.example.test") {
+                    Some(TlsFailure::ClientCertRefused(reason)) => assert_eq!(reason, expected),
+                    other => panic!("{version:?}: {err:?}, {other:?}"),
+                }
+            }
+        }
+    }
+
     /// 서버가 인증서 하나만 내민다. 열쇠가 인증서의 것인지 보지 않는다.
     #[derive(Debug)]
     struct Presents(Arc<CertifiedKey>);
@@ -487,7 +690,7 @@ mod tests {
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(Presents(presented)));
-        let client_config = client_config(&TlsMode::Require).unwrap();
+        let client_config = config(&TlsMode::Require).unwrap();
         let name = ServerName::try_from("db.example.test").unwrap();
         let mut client = ClientConnection::new(Arc::new(client_config), name).unwrap();
         let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
@@ -538,14 +741,11 @@ mod tests {
             TlsMode::Require,
             TlsMode::VerifyFull { ca_file: None },
         ] {
-            assert!(client_config(&mode).is_ok(), "{mode:?}");
+            assert!(config(&mode).is_ok(), "{mode:?}");
         }
         let missing = TlsMode::VerifyCa {
             ca_file: "없는 파일.pem".into(),
         };
-        assert!(matches!(
-            client_config(&missing),
-            Err(TlsFailure::CaFile { .. })
-        ));
+        assert!(matches!(config(&missing), Err(TlsFailure::CaFile { .. })));
     }
 }

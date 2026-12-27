@@ -47,6 +47,7 @@ fn run(work: FakeWork, job: ToolJob, file: &Path) -> ToolRun {
             database: "shop".into(),
             tls: TlsMode::Prefer,
             route: Route::Direct,
+            client_cert: None,
         },
         tunnel: None,
         transport: Transport::Plain,

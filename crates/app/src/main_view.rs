@@ -10254,6 +10254,7 @@ mod tests {
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
                     route: Route::Direct,
+                    client_cert: None,
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
@@ -10795,6 +10796,7 @@ mod tests {
                     database: "postgres".into(),
                     tls: TlsMode::Disable,
                     route: Route::Direct,
+                    client_cert: None,
                 }),
                 access: AccessMode::ReadWrite,
                 purpose: dadb_core::ConnectionPurpose::Editor,
@@ -10833,6 +10835,7 @@ mod tests {
                 database: database.into(),
                 tls: TlsMode::Disable,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,
@@ -10888,6 +10891,7 @@ mod tests {
                 database: "",
                 logins: LoginMethod::PASSWORD_ONLY,
                 host: HostForm::Address,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             })
         };
         for (id, expected) in [
@@ -11675,6 +11679,7 @@ mod tests {
                     database: "postgres",
                     logins: LoginMethod::PASSWORD_ONLY,
                     host: HostForm::Address,
+                    client_cert: dadb_core::ClientCertSupport::Unsupported,
                 }),
             ),
             FakeDriver::with_form(
@@ -11686,6 +11691,7 @@ mod tests {
                     database: "",
                     logins: LoginMethod::PASSWORD_ONLY,
                     host: HostForm::Address,
+                    client_cert: dadb_core::ClientCertSupport::Unsupported,
                 }),
             ),
             FakeDriver::with_form("fake-file", "가짜 파일", TargetForm::File),

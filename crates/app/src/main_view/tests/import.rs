@@ -57,6 +57,7 @@ fn drivers() -> Vec<FakeDriver> {
                 database: "",
                 logins: LoginMethod::PASSWORD_ONLY,
                 host: HostForm::Address,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             }),
         ),
         FakeDriver::with_form("sqlite", "SQLite", TargetForm::File),
@@ -70,6 +71,7 @@ fn pg_form() -> TargetForm {
         database: "postgres",
         logins: LoginMethod::PASSWORD_ONLY,
         host: HostForm::Address,
+        client_cert: dadb_core::ClientCertSupport::Unsupported,
     })
 }
 

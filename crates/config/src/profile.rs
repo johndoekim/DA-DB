@@ -385,6 +385,7 @@ impl ConnectionProfile {
                     Some(_) => Route::Unopened,
                     None => Route::Direct,
                 },
+                client_cert: None,
             }),
             ProfileTarget::File { path } => Target::File(FileTarget { path: path.clone() }),
         };
@@ -1524,6 +1525,7 @@ mod tests {
                 database: "postgres".into(),
                 tls: TlsMode::Disable,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,

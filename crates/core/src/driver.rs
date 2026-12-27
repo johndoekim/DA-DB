@@ -120,6 +120,15 @@ pub enum HostForm {
     AddressOrInstance,
 }
 
+/// 클라이언트 인증서로 연결할 수 있는 드라이버인지(#182).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCertSupport {
+    /// 받지 않는다. 화면은 인증서 칸을 그리지 않는다.
+    Unsupported,
+    /// 받는다.
+    Supported,
+}
+
 /// 네트워크 서버 연결 폼의 처음 값.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkDefaults {
@@ -133,6 +142,8 @@ pub struct NetworkDefaults {
     pub logins: &'static [LoginMethod],
     /// 호스트 칸에 적을 수 있는 것.
     pub host: HostForm,
+    /// 클라이언트 인증서를 받는지.
+    pub client_cert: ClientCertSupport,
 }
 
 /// 서버와 주고받는 내용이 암호화되는지. 설정한 모드가 아니라 실제로 맺은 연결의 값이다.

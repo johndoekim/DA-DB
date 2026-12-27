@@ -23,13 +23,14 @@ use mysql_common::packets::{
     AuthPlugin, AuthSwitchRequest, HandshakePacket, HandshakeResponse, SslRequest,
 };
 use mysql_common::proto::MySerialize as _;
+use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 use crate::auth::{self, Method, method, method_name, scramble, xor_with_nonce};
 use crate::backup::server_version;
 use crate::capabilities::client_capabilities;
-use crate::error::{server_error, tls_failure, unreachable};
+use crate::error::{refused_certificate, server_error, tls_failure, unreachable};
 use crate::packet::Packets;
 use crate::stream::Stream;
 
@@ -105,12 +106,28 @@ pub(crate) struct Established {
 pub(crate) async fn establish(
     config: &NetworkTarget,
 ) -> Result<(Established, CancelRoute), ConnectError> {
-    establish_as(config, crate::PROGRAM_NAME).await
+    let tls = tls_config(config).await?;
+    establish_as(config, tls.as_ref(), crate::PROGRAM_NAME).await
+}
+
+/// 이 연결에 쓸 TLS 설정. TLS를 쓰지 않는 모드면 없다. CA 파일과 클라이언트 인증서를 여기서 한 번만 읽고, 취소 연결도 같은 것을
+/// 쓴다(#182). 읽지 못하면 서버에 닿기 전에 알린다.
+pub(crate) async fn tls_config(
+    config: &NetworkTarget,
+) -> Result<Option<Arc<ClientConfig>>, ConnectError> {
+    if config.tls == TlsMode::Disable {
+        return Ok(None);
+    }
+    dadb_driver_net::client_config(&config.tls, config.client_cert.as_deref())
+        .await
+        .map(|tls| Some(Arc::new(tls)))
+        .map_err(ConnectError::Tls)
 }
 
 /// [`establish`]와 같고, 서버에 알리는 앱 이름(`program_name`)을 준다(연결 용도마다 다르다).
 pub(crate) async fn establish_as(
     config: &NetworkTarget,
+    tls: Option<&Arc<ClientConfig>>,
     program_name: &str,
 ) -> Result<(Established, CancelRoute), ConnectError> {
     if matches!(config.route, Route::Direct) && config.host.starts_with('/') {
@@ -120,13 +137,14 @@ pub(crate) async fn establish_as(
         )));
     }
     let (stream, cancel) = dadb_driver_net::dial(config).await?;
-    Ok((handshake(stream, config, program_name).await?, cancel))
+    Ok((handshake(stream, config, tls, program_name).await?, cancel))
 }
 
-/// 이미 맺은 연결로 인사와 인증을 한다.
+/// 이미 맺은 연결로 인사와 인증을 한다. `tls`는 [`tls_config`]가 만든 것이다.
 pub(crate) async fn handshake(
     stream: NetStream,
     config: &NetworkTarget,
+    tls: Option<&Arc<ClientConfig>>,
     program_name: &str,
 ) -> Result<Established, ConnectError> {
     let mut packets = Packets::new(Stream::Plain(stream));
@@ -157,14 +175,17 @@ pub(crate) async fn handshake(
         )));
     }
 
-    let use_tls = match (&config.tls, server.contains(CapabilityFlags::CLIENT_SSL)) {
-        (TlsMode::Disable, _) | (TlsMode::Prefer, false) => false,
-        (_, false) => return Err(ConnectError::Tls(TlsFailure::ServerRefused)),
-        (_, true) => true,
+    let tls = match (tls, server.contains(CapabilityFlags::CLIENT_SSL)) {
+        (Some(tls), true) => Some(tls),
+        (Some(_), false) if config.tls != TlsMode::Prefer => {
+            return Err(ConnectError::Tls(TlsFailure::ServerRefused));
+        }
+        (Some(_), false) | (None, _) => None,
     };
+    let use_tls = tls.is_some();
     let capabilities = client_capabilities(server, use_tls, !config.database.is_empty());
-    if use_tls {
-        packets = start_tls(packets, capabilities, config).await?;
+    if let Some(tls) = tls {
+        packets = start_tls(packets, capabilities, config, Arc::clone(tls)).await?;
     }
 
     let nonce = hello.nonce();
@@ -189,9 +210,13 @@ pub(crate) async fn handshake(
     );
     let mut bytes = Vec::new();
     response.serialize(&mut bytes);
-    packets.write(&bytes).await.map_err(unreachable)?;
-
-    let auth = authenticate(&mut packets, capabilities, first, nonce, password, use_tls).await?;
+    let answered = async {
+        packets.write(&bytes).await.map_err(unreachable)?;
+        authenticate(&mut packets, capabilities, first, nonce, password, use_tls).await
+    };
+    let auth = answered
+        .await
+        .map_err(|err| refused_certificate(err, &config.host))?;
     Ok(Established {
         packets,
         flavor: Flavor::of(hello.server_version_ref()),
@@ -213,6 +238,7 @@ async fn start_tls(
     mut packets: Packets<Stream>,
     capabilities: CapabilityFlags,
     config: &NetworkTarget,
+    tls: Arc<ClientConfig>,
 ) -> Result<Packets<Stream>, ConnectError> {
     let tls_failed = |failure| ConnectError::Tls(failure);
     let mut request = Vec::new();
@@ -225,10 +251,9 @@ async fn start_tls(
             "The connection already uses TLS"
         )));
     };
-    let tls_config = dadb_driver_net::client_config(&config.tls).map_err(tls_failed)?;
     let server_name = ServerName::try_from(config.host.clone())
         .map_err(|err| tls_failed(dadb_driver_net::other_failure(err, &config.tls)))?;
-    let stream = TlsConnector::from(Arc::new(tls_config))
+    let stream = TlsConnector::from(tls)
         .connect(server_name, plain)
         .await
         .map_err(|err| tls_failed(tls_failure(&err, &config.host, &config.tls)))?;

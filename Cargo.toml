@@ -40,6 +40,9 @@ tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
 rustls-platform-verifier = "0.7"
 # TLS 스트림(dadb-driver-mysql). tokio-postgres-rustls가 이미 같은 버전을 가져온다. 기본 기능은 aws-lc-rs를 켜서 끈다.
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+# 암호가 걸린 클라이언트 키(PKCS#8, PBES2) 풀기(dadb-driver-net, #182). russh가 이미 같은 버전을 쓴다. SHA-1과 3DES는 옛
+# OpenSSL과 Java가 만든 키를 읽을 때만 쓴다.
+pkcs8 = { version = "0.11", default-features = false, features = ["encryption", "3des", "sha1-insecure"] }
 # MySQL·MariaDB 패킷 해석과 인증 암호(#27). 연결과 주고받기는 드라이버가 직접 한다. 0.x라 버전마다 API가 바뀌어
 # 정확한 버전으로 고정하고, 기본 기능(C zlib, derive)은 끈다.
 mysql_common = { version = "=0.38.2", default-features = false }

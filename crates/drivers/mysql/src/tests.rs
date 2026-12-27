@@ -285,6 +285,7 @@ async fn socket_path_is_unreachable() {
         database: String::new(),
         tls: TlsMode::Disable,
         route: dadb_core::Route::Direct,
+        client_cert: None,
     };
 
     assert!(matches!(

@@ -102,6 +102,7 @@ mod tests {
             database: "",
             logins: LoginMethod::PASSWORD_ONLY,
             host: HostForm::Address,
+            client_cert: dadb_core::ClientCertSupport::Unsupported,
         }),
         backup: None,
     };

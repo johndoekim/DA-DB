@@ -1885,11 +1885,13 @@ version = "0.1.0-beta.1"
 dependencies = [
  "async-trait",
  "dadb-core",
+ "pkcs8",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -6710,9 +6712,11 @@ dependencies = [
  "aes-gcm",
  "cbc",
  "der 0.8.3",
+ "des",
  "pbkdf2",
  "rand_core 0.10.1",
  "scrypt",
+ "sha1",
  "sha2",
  "spki 0.8.1",
 ]

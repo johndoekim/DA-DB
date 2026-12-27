@@ -164,6 +164,7 @@ impl BackupTools for MySqlTools {
         } else {
             mysql_tls(&mut args, endpoint)?;
         }
+        client_cert_args(&mut args, target)?;
         match job.task {
             ToolTask::Backup { content, .. } => backup_args(&mut args, job, content, tool),
             ToolTask::Restore { .. } => {
@@ -281,6 +282,15 @@ fn backup_args(
     }
 }
 
+/// 클라이언트 인증서의 인자(#182). 두 제품의 도구가 같다.
+fn client_cert_args(args: &mut Vec<OsString>, target: &NetworkTarget) -> Result<(), ToolRefusal> {
+    if let Some(client) = target.tool_client_cert()? {
+        args.push(path_argument("--ssl-cert=", &client.cert_file));
+        args.push(path_argument("--ssl-key=", &client.key_file));
+    }
+    Ok(())
+}
+
 /// MySQL 도구의 TLS 인자.
 fn mysql_tls(args: &mut Vec<OsString>, endpoint: ToolEndpoint<'_>) -> Result<(), ToolRefusal> {
     let (mode, ca) = match &endpoint.target.tls {
@@ -333,17 +343,23 @@ fn mariadb_tls(args: &mut Vec<OsString>, endpoint: ToolEndpoint<'_>) -> Result<(
 }
 
 fn ca_argument(ca: &Path) -> OsString {
-    let mut argument = OsString::from("--ssl-ca=");
-    argument.push(ca);
+    path_argument("--ssl-ca=", ca)
+}
+
+fn path_argument(name: &str, path: &Path) -> OsString {
+    let mut argument = OsString::from(name);
+    argument.push(path);
     argument
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     use dadb_core::{
-        BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools as _, LoginMethod,
-        NetworkTarget, Password, ProductVersion, Route, TlsMode, ToolEndpoint, ToolJob,
-        ToolOutcome, ToolRefusal, ToolTask, ToolText, Transport,
+        BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools as _, ClientCert,
+        LoginMethod, NetworkTarget, Password, ProductVersion, Route, TlsMode, ToolEndpoint,
+        ToolJob, ToolOutcome, ToolRefusal, ToolTask, ToolText, Transport,
     };
 
     use super::{MARIADB, MYSQL, MySqlTools, server_version};
@@ -366,6 +382,7 @@ mod tests {
             database: String::new(),
             tls,
             route: Route::Direct,
+            client_cert: None,
         }
     }
 
@@ -415,6 +432,43 @@ mod tests {
         BackupScope::Relation {
             schema: "shop".into(),
             name: "-orders".into(),
+        }
+    }
+
+    /// 클라이언트 인증서는 경로로 넘긴다. 키 암호는 넘길 방법이 없어 도구를 돌리지 않는다(#182).
+    #[test]
+    fn client_certificate_is_passed_by_path() {
+        let job = backup(BackupContent::All, table(), &[]);
+        let passed = |tls, passphrase: &str, tool| {
+            let target = NetworkTarget {
+                client_cert: Some(Box::new(ClientCert {
+                    cert_file: "client.crt".into(),
+                    key_file: "client.key".into(),
+                    passphrase: Password::new(passphrase),
+                })),
+                ..target(tls)
+            };
+            let endpoint = ToolEndpoint {
+                target: &target,
+                local_port: None,
+                transport: Transport::Tls,
+                text: ToolText::Utf8,
+            };
+            MySqlTools.command(endpoint, &job, tool).map(|command| {
+                ["--ssl-cert=client.crt", "--ssl-key=client.key"]
+                    .iter()
+                    .filter(|arg| command.args.contains(&OsString::from(**arg)))
+                    .count()
+            })
+        };
+
+        for tool in [version(MYSQL, 8, 4), version(MARIADB, 11, 8)] {
+            assert_eq!(passed(TlsMode::Require, "", tool).unwrap(), 2);
+            assert_eq!(passed(TlsMode::Disable, "key-pass", tool).unwrap(), 0);
+            assert_eq!(
+                passed(TlsMode::Require, "key-pass", tool).unwrap_err(),
+                ToolRefusal::EncryptedClientKey
+            );
         }
     }
 

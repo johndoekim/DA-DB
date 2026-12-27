@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::ffi::OsString;
 use std::fmt;
 
-use crate::connection::{NetworkTarget, Password};
+use crate::connection::{ClientCert, NetworkTarget, Password, TlsMode};
 use crate::driver::Transport;
 use crate::tr;
 
@@ -233,6 +233,32 @@ pub enum ToolRefusal {
          user whose password has only English letters, digits, and symbols"
     ))]
     PasswordCharacters,
+    /// 클라이언트 인증서의 키에 암호가 걸렸다. 도구는 키 암호를 터미널이나 명령줄로만 받는다. 명령줄은 이 PC의 다른 프로그램이
+    /// 볼 수 있다(#182).
+    #[error("{}", tr!(
+        "클라이언트 인증서의 키에 암호가 있으면 이 도구를 쓸 수 없습니다. 키 암호를 도구에 안전하게 전달할 방법이 \
+         없습니다. 암호가 없는 키로 연결하세요",
+        "This tool cannot be used when the key of the client certificate has a passphrase, because \
+         there is no safe way to pass the passphrase to it. Connect with a key without a passphrase"
+    ))]
+    EncryptedClientKey,
+}
+
+impl NetworkTarget {
+    /// 도구에 경로로 넘길 클라이언트 인증서(#182). TLS를 쓰지 않는 연결이면 없다.
+    ///
+    /// # Errors
+    ///
+    /// 키 암호가 있으면 [`ToolRefusal::EncryptedClientKey`].
+    pub fn tool_client_cert(&self) -> Result<Option<&ClientCert>, ToolRefusal> {
+        match &self.client_cert {
+            Some(_) if self.tls == TlsMode::Disable => Ok(None),
+            Some(client) if !client.passphrase.expose().is_empty() => {
+                Err(ToolRefusal::EncryptedClientKey)
+            }
+            client => Ok(client.as_deref()),
+        }
+    }
 }
 
 /// 시작하기 전에 알릴 것.

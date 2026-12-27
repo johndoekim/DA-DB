@@ -3,6 +3,7 @@
 //! TLS 모드의 뜻과 인증서 검증 실패의 갈래([`TlsFailure`](dadb_core::TlsFailure))를 드라이버마다 같게 하려고 한
 //! 곳에 둔다. 화면(`dadb-app`)은 이 크레이트를 의존하지 않는다.
 
+mod client_cert;
 mod dial;
 mod tcp;
 mod tls;

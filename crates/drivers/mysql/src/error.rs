@@ -68,12 +68,25 @@ pub(crate) fn unreachable(err: impl Into<BoxError>) -> ConnectError {
 
 /// TLS 핸드셰이크 실패. 인증서 검증 실패는 화면이 안내할 갈래로 바꾼다.
 pub(crate) fn tls_failure(err: &io::Error, host: &str, mode: &TlsMode) -> TlsFailure {
-    let rustls_error = err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
-    rustls_error
+    certificate_refusal(err, host).unwrap_or_else(|| other_failure(err.to_string(), mode))
+}
+
+/// TLS 1.3에서는 서버가 우리 인증서를 받지 않았다는 경고가 핸드셰이크를 마친 뒤에 온다(#182). 인증하다가 받은 소켓 에러가 그
+/// 경고면 TLS 실패로 바꾼다.
+pub(crate) fn refused_certificate(err: ConnectError, host: &str) -> ConnectError {
+    let refusal = match &err {
+        ConnectError::Unreachable(source) => source
+            .downcast_ref::<io::Error>()
+            .and_then(|err| certificate_refusal(err, host)),
+        _ => None,
+    };
+    refusal.map_or(err, ConnectError::Tls)
+}
+
+fn certificate_refusal(err: &io::Error, host: &str) -> Option<TlsFailure> {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
         .and_then(|tls| certificate_failure(tls, host))
-        .unwrap_or_else(|| other_failure(err.to_string(), mode))
 }
 
 #[cfg(test)]

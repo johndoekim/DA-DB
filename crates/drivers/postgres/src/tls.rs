@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use dadb_core::{TlsFailure, TlsMode};
+use dadb_core::{NetworkTarget, TlsFailure, TlsMode};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::Socket;
 use tokio_postgres::config::SslMode;
@@ -28,11 +28,17 @@ pub(crate) fn ssl_mode(mode: &TlsMode) -> SslMode {
     }
 }
 
-/// 모드에 맞는 검증기로 TLS 커넥터를 만든다. 취소 요청도 이 커넥터로 보낸다.
+/// 모드에 맞는 검증기와 클라이언트 인증서로 TLS 커넥터를 만든다. 취소 요청도 이 커넥터로 보낸다.
 ///
-/// `Disable`이면 `ssl_mode`가 TLS를 쓰지 않게 하므로 검증기는 쓰이지 않는다.
-pub(crate) fn connector(mode: &TlsMode) -> Result<MakeRustlsConnect, TlsFailure> {
-    dadb_driver_net::client_config(mode).map(MakeRustlsConnect::new)
+/// `Disable`이면 `ssl_mode`가 TLS를 쓰지 않게 하므로 검증기는 쓰이지 않고, 인증서도 읽지 않는다.
+pub(crate) async fn connector(target: &NetworkTarget) -> Result<MakeRustlsConnect, TlsFailure> {
+    let client = match target.tls {
+        TlsMode::Disable => None,
+        _ => target.client_cert.as_deref(),
+    };
+    dadb_driver_net::client_config(&target.tls, client)
+        .await
+        .map(MakeRustlsConnect::new)
 }
 
 /// TLS 핸드셰이크가 어디까지 갔는지.
@@ -156,17 +162,29 @@ mod tests {
     /// tokio-postgres는 호스트의 주소를 차례로 시도하며 주소마다 커넥터를 새로 만든다. 앞 주소에서
     /// 핸드셰이크를 마쳤다가 실패하고 다음 주소에 평문으로 붙으면, 앞 기록이 남아 평문 연결을 TLS로
     /// 알리면 안 된다.
-    #[test]
-    fn new_address_attempt_resets_handshake_record() {
+    #[tokio::test]
+    async fn new_address_attempt_resets_handshake_record() {
         use std::sync::Arc;
 
+        use dadb_core::{LoginMethod, NetworkTarget, Password, Route};
         use tokio_postgres::Socket;
         use tokio_postgres::tls::MakeTlsConnect;
 
         let progress = Arc::new(HandshakeProgress::new());
         progress.set(Handshake::Done);
+        let target = NetworkTarget {
+            host: "localhost".into(),
+            port: 5432,
+            user: String::new(),
+            login: LoginMethod::Password,
+            password: Password::new(""),
+            database: String::new(),
+            tls: TlsMode::Prefer,
+            route: Route::Direct,
+            client_cert: None,
+        };
         let mut tracked = TrackedConnect::new(
-            connector(&TlsMode::Prefer).unwrap(),
+            connector(&target).await.unwrap(),
             Arc::clone(&progress),
             Arc::new(crate::ready::ReadyLog::new()),
         );

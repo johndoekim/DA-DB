@@ -561,6 +561,7 @@ impl Default for FakeDriver {
                 database: "postgres",
                 logins: LoginMethod::PASSWORD_ONLY,
                 host: HostForm::Address,
+                client_cert: dadb_core::ClientCertSupport::Unsupported,
             }),
         )
     }
@@ -2427,6 +2428,7 @@ mod tests {
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,
                 route: Route::Direct,
+                client_cert: None,
             }),
             access: AccessMode::ReadWrite,
             purpose: dadb_core::ConnectionPurpose::Editor,

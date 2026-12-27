@@ -198,6 +198,10 @@ impl BackupTools for PgTools {
         };
         env.push(("PGSSLMODE", mode.into()));
         env.extend(ca.map(|ca| ("PGSSLROOTCERT", ca)));
+        if let Some(client) = target.tool_client_cert()? {
+            env.push(("PGSSLCERT", (&client.cert_file).into()));
+            env.push(("PGSSLKEY", (&client.key_file).into()));
+        }
         Ok(ToolCommand {
             args,
             input: match job.task {
@@ -351,8 +355,9 @@ fn digit(value: u8) -> char {
 mod tests {
     use dadb_core::{
         BackupCaution, BackupContent, BackupFormat, BackupOption, BackupScope, BackupTools as _,
-        LoginMethod, NetworkTarget, Password, ProductVersion, Route, TlsMode, ToolCommand,
-        ToolEndpoint, ToolJob, ToolOutcome, ToolRefusal, ToolTask, ToolText, Transport,
+        ClientCert, LoginMethod, NetworkTarget, Password, ProductVersion, Route, TlsMode,
+        ToolCommand, ToolEndpoint, ToolJob, ToolOutcome, ToolRefusal, ToolTask, ToolText,
+        Transport,
     };
 
     use super::{PgTools, server_version};
@@ -373,6 +378,7 @@ mod tests {
             database: "it's\\one".into(),
             tls,
             route: Route::Direct,
+            client_cert: None,
         }
     }
 
@@ -392,6 +398,42 @@ mod tests {
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect()
+    }
+
+    /// 클라이언트 인증서는 경로로 넘긴다. 키 암호는 넘길 방법이 없어 도구를 돌리지 않는다(#182).
+    #[test]
+    fn client_certificate_is_passed_by_path() {
+        let job = backup(BackupScope::Database, BackupFormat::Archive, &[]);
+        let paths = |tls, passphrase: &str| {
+            let target = NetworkTarget {
+                client_cert: Some(Box::new(ClientCert {
+                    cert_file: "client.crt".into(),
+                    key_file: "client.key".into(),
+                    passphrase: Password::new(passphrase),
+                })),
+                ..target(tls)
+            };
+            let endpoint = ToolEndpoint {
+                target: &target,
+                local_port: None,
+                transport: Transport::Tls,
+                text: ToolText::Utf8,
+            };
+            PgTools.command(endpoint, &job, TOOL).map(|command| {
+                let named = |name| command.env.iter().find(|(key, _)| *key == name);
+                ["PGSSLCERT", "PGSSLKEY"]
+                    .into_iter()
+                    .filter_map(named)
+                    .map(|(_, value)| value.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let passed = paths(TlsMode::Require, "").unwrap();
+        assert_eq!(passed, ["client.crt", "client.key"]);
+        assert_eq!(paths(TlsMode::Disable, "key-pass").unwrap(), [""; 0]);
+        let refused = paths(TlsMode::Require, "key-pass");
+        assert_eq!(refused.unwrap_err(), ToolRefusal::EncryptedClientKey);
     }
 
     fn backup(scope: BackupScope, format: BackupFormat, options: &[BackupOption]) -> ToolJob {

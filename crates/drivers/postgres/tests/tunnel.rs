@@ -62,6 +62,7 @@ async fn silent_target_is_reported_as_unreachable_from_ssh_server() {
             database: String::new(),
             tls: TlsMode::Disable,
             route: Route::Tunnel(Arc::new(SilentTunnel)),
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,

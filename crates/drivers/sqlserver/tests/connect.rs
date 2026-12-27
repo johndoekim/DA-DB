@@ -42,6 +42,7 @@ fn config_at(port: u16) -> ConnectionConfig {
             database: String::new(),
             tls: TlsMode::Prefer,
             route: Route::Direct,
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: ConnectionPurpose::Editor,

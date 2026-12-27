@@ -141,6 +141,7 @@ mod tests {
             database: "shop".into(),
             tls: TlsMode::Prefer,
             route: Route::Direct,
+            client_cert: None,
         }
     }
 

@@ -66,6 +66,7 @@ pub async fn config_for(container: &ContainerAsync<Postgres>) -> ConnectionConfi
             database: "postgres".into(),
             tls: TlsMode::Prefer,
             route: Route::Direct,
+            client_cert: None,
         }),
         access: AccessMode::ReadWrite,
         purpose: dadb_core::ConnectionPurpose::Editor,

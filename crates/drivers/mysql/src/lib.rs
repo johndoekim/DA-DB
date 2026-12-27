@@ -43,7 +43,7 @@ use crate::backup::MySqlTools;
 use crate::cancel::MySqlCancelHandle;
 use crate::connection::MySqlConnection;
 use crate::error::unreachable;
-use crate::handshake::establish_as;
+use crate::handshake::{establish_as, tls_config};
 
 /// 연결 시간 제한. PostgreSQL 드라이버와 같다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,6 +82,7 @@ impl Driver for MySqlDriver {
             database: "",
             logins: LoginMethod::PASSWORD_ONLY,
             host: HostForm::Address,
+            client_cert: dadb_core::ClientCertSupport::Supported,
         })
     }
 
@@ -106,11 +107,13 @@ impl Driver for MySqlDriver {
             return Err(ConnectError::UnsupportedTarget);
         };
         target.login.require_password()?;
+        let tls = tls_config(target).await?;
         let connected = async {
             let (established, route) =
-                establish_as(target, config.purpose.application_name()).await?;
+                establish_as(target, tls.as_ref(), config.purpose.application_name()).await?;
             let cancel = Arc::new(MySqlCancelHandle::new(
                 target.clone(),
+                tls,
                 route,
                 established.connection_id,
             ));

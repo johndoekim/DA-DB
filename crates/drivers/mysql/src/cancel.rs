@@ -4,11 +4,13 @@
 //! 취소 핸들이 연결 설정(비밀번호 포함)을 연결이 열려 있는 동안 든다. PostgreSQL 드라이버는 비밀 키로 취소해
 //! 비밀번호를 버리지만, MySQL 서버에는 그런 길이 없다(mysql CLI와 JDBC 드라이버도 같다).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dadb_core::{CancelError, CancelHandle, NetworkTarget, QueryError, tr};
 use dadb_driver_net::CancelRoute;
+use rustls::ClientConfig;
 
 use crate::command::{run_command, send_quit};
 use crate::handshake::handshake;
@@ -21,6 +23,8 @@ pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 pub(crate) struct MySqlCancelHandle {
     config: NetworkTarget,
+    /// 본 연결과 같은 TLS 설정. 취소할 때 인증서 파일을 다시 읽거나 키 암호를 풀지 않는다.
+    tls: Option<Arc<ClientConfig>>,
     route: CancelRoute,
     connection_id: u32,
     /// 사용자가 취소를 요청했다. 서버의 "멈춤" 에러(1317)를 사용자 취소로 볼지 가른다.
@@ -29,10 +33,18 @@ pub(crate) struct MySqlCancelHandle {
 
 impl MySqlCancelHandle {
     /// 취소 연결은 DB 없이 연다. `KILL`에는 DB가 필요 없고, 프로필의 DB를 지웠거나 그 권한을 잃어도 취소가 된다(#75).
-    pub(crate) fn new(mut config: NetworkTarget, route: CancelRoute, connection_id: u32) -> Self {
+    pub(crate) fn new(
+        mut config: NetworkTarget,
+        tls: Option<Arc<ClientConfig>>,
+        route: CancelRoute,
+        connection_id: u32,
+    ) -> Self {
         config.database.clear();
+        // 푼 키는 `tls`에 있다. 키 암호는 다시 쓰지 않는다.
+        config.client_cert = None;
         Self {
             config,
+            tls,
             route,
             connection_id,
             requested: AtomicBool::new(false),
@@ -47,7 +59,7 @@ impl MySqlCancelHandle {
         let unreachable =
             |err: Box<dyn std::error::Error + Send + Sync>| CancelError::Unreachable(err);
         let stream = self.route.open().await.map_err(unreachable)?;
-        let mut killer = handshake(stream, &self.config, crate::PROGRAM_NAME)
+        let mut killer = handshake(stream, &self.config, self.tls.as_ref(), crate::PROGRAM_NAME)
             .await
             .map_err(|err| unreachable(Box::new(err)))?;
         let sql = format!("KILL QUERY {}", self.connection_id);
@@ -105,9 +117,10 @@ mod tests {
             database: "profile_db".into(),
             tls: TlsMode::Disable,
             route: Route::Direct,
+            client_cert: None,
         };
         let (_, route) = dadb_driver_net::dial(&config).await.unwrap();
-        MySqlCancelHandle::new(config, route, 7)
+        MySqlCancelHandle::new(config, None, route, 7)
     }
 
     #[tokio::test]
