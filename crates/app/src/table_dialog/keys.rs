@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use dadb_core::{
     ColumnId, ColumnKey, ColumnMeta, ConstraintKind, DraftProblem, ForeignDraft, ForeignPair,
-    FragmentPlace, IndexKind, KeyDraft, KeySpec, ObjectDetail, ObjectInfo, ReferentialAction,
-    SqlDialect, TableDraft, tr, tr_format,
+    FragmentPlace, IndexKey, IndexKind, KeyDraft, KeySpec, ObjectDetail, ObjectInfo,
+    ReferentialAction, SqlDialect, TableDraft, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -19,12 +19,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
     uniform_list,
 };
 
-use super::columns::row_text;
 use super::{ROW_HEIGHT, SHOWN_ROWS, TableForm, failed, half, pair_row, typed_input};
 use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::choice::{LabelSelect, choice_select, name_select};
@@ -553,9 +552,13 @@ impl TableForm {
             ),
         };
         let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let danger = theme.danger;
         let name = SharedString::from(object.name.as_deref().unwrap_or_default().to_owned());
-        let detail = object_detail_text(&object.detail).unwrap_or_default();
+        let detail = match &object.detail {
+            // 이 목록에는 제약도 함께 있어 인덱스라고 적는다.
+            ObjectDetail::Index { key, columns } => index_text(*key, &columns.join(", ")),
+            detail => object_detail_text(detail).unwrap_or_default(),
+        };
         let shown = if dropped {
             tr_format!("{name} · 삭제할 항목", "{name} · to be deleted")
         } else {
@@ -583,21 +586,10 @@ impl TableForm {
                 .gap_2()
                 .items_center()
                 .child(
-                    Label::new(shown)
-                        .id((name_id, at))
-                        .w(px(260.))
-                        .flex_none()
-                        .truncate()
+                    name_label((name_id, at), shown)
                         .when(dropped, |label| label.text_color(danger)),
                 )
-                .child(
-                    Label::new(detail)
-                        .id((detail_id, at))
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(muted),
-                )
+                .child(detail_label((detail_id, at), detail, cx))
                 .children(action)
                 .into_any_element(),
         )
@@ -612,19 +604,30 @@ impl TableForm {
         };
         let about = described(&self.draft, &key.spec);
         let label = format!("{name} {about}");
-        let mark = tr!("새 항목", "New");
+        let warning = cx.theme().warning;
         Some(
             Button::new(("design-key", at))
                 .ghost()
                 .w_full()
                 .h(px(ROW_HEIGHT))
+                .px_3()
                 .selected(self.keys.selected == Some(at))
                 .accessibility_label(label)
-                .child(row_text(
-                    ("design-key-row", at),
-                    [name.into(), about.into(), "".into(), mark.into()],
-                    cx,
-                ))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(name_label(("design-key-row", at), name))
+                        .child(detail_label(("design-key-detail", at), about, cx))
+                        .child(
+                            Label::new(tr!("새 항목", "New"))
+                                .id(("design-key-mark", at))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(warning),
+                        ),
+                )
                 .on_click(cx.listener(move |form, _, window, cx| {
                     form.select_key(Some(at), window, cx);
                 }))
@@ -953,6 +956,29 @@ fn primary_pairs(draft: &TableDraft, targets: &[ColumnMeta]) -> Vec<ForeignPair>
         .collect()
 }
 
+/// 목록의 첫 칸(이름). 있던 행과 새 행의 칸이 한 줄로 선다.
+fn name_label(id: (&'static str, usize), name: impl Into<SharedString>) -> Label {
+    Label::new(name).id(id).w(px(260.)).flex_none().truncate()
+}
+
+/// 목록의 둘째 칸(종류와 열).
+fn detail_label(id: (&'static str, usize), detail: impl Into<SharedString>, cx: &App) -> Label {
+    Label::new(detail)
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_color(cx.theme().muted_foreground)
+}
+
+fn index_text(key: IndexKey, columns: &str) -> String {
+    match key {
+        IndexKey::Primary => tr_format!("기본 키 ({columns})", "Primary key ({columns})"),
+        IndexKey::Unique => tr_format!("고유 인덱스 ({columns})", "Unique index ({columns})"),
+        IndexKey::Plain => tr_format!("인덱스 ({columns})", "Index ({columns})"),
+    }
+}
+
 /// 새 제약이나 인덱스의 내용 한 줄.
 fn described(draft: &TableDraft, spec: &KeySpec) -> String {
     let names = |columns: &[ColumnId]| {
@@ -966,12 +992,13 @@ fn described(draft: &TableDraft, spec: &KeySpec) -> String {
         KeySpec::Unique(columns) => {
             tr_format!("고유 ({})", "Unique ({})", names(columns))
         }
-        KeySpec::Index { columns, kind } => match kind {
-            IndexKind::Plain => tr_format!("인덱스 ({})", "Index ({})", names(columns)),
-            IndexKind::Unique => {
-                tr_format!("고유 인덱스 ({})", "Unique index ({})", names(columns))
-            }
-        },
+        KeySpec::Index { columns, kind } => {
+            let key = match kind {
+                IndexKind::Plain => IndexKey::Plain,
+                IndexKind::Unique => IndexKey::Unique,
+            };
+            index_text(key, &names(columns))
+        }
         KeySpec::Check(condition) => tr_format!("검사 ({condition})", "Check ({condition})"),
         KeySpec::Foreign(foreign) => {
             let from: Vec<ColumnId> = foreign.pairs.iter().filter_map(|pair| pair.from).collect();

@@ -380,9 +380,26 @@ fn constraints_and_indexes_are_changed(cx: &mut TestAppContext) {
         Some("idx_people_born_name")
     );
     assert_eq!(
-        screen.shown(cx, ("design-key-row", 1usize)).as_deref(),
+        screen.shown(cx, ("design-key-detail", 0usize)).as_deref(),
         Some("고유 인덱스 (born, name)")
     );
+    // 있던 행과 새 행의 칸은 한 줄로 선다.
+    let details = [
+        ("design-constraint-detail", 1usize),
+        ("design-index-detail", 0),
+        ("design-key-detail", 0),
+    ];
+    assert_eq!(
+        screen.shown(cx, details[1]).as_deref(),
+        Some("인덱스 (born)")
+    );
+    let left = details.map(|id| {
+        cx.update_window(screen.handle, |_, window, _| {
+            window.find(id).bounds().left()
+        })
+        .unwrap()
+    });
+    assert_eq!(left, [left[0]; 3]);
     // 잘못 더한 것은 뺀다.
     screen.click(cx, "design-add-unique");
     screen.click(cx, "design-remove-key");
