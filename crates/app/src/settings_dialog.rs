@@ -1,11 +1,10 @@
 //! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 묶음은 `일반`(#152),
-//! `자동완성`, `정보`(#116)다. 묶음을 더하려면
+//! `자동완성`, `SQL 템플릿`(#178), `정보`(#116)다. 묶음을 더하려면
 //! [`SettingsSection`]에 하나를 더하고 [`SettingsForm::render_section`]에 그 내용을 더한다.
 //!
 //! 창은 열 때의 설정을 처음 값으로 고친 것(`draft`)을 들고, [저장]을 누를 때만 전역 설정과 파일에 쓴다. [취소]와
 //! Esc는 아무것도 바꾸지 않는다. 앱이 뜰 때 설정 파일을 다 읽기 전에 열면 [저장]을 막아 두고, 다 읽으면 읽은 값으로
-//! 바꾼다(기본값을 저장해 파일의 값을 덮지 않게). 글을 치는 칸이 없어(켜고 끄기와 고르기뿐) 한글 입력 확인 대상이 아니다. Enter도
-//! 아무것도 하지 않는다(고르는 상자의 Enter가 창을 닫지 않게).
+//! 바꾼다(기본값을 저장해 파일의 값을 덮지 않게). Enter는 창을 닫지 않는다(고르는 상자와 템플릿 내용의 Enter).
 
 use std::rc::Rc;
 
@@ -35,6 +34,10 @@ use crate::language::width_by_language;
 use crate::settings::{AppSettings, SettingsFile};
 use crate::update::{NewVersion, Source};
 
+mod snippets;
+
+use snippets::SnippetForm;
+
 /// 창의 너비와 왼쪽 묶음 목록의 너비.
 const DIALOG_WIDTH: Pixels = px(680.);
 const SECTION_WIDTH: Pixels = px(140.);
@@ -52,17 +55,19 @@ pub enum SettingsSection {
     #[default]
     General,
     Completion,
+    Snippets,
     About,
 }
 
 impl SettingsSection {
     /// 목록 순서.
-    pub const ALL: [Self; 3] = [Self::General, Self::Completion, Self::About];
+    pub const ALL: [Self; 4] = [Self::General, Self::Completion, Self::Snippets, Self::About];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => tr!("일반", "General"),
             Self::Completion => tr!("자동완성", "Autocomplete"),
+            Self::Snippets => tr!("SQL 템플릿", "SQL snippets"),
             Self::About => tr!("정보", "About"),
         }
     }
@@ -71,6 +76,7 @@ impl SettingsSection {
         match self {
             Self::General => "settings-section-general",
             Self::Completion => "settings-section-completion",
+            Self::Snippets => "settings-section-snippets",
             Self::About => "settings-section-about",
         }
     }
@@ -314,6 +320,9 @@ pub struct SettingsForm {
     section: SettingsSection,
     keyword_case: Entity<LabelSelect>,
     language: Entity<LabelSelect>,
+    snippets: Entity<SnippetForm>,
+    /// 템플릿을 저장할 수 없는 이유. 다른 묶음을 보고 있어도 창 아래에 보인다.
+    snippet_problem: Option<String>,
     /// 배포 위치. 없는 빌드에서는 새 버전 확인과 바깥 링크를 보이지 않는다.
     source: Option<Source>,
     /// 저장하는 중이다. [저장]을 막는다.
@@ -383,6 +392,14 @@ impl SettingsForm {
                 }
             },
         );
+        let snippets = cx.new(|cx| SnippetForm::new(settings.snippets.clone(), window, cx));
+        let on_snippets = cx.observe(&snippets, |form, snippets, cx| {
+            let snippets = snippets.read(cx);
+            form.draft.snippets = snippets.snippets();
+            form.snippet_problem = snippets.problem();
+            cx.notify();
+        });
+        let snippet_problem = snippets.read(cx).problem();
         let on_load = cx.observe_global_in::<AppSettings>(window, |form, window, cx| {
             let current = AppSettings::get(cx);
             if form.file == SettingsFile::Unread && current.file != SettingsFile::Unread {
@@ -397,10 +414,12 @@ impl SettingsForm {
             section: SettingsSection::default(),
             keyword_case,
             language,
+            snippets,
+            snippet_problem,
             source: Source::configured(),
             saving: false,
             error: None,
-            _subscriptions: vec![on_case, on_language, on_load, on_version],
+            _subscriptions: vec![on_case, on_language, on_snippets, on_load, on_version],
         }
     }
 
@@ -421,6 +440,9 @@ impl SettingsForm {
         });
         self.language.update(cx, |select, cx| {
             select.set_selected_index(language_index(settings.language), window, cx);
+        });
+        self.snippets.update(cx, |form, cx| {
+            form.set(settings.snippets.clone(), window, cx);
         });
         self.draft = settings;
         cx.notify();
@@ -461,9 +483,9 @@ impl SettingsForm {
         cx.notify();
     }
 
-    /// [저장]을 누를 수 있는지. 저장하는 중이거나 설정 파일을 아직 읽지 않았으면 막는다.
+    /// [저장]을 누를 수 있는지. 저장하는 중이거나, 설정 파일을 아직 읽지 않았거나, 저장할 수 없는 템플릿이 있으면 막는다.
     pub fn can_save(&self) -> bool {
-        !self.saving && self.file != SettingsFile::Unread
+        !self.saving && self.file != SettingsFile::Unread && self.snippet_problem.is_none()
     }
 
     /// 키워드 대소문자 칸에서 `mode`를 고른 것처럼 한다. 고를 때처럼 `Confirm`을 보내 실제와 같은 구독으로 받는다.
@@ -629,6 +651,7 @@ impl SettingsForm {
                 )
                 .child(Label::new(LANGUAGE_HELP.get()).text_xs().text_color(muted)),
             SettingsSection::About => self.render_about(cx),
+            SettingsSection::Snippets => v_flex().child(self.snippets.clone()),
             SettingsSection::Completion => v_flex()
                 .gap_3()
                 .children(self.render_toggles(&TOGGLES_BEFORE_CASE, cx))
@@ -678,6 +701,7 @@ impl Render for SettingsForm {
         );
         let notice = file_notice(self.file);
         let error = self.error.clone();
+        let snippet_problem = self.snippet_problem.clone();
         v_flex()
             .gap_3()
             .child(
@@ -691,6 +715,11 @@ impl Render for SettingsForm {
                 Label::new(text)
                     .id("settings-file-notice")
                     .text_color(muted)
+            }))
+            .children(snippet_problem.map(|text| {
+                Label::new(SharedString::from(text))
+                    .id("settings-snippet-problem")
+                    .text_color(danger)
             }))
             .children(error.map(|text| {
                 Label::new(SharedString::from(text))

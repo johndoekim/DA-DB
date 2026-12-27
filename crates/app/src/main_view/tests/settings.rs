@@ -9,8 +9,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 use super::{
-    Fixture, click, edit_sql, editor_text, exists, has, let_settle, menu, open_with, press, settle,
-    shown, type_keys,
+    Fixture, click, disabled, edit_sql, editor_text, exists, has, let_settle, menu, open_with,
+    press, settle, shown, type_keys,
 };
 use crate::main_view::{MainView, Probes, SETTINGS_KEY};
 use crate::settings::{AppSettings, SettingsFile};
@@ -379,4 +379,116 @@ fn failed_write_is_shown_and_can_retry(cx: &mut TestAppContext) {
     std::fs::remove_dir(&blocker).unwrap();
     save_and_wait(cx, handle);
     assert!(!read_settings(fx.dir.path()).settings.completion.space_after);
+}
+
+// ---- SQL 템플릿(#178)
+
+/// 설정 창의 `SQL 템플릿`을 연다.
+fn open_snippets(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    click(cx, handle, "settings-open");
+    cx.run_until_parked();
+    click(cx, handle, "settings-section-snippets");
+    cx.run_until_parked();
+}
+
+/// 입력란 하나를 눌러 모두 고르고 `text`를 친다.
+fn fill_field(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str, text: &str) {
+    click(cx, handle, id);
+    press(cx, handle, SELECT_ALL);
+    type_keys(cx, handle, text);
+}
+
+#[cfg(target_os = "macos")]
+const SELECT_ALL: &str = "cmd-a";
+#[cfg(not(target_os = "macos"))]
+const SELECT_ALL: &str = "ctrl-a";
+
+/// 추가한 템플릿은 저장하면 파일에 남고, 열린 에디터에서 바로 쓴다. 기본값으로 되돌리면 파일에서 사라진다.
+#[gpui_kit::test]
+fn an_added_snippet_is_saved_and_used(cx: &mut TestAppContext) {
+    let (handle, view, fx) = open_with_settings(cx, "version = 5\n");
+    open_snippets(cx, handle);
+    click(cx, handle, "settings-snippet-add");
+    cx.run_until_parked();
+    assert!(disabled(cx, handle, "settings-save"));
+    assert_eq!(
+        shown(cx, handle, "settings-snippet-problem").as_deref(),
+        Some("템플릿 이름을 입력하세요")
+    );
+    // 추가하면 이름 칸에 커서가 있다.
+    type_keys(cx, handle, "zz");
+    fill_field(cx, handle, "settings-snippet-about", "mine");
+    fill_field(cx, handle, "settings-snippet-body", "VALUES (${a});");
+    assert!(!exists(cx, handle, "settings-snippet-problem"));
+    save_and_wait(cx, handle);
+
+    let saved = read_settings(fx.dir.path()).settings.snippets;
+    let saved = saved.expect("바꾼 목록을 적는다");
+    assert_eq!(saved.len(), dadb_core::builtin_snippets().len() + 1);
+    let added = saved.last().expect("끝에 추가한다");
+    assert_eq!(
+        [&*added.name, &*added.about, &*added.body],
+        ["zz", "mine", "VALUES (${a});"]
+    );
+
+    edit_sql(cx, handle, &view, "", 0);
+    type_keys(cx, handle, "zz");
+    settle(cx, |cx| menu(cx, &view) == ["zz"]);
+    press(cx, handle, "enter");
+    assert_eq!(editor_text(cx, &view), "VALUES (a);");
+
+    open_snippets(cx, handle);
+    click(cx, handle, "settings-snippet-reset");
+    save_and_wait(cx, handle);
+    assert_eq!(read_settings(fx.dir.path()).settings.snippets, None);
+}
+
+/// 저장할 수 없는 이름이면 다른 묶음에서도 이유가 보이고 저장이 막힌다. 그 템플릿을 지우면 풀린다.
+#[gpui_kit::test]
+fn a_taken_name_blocks_saving(cx: &mut TestAppContext) {
+    let (handle, view, _fx) = open_with_settings(cx, "version = 5\n");
+    open_snippets(cx, handle);
+    click(cx, handle, "settings-snippet-add");
+    cx.run_until_parked();
+    type_keys(cx, handle, "SF");
+    click(cx, handle, "settings-section-completion");
+    cx.run_until_parked();
+    assert_eq!(
+        shown(cx, handle, "settings-snippet-problem").as_deref(),
+        Some("이름이 같은 템플릿이 있습니다: SF")
+    );
+    assert!(disabled(cx, handle, "settings-save"));
+
+    click(cx, handle, "settings-section-snippets");
+    cx.run_until_parked();
+    click(cx, handle, "settings-snippet-remove");
+    cx.run_until_parked();
+    assert!(!disabled(cx, handle, "settings-save"));
+    assert_eq!(
+        form(cx, &view).read_with(cx, |form, _| form.settings().snippets),
+        None,
+        "처음 목록과 같다"
+    );
+}
+
+/// 모두 지워 저장하면 자동완성에 나오지 않는다.
+#[gpui_kit::test]
+fn every_snippet_can_be_deleted(cx: &mut TestAppContext) {
+    let (handle, view, fx) = open_with_settings(cx, "version = 5\n");
+    open_snippets(cx, handle);
+    for _ in dadb_core::builtin_snippets() {
+        click(cx, handle, "settings-snippet-remove");
+        cx.run_until_parked();
+    }
+    assert!(disabled(cx, handle, "settings-snippet-remove"));
+    save_and_wait(cx, handle);
+
+    assert_eq!(
+        read_settings(fx.dir.path()).settings.snippets,
+        Some(Vec::new())
+    );
+    edit_sql(cx, handle, &view, "", 0);
+    type_keys(cx, handle, "wq");
+    let_settle(cx);
+    assert_eq!(menu(cx, &view), [] as [String; 0]);
 }

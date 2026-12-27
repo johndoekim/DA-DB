@@ -9,6 +9,7 @@
 //! 지킨다. 한 번 그런 파일이었으면 그 실행에서는 파일이 고쳐져도 쓰지 않는다(#118, `layout.toml`과 같은 규칙).
 //! 화면의 설정은 그 파일을 읽지 못해 쓴 기본값에서 나온 것이라, 고쳐진 파일의 값을 덮기 때문이다.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -60,8 +61,10 @@ impl AppSettings {
     }
 
     /// SQL 템플릿(#178).
-    pub fn snippets(_: &App) -> Vec<Snippet> {
-        builtin_snippets()
+    pub fn snippets(cx: &App) -> Cow<'_, [Snippet]> {
+        cx.try_global::<Self>()
+            .and_then(|current| current.settings.snippets.as_deref())
+            .map_or_else(|| Cow::Owned(builtin_snippets()), Cow::Borrowed)
     }
 
     /// 내보내기 창의 처음 값.

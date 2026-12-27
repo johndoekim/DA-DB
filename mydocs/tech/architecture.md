@@ -1006,6 +1006,12 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - 실패한 자리는 다시 요청하지 않는다. 다시 시도는 트리의 실패 행으로 한다.
 - 연결이 없거나 트리 연결을 열지 못했거나 끊겼으면 키워드만 낸다(`이름.` 뒤에는 후보가 없다).
 
+**SQL 템플릿**(#178): 짧은 이름을 치고 고르면 SQL 조각이 들어가고 Tab으로 채운다. 검토한 안은 [Task #178 수행계획서](../plans/task_178.md) 3절에 있다.
+- **core `snippet`**(순수): 템플릿(`Snippet`), 채울 자리(`${이름}`, 끝은 `${cursor}`)를 펼친 글과 자리(`expand_snippet`), 이름 규칙, 기본 템플릿(`builtin_snippets`). 기본 이름은 어느 DB에서도 키워드의 앞부분이 아니어야 한다(시험이 본다).
+- **후보**: 식이나 키워드를 치는 자리에서만, 이름이 친 글자로 시작할 때만 낸다. 다 친 이름은 맨 앞이다. 위의 "친 단어가 후보와 똑같으면 띄우지 않는다"에서 템플릿은 빼고 센다.
+- **넣은 것 알아보기**: GPUI Kit은 후보를 넣고 알려 주지 않는다. `completion.rs`가 마지막 후보의 템플릿을 들고 있다가, 바뀐 글이 그 템플릿을 넣은 모습과 똑같으면 첫 자리를 고른다.
+- **app `snippet_fill.rs`**(순수): 자리를 따라간다. 글이 바뀔 때마다 지금 자리의 앞뒤가 그대로인지 보고 아니면 그만둔다. 이름이 같은 자리는 첫 자리를 떠날 때 함께 바꾼다. Tab은 메뉴, 템플릿, 들여쓰기 차례로 쓴다.
+
 **기본 스키마**: 트리 연결이 열리면 `search_path`(`Connection::search_path`)를 스키마 목록보다 먼저 읽고, 새로고침에서 다시 읽는다. 트리 연결의 설정이라 에디터 연결에서 `SET search_path`로 바꾼 것은 보이지 않는다.
 
 **macOS**: Ctrl+Space는 macOS의 입력 소스 전환 기본 단축키와 겹친다. 이번에는 macOS를 확인하지 않았다.
@@ -1313,13 +1319,13 @@ width = 500        # px. 없으면 처음 값(420)
 |---|---|
 | `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`, `ExportSettings`, `UpdateSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
 | app `settings.rs` | 앱 전역 값 `AppSettings`(설정과 파일 상태 `SettingsFile`), 읽기·저장 일을 `dadb-io`에 보내기(`load_settings`, `save_settings`) |
-| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `자동완성`, `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `자동완성`, `SQL 템플릿`(#178, `settings_dialog/snippets.rs`), `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
 | app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
 
-**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(5)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`, `[tool_folders]`)다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가, 형식 4까지는 `[tool_folders]`가 없고 그대로 읽는다.
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(6)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`, `[tool_folders]`), 템플릿마다 `[[snippets]]`다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가, 형식 4까지는 `[tool_folders]`가, 형식 5까지는 `[[snippets]]`가 없고 그대로 읽는다.
 
 ```toml
-version = 5
+version = 6
 
 [ui]
 language = "system"    # system, ko, en(#152). 바꾸면 다음에 켤 때 적용된다
@@ -1342,6 +1348,11 @@ check = true           # 켤 때 새 버전 확인(#116). 배포 위치가 없�
 
 [tool_folders]         # 백업 도구를 먼저 찾을 폴더(#171). 드라이버마다 하나. 백업 창에서 고르면 남는다
 postgres = 'C:\Program Files\PostgreSQL\16\bin'
+
+[[snippets]]           # SQL 템플릿(#178). 기본 템플릿을 고치지 않았으면 적지 않는다. 고치면 목록 전체를 적는다
+name = "sf"
+about = "모든 열 조회"
+body = "SELECT * FROM ${테이블};"
 ```
 
 - 기본값은 설정이 생기기 전의 동작이다. 파일이 없거나 칸이 없으면 기본값이다.
