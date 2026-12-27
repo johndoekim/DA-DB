@@ -5,10 +5,10 @@ use std::sync::mpsc::Sender;
 
 use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
-    DdlTarget, Execution, FoundName, GroupParent, NameQuery, NameScope, ObjectGroup, ObjectInfo,
-    ObjectScope, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk,
-    ResultStream, SchemaInfo, SchemaMap, SchemaOutline, SqlDialect, TableShape, TransactionWatch,
-    Transport, begins_implicitly,
+    DdlTarget, Execution, FoundName, GroupParent, MaintenanceTool, NameQuery, NameScope,
+    ObjectGroup, ObjectInfo, ObjectScope, PlanMode, QueryError, ReferencingKey, RelationDetails,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SchemaOutline, SqlDialect,
+    TableShape, TransactionWatch, Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
@@ -16,6 +16,7 @@ use crate::cancel::SqliteCancelHandle;
 use crate::catalog;
 use crate::ddl;
 use crate::error::{query_error, worker_gone};
+use crate::maintenance;
 use crate::outline;
 use crate::worker::{Executed, OpenResult, Request};
 
@@ -159,6 +160,10 @@ impl Connection for SqliteConnection {
     /// SQLite 엔진은 붙인 순서대로 모든 DB에서 이름을 찾는다.
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         self.lookup(catalog::schemas).await
+    }
+
+    fn maintenance(&self) -> Vec<MaintenanceTool> {
+        maintenance::TOOLS.to_vec()
     }
 
     fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {

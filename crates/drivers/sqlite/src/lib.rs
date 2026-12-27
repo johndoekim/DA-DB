@@ -10,6 +10,7 @@ mod connection;
 mod create;
 mod ddl;
 mod error;
+mod maintenance;
 mod names;
 mod open;
 mod outline;

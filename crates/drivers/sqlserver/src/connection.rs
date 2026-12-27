@@ -12,11 +12,11 @@ use std::sync::Arc;
 use dadb_core::{
     AccessMode, Activity, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin,
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget,
-    DescribedStatement, Execution, FoundName, GroupParent, MessageLog, NameQuery, NameScope,
-    ObjectGroup, ObjectInfo, ObjectScope, OriginName, OtherDatabases, PlanMode, QueryError,
-    ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SchemaMap, SchemaOutline, SessionKey, SessionStop, SessionTools, SqlDialect, StopOutcome,
-    TableShape, TransactionStatus, TransactionWatch, Transport, Value, is_commit, tr,
+    DescribedStatement, Execution, FoundName, GroupParent, MaintenanceTool, MessageLog, NameQuery,
+    NameScope, ObjectGroup, ObjectInfo, ObjectScope, OriginName, OtherDatabases, PlanMode,
+    QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream,
+    SchemaInfo, SchemaMap, SchemaOutline, SessionKey, SessionStop, SessionTools, SqlDialect,
+    StopOutcome, TableShape, TransactionStatus, TransactionWatch, Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
@@ -29,6 +29,7 @@ use crate::ddl;
 use crate::decode;
 use crate::error::{Kind, Messages, lost, shown_message, unexpected};
 use crate::handshake::Established;
+use crate::maintenance;
 use crate::packet::Reader;
 use crate::read_only;
 use crate::rows::{Keep, RowReader};
@@ -677,6 +678,10 @@ impl Connection for SqlServerConnection {
 
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::search_path(self).await
+    }
+
+    fn maintenance(&self) -> Vec<MaintenanceTool> {
+        maintenance::TOOLS.to_vec()
     }
 
     fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {

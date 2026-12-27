@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use dadb_core::{
     Activity, CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, ColumnOrigin, CommandOutcome,
-    CommitMode, Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MessageLog,
-    NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, ProductVersion,
-    QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream,
-    SchemaInfo, SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop,
-    SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome, TableShape,
+    CommitMode, Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MaintenanceTool,
+    MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode,
+    ProductVersion, QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk,
+    ResultStream, SchemaInfo, SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey,
+    SessionStop, SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome, TableShape,
     TransactionStatus, TransactionWatch, Transport, Value, is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
@@ -32,6 +32,7 @@ use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
 use crate::handshake::{Established, Flavor};
+use crate::maintenance;
 use crate::outline::{self, Offered};
 use crate::packet::Packets;
 use crate::status;
@@ -583,6 +584,10 @@ impl Connection for MySqlConnection {
 
     async fn search_path(&mut self) -> Result<Vec<SchemaInfo>, QueryError> {
         catalog::search_path(self).await
+    }
+
+    fn maintenance(&self) -> Vec<MaintenanceTool> {
+        maintenance::TOOLS.to_vec()
     }
 
     fn object_groups(&self, parent: GroupParent) -> &'static [ObjectGroup] {
