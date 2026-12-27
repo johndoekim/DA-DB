@@ -5215,6 +5215,7 @@ mod tests {
     mod add_row_save;
     mod alter;
     mod backup;
+    mod client_cert;
     mod commit;
     mod compare;
     mod confirm_keys;

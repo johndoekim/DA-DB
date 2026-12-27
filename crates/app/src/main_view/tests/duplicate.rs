@@ -11,7 +11,7 @@ use super::{Fixture, Probes, exists, open_with, profiles, settle, shown, wait_re
 use crate::main_view::MainView;
 
 /// 연결 메뉴(연결, 편집, 복제, …)에서 `복제`의 자리.
-const MENU_DUPLICATE: usize = 2;
+pub(super) const MENU_DUPLICATE: usize = 2;
 
 /// 운영 표시, 읽기 전용, 손으로 커밋, 키체인에 둔 비밀번호와 SSH 비밀번호.
 fn production(id: u64) -> ConnectionProfile {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, PasswordStorage, ProfileInput, SecretChange, SecretKind,
-    Secrets, TypedSecrets, build_profile, secret_changes,
+    Secrets, build_profile,
 };
 use dadb_core::{ConnectError, Driver, Password, SshFailure, TargetKind, Text, tr, tr_format};
 use gpui_kit::component::input::Enter;
@@ -87,6 +87,7 @@ impl ConnectionForm {
             self.clearing_password(),
             ssh.typed_password(cx).as_ref(),
             ssh.typed_passphrase(cx).as_ref(),
+            self.client_cert.read(cx).typed_passphrase(cx).as_ref(),
         )
             .hash(&mut hasher);
         for (kind, state) in &self.asked {
@@ -132,9 +133,13 @@ impl ConnectionForm {
         let password = (self.login.uses_password()
             && self.password_storage == PasswordStorage::Ask)
             .then_some(SecretKind::Password);
+        let client_cert = (self.takes_client_cert())
+            .then(|| self.client_cert.read(cx).asked_kind())
+            .flatten();
         password
             .into_iter()
             .chain(self.ssh.read(cx).asked_kind())
+            .chain(client_cert)
             .collect()
     }
 
@@ -305,18 +310,7 @@ impl ConnectionForm {
 
     /// 종류마다 테스트에 쓸 비밀값. 저장할 때의 키체인 일([`secret_changes`])과 같은 뜻이다.
     fn test_secrets(&self, profile: &ConnectionProfile, cx: &App) -> TestSecrets {
-        let password = self.typed_password(cx);
-        let (ssh_password, ssh_passphrase) = {
-            let ssh = self.ssh.read(cx);
-            (ssh.typed_password(cx), ssh.typed_passphrase(cx))
-        };
-        let typed = TypedSecrets {
-            password: self.typed_password_change(&password),
-            ssh_password: &ssh_password,
-            ssh_passphrase: &ssh_passphrase,
-            client_key_passphrase: "",
-        };
-        let changes = secret_changes(self.original.as_ref(), profile, &typed);
+        let changes = self.secret_changes(profile, cx);
         let mut secrets = TestSecrets::default();
         for kind in SecretKind::ALL {
             match (profile.secret_storage(kind), changes.get(kind)) {

@@ -5,6 +5,7 @@
 //!
 //! GPUI Kit의 대화상자 빌더는 다시 불릴 수 있어서, 입력 상태(엔티티)는 열기 전에 만들어 넘긴다.
 
+mod client_cert;
 mod connection_test;
 mod login;
 mod ssh;
@@ -19,8 +20,8 @@ use dadb_config::{
     Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile, secret_changes,
 };
 use dadb_core::{
-    AccessMode, CommitMode, CreateFileError, Driver, HostForm, LoginMethod, Password, TargetForm,
-    TargetKind, Text, TlsMode, split_instance, tr, tr_format,
+    AccessMode, ClientCertSupport, CommitMode, CreateFileError, Driver, HostForm, LoginMethod,
+    Password, TargetForm, TargetKind, Text, TlsMode, split_instance, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -52,6 +53,7 @@ use crate::single_line::single_line_input;
 use crate::tab_item::tab_item;
 use crate::tunnel::TunnelOpener;
 
+use self::client_cert::ClientCertForm;
 use self::connection_test::{TestOutcome, TestState};
 use self::login::{LoginField, WINDOWS_ACCOUNT_HELP};
 use self::ssh::SshForm;
@@ -79,6 +81,11 @@ const DEFAULT_HOST: &str = "localhost";
 const KEEP_PASSWORD_HINT: Text = Text::new(
     "비워 두면 바꾸지 않습니다",
     "Leave empty to keep it unchanged",
+);
+/// 새 키 암호 칸(SSH 키, 인증서의 키)의 안내.
+const NO_PASSPHRASE_HINT: Text = Text::new(
+    "암호가 없는 키면 비워 두세요",
+    "Leave empty if the key has no passphrase",
 );
 const CLEAR_PASSWORD_LABEL: Text = Text::new("빈 비밀번호로 바꾸기", "Change to an empty password");
 const KEYCHAIN_UNSUPPORTED: Text = Text::new(
@@ -133,6 +140,9 @@ pub enum FormField {
     SshKeyFile,
     SshPassword,
     SshPassphrase,
+    ClientCertFile,
+    ClientKeyFile,
+    ClientKeyPassphrase,
 }
 
 /// 편집에서 저장된 비밀번호를 빈 비밀번호로 바꿀지(#72).
@@ -149,16 +159,16 @@ enum PasswordClear {
 enum FormTab {
     Connection,
     Ssh,
+    /// 인증서를 받는 드라이버에만 있다(#182).
+    ClientCert,
 }
 
 impl FormTab {
-    /// 화면에 보이는 순서.
-    const ALL: [FormTab; 2] = [FormTab::Connection, FormTab::Ssh];
-
     fn label(self) -> &'static str {
         match self {
             Self::Connection => tr!("연결", "Connection"),
             Self::Ssh => tr!("SSH 터널", "SSH tunnel"),
+            Self::ClientCert => tr!("클라이언트 인증서", "Client certificate"),
         }
     }
 }
@@ -230,6 +240,8 @@ pub struct ConnectionForm {
     commit: CommitMode,
     /// SSH 터널 탭.
     ssh: Entity<SshForm>,
+    /// 클라이언트 인증서 탭(#182).
+    client_cert: Entity<ClientCertForm>,
     /// 네트워크 DB에서 보이는 탭.
     tab: FormTab,
     error: Option<FieldError>,
@@ -382,6 +394,7 @@ impl ConnectionForm {
             tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
             commit: profile.map_or(CommitMode::Auto, |p| p.commit),
             ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
+            client_cert: cx.new(|cx| ClientCertForm::new(profile, keychain_supported, window, cx)),
             tab: FormTab::Connection,
             error: None,
             tools,
@@ -411,7 +424,11 @@ impl ConnectionForm {
             password: self.password_storage,
             tls: self.tls,
             ca_file: value(&self.ca_file),
-            client_cert: ClientCertInput::off(),
+            client_cert: if self.takes_client_cert() {
+                self.client_cert.read(cx).input(cx)
+            } else {
+                ClientCertInput::off()
+            },
             path: value(&self.path),
             access: self.access,
             tag: self.tag,
@@ -467,6 +484,9 @@ impl ConnectionForm {
             self.shown_defaults = next;
             self.login = LoginField::new(Some(choice.form), None, window, cx);
         }
+        if !self.tabs().contains(&self.tab) {
+            self.tab = FormTab::Connection;
+        }
         cx.notify();
     }
 
@@ -481,6 +501,26 @@ impl ConnectionForm {
         login::network(self.driver.form())
             .is_some_and(|defaults| defaults.host == HostForm::AddressOrInstance)
             && split_instance(&self.host.read(cx).value()).1.is_some()
+    }
+
+    /// 드라이버가 클라이언트 인증서를 받는지(#182). 이 빌드에 없는 드라이버의 연결은 저장된 인증서가 있으면 받는 것으로 본다. 이름만
+    /// 고쳐 저장해도 설정이 사라지지 않게 하려는 것이다.
+    fn takes_client_cert(&self) -> bool {
+        match login::network(self.driver.form()) {
+            Some(defaults) => defaults.client_cert == ClientCertSupport::Supported,
+            None => {
+                (self.original.as_ref()).is_some_and(|original| original.client_cert().is_some())
+            }
+        }
+    }
+
+    /// 보이는 탭. 순서대로다.
+    fn tabs(&self) -> Vec<FormTab> {
+        let mut tabs = vec![FormTab::Connection, FormTab::Ssh];
+        if self.takes_client_cert() {
+            tabs.push(FormTab::ClientCert);
+        }
+        tabs
     }
 
     /// DB 칸에서 이름이 `name`인 드라이버의 자리.
@@ -561,6 +601,9 @@ impl ConnectionForm {
         if let Some(state) = self.ssh.read(cx).field_state(field) {
             return state.clone();
         }
+        if let Some(state) = self.client_cert.read(cx).field_state(field) {
+            return state.clone();
+        }
         let state = match field {
             FormField::Name => &self.name,
             FormField::Host => &self.host,
@@ -575,7 +618,10 @@ impl ConnectionForm {
             | FormField::SshUser
             | FormField::SshKeyFile
             | FormField::SshPassword
-            | FormField::SshPassphrase => panic!("SSH 칸은 위에서 찾는다"),
+            | FormField::SshPassphrase
+            | FormField::ClientCertFile
+            | FormField::ClientKeyFile
+            | FormField::ClientKeyPassphrase => panic!("다른 탭의 칸은 위에서 찾는다"),
         };
         state.clone()
     }
@@ -605,6 +651,19 @@ impl ConnectionForm {
         self.password_storage == PasswordStorage::Ask || self.clearing_password()
     }
 
+    /// `profile`로 저장할 때 종류마다 키체인에 할 일. 친 비밀값을 모두 본다.
+    fn secret_changes(&self, profile: &ConnectionProfile, cx: &App) -> SecretChanges {
+        let password = self.typed_password(cx);
+        let ssh = self.ssh.read(cx);
+        let typed = TypedSecrets {
+            password: self.typed_password_change(&password),
+            ssh_password: &ssh.typed_password(cx),
+            ssh_passphrase: &ssh.typed_passphrase(cx),
+            client_key_passphrase: &self.client_cert.read(cx).typed_passphrase(cx),
+        };
+        secret_changes(self.original.as_ref(), profile, &typed)
+    }
+
     /// 저장할 DB 비밀번호 칸.
     fn typed_password_change<'a>(&self, typed: &'a str) -> TypedPassword<'a> {
         if self.clearing_password() {
@@ -619,8 +678,9 @@ impl ConnectionForm {
         self.error = error;
         if let Some(error) = error {
             self.tab = match error.section() {
-                FieldSection::Server | FieldSection::ClientCert => FormTab::Connection,
+                FieldSection::Server => FormTab::Connection,
                 FieldSection::Ssh => FormTab::Ssh,
+                FieldSection::ClientCert => FormTab::ClientCert,
             };
         }
         cx.notify();
@@ -1077,12 +1137,13 @@ impl ConnectionForm {
 
     /// 네트워크 DB의 탭 줄. 터널을 쓰지 않는 연결의 화면이 길어지지 않게 나눈다.
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = FormTab::ALL.iter().position(|tab| *tab == self.tab);
+        let tabs = self.tabs();
+        let selected = tabs.iter().position(|tab| *tab == self.tab);
         TabBar::new("conn-form-tabs")
             .selected_index(selected.unwrap_or_default())
-            .children(FormTab::ALL.map(|tab| tab_item().label(tab.label())))
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                if let Some(tab) = FormTab::ALL.get(*index) {
+            .children(tabs.iter().map(|tab| tab_item().label(tab.label())))
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                if let Some(tab) = tabs.get(*index) {
                     this.tab = *tab;
                     cx.notify();
                 }
@@ -1399,6 +1460,9 @@ impl Render for ConnectionForm {
             (TargetKind::Network, FormTab::Ssh) => {
                 form.child(self.render_tabs(cx)).child(self.ssh.clone())
             }
+            (TargetKind::Network, FormTab::ClientCert) => form
+                .child(self.render_tabs(cx))
+                .child(self.client_cert.clone()),
         };
         let tested = self.test_outcome().map(|outcome| match outcome {
             TestOutcome::Passed => Label::new(connection_test::TEST_PASSED_TEXT.get())
@@ -1479,27 +1543,13 @@ pub fn open_connection_dialog(
                     )),
             )
             .on_ok(move |_, window, cx| {
-                let (input, driver, password, ssh_password, ssh_passphrase) = {
+                let (input, driver) = {
                     let form = form.read(cx);
-                    let ssh = form.ssh.read(cx);
-                    (
-                        form.input(cx),
-                        form.driver_id(),
-                        form.typed_password(cx),
-                        ssh.typed_password(cx),
-                        ssh.typed_passphrase(cx),
-                    )
+                    (form.input(cx), form.driver_id())
                 };
                 match build_profile(id, &driver, &input) {
                     Ok(profile) => {
-                        let form = form.read(cx);
-                        let typed = TypedSecrets {
-                            password: form.typed_password_change(&password),
-                            ssh_password: &ssh_password,
-                            ssh_passphrase: &ssh_passphrase,
-                            client_key_passphrase: "",
-                        };
-                        let secrets = secret_changes(form.original.as_ref(), &profile, &typed);
+                        let secrets = form.read(cx).secret_changes(&profile, cx);
                         on_save(profile, secrets, cx);
                         close_finished(window, cx)
                     }
