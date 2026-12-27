@@ -1,6 +1,7 @@
 //! 서버 상태의 표본(#176). `pg_stat_database`의 합계와 `pg_stat_activity`의 세션 수를 읽는다.
 //!
 //! 서버는 세션이 쉴 때 통계를 모은다. 긴 문장이 읽고 쓴 것은 그 문장이 끝날 때 한꺼번에 는다.
+//! 14까지는 쉬는 세션의 마지막 통계가 그 세션의 다음 문장이 끝날 때 는다.
 
 use std::time::Instant;
 
@@ -69,7 +70,7 @@ pub(crate) fn graphs() -> Vec<StatusGraph> {
             title: Text::new("읽은 행", "Rows read"),
             unit: StatusUnit::PerSecond,
             lines: vec![
-                StatusLine::total(Text::new("훑음", "Scanned")),
+                StatusLine::total(Text::new("스캔", "Scanned")),
                 StatusLine::total(Text::new("인덱스로 가져옴", "Fetched by index")),
             ],
         },

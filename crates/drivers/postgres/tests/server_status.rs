@@ -5,6 +5,8 @@ mod common;
 #[path = "../../../core/tests/common/server_status.rs"]
 mod server_status;
 
+use std::time::Duration;
+
 use common::{connect, start_postgres};
 use dadb_core::{Password, Target};
 use server_status::{Growth, every_line_has_a_value, grown, place, run, sample, until};
@@ -40,6 +42,9 @@ async fn sample_counts_what_the_server_did() {
         run(worker.as_mut(), "BEGIN").await;
         run(worker.as_mut(), "ROLLBACK").await;
     }
+    // 14까지의 서버는 쉬는 세션의 통계를 모으지 않는다. 앞에서 보낸 지 0.5초가 지난 뒤 문장이 끝날 때 밀린 것을 보낸다.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    run(worker.as_mut(), "SELECT 1").await;
     grown(
         viewer.as_mut(),
         &before,
@@ -47,7 +52,7 @@ async fn sample_counts_what_the_server_did() {
             growth(("쓴 행", "추가"), 50_000, 60_000),
             growth(("쓴 행", "수정"), 20_000, 30_000),
             growth(("쓴 행", "삭제"), 10_000, 20_000),
-            growth(("읽은 행", "훑음"), 100_000, 1_000_000),
+            growth(("읽은 행", "스캔"), 100_000, 1_000_000),
             growth(("트랜잭션", "커밋"), 33, 2_000),
             growth(("트랜잭션", "롤백"), 20, 100),
             // 한 행이 100바이트를 넘는다.
