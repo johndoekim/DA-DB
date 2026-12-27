@@ -118,20 +118,20 @@ mod copy;
 mod crash_note;
 mod csv_import;
 mod definition;
-mod diagram;
 mod header;
 mod linked;
 mod make_sql;
 mod parameters;
 mod plan;
 mod server_search;
+mod tool_tabs;
 mod total;
 mod transfer;
 mod update_note;
 
-use diagram::DiagramTabView;
 use header::{HeaderContent, WorkHeader};
 use plan::PLAN_KEY;
+use tool_tabs::{ToolTabView, ToolTabs};
 
 /// 창을 옮기거나 크기를 바꾸는 것이 이만큼 멈추면 화면 배치 파일에 남긴다(#147).
 const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -558,7 +558,7 @@ pub struct MainView {
     /// 열을 묻는 중인 틀(#164).
     templates: Vec<make_sql::Template>,
     /// ER 다이어그램 탭(#173). 닫으면 버린다.
-    diagram: Option<diagram::DiagramTab>,
+    tools: ToolTabs,
     /// 객체 패널(#69). 처음 열 때 만들고, 닫으면 버린다(닫힌 패널은 메모리를 들지 않는다).
     object_panel: Option<(Entity<ObjectPanel>, Subscription)>,
     /// 설정 파일을 읽고 쓸 곳(#84). 설정 폴더나 파일 스레드가 없으면 `None`이고, 설정은 이 실행에만 쓴다.
@@ -676,7 +676,7 @@ impl MainView {
             definition: definition::Definitions::default(),
             backups: backup::Backups::default(),
             templates: Vec::new(),
-            diagram: None,
+            tools: ToolTabs::default(),
             object_panel: None,
             settings_store,
             settings_form: None,
@@ -778,6 +778,7 @@ impl MainView {
             PanelEvent::AlterObject(request) => self.ask_object(request, window, cx),
             PanelEvent::DesignTable(request) => self.ask_table(request, window, cx),
             PanelEvent::Diagram(request) => self.open_diagram(request, window, cx),
+            PanelEvent::Compare(request) => self.open_compare(request, window, cx),
             PanelEvent::Inspect(request) => self.inspect(request.clone(), window, cx),
             PanelEvent::FindOnServer(key) => self.open_server_search(Some(*key), None, window, cx),
             PanelEvent::FindData { live, start } => {
@@ -1002,7 +1003,7 @@ impl MainView {
 
     /// 트리에서 고른 이름을 에디터 커서 자리에 넣고 에디터로 포커스를 옮긴다. 실행하지 않는다.
     fn insert_into_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.hide_diagram(window, cx);
+        self.hide_tool(window, cx);
         self.editor(cx).update(cx, |editor, cx| {
             editor.insert_text(text, window, cx);
             editor.focus(window, cx);
@@ -1018,7 +1019,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hide_diagram(window, cx);
+        self.hide_tool(window, cx);
         let tab = self.workspace.read(cx).active_key();
         self.insert_statement_into(tab, sql, tree_dialect, window, cx);
     }
@@ -1190,7 +1191,7 @@ impl MainView {
         if !self.files_ready(cx) {
             return;
         }
-        self.hide_diagram(window, cx);
+        self.hide_tool(window, cx);
         let connection = self.live(live).map(|live| live.key);
         let opened = self.workspace.read(cx).untouched_table_tab(live, sql, cx);
         let tab = self.workspace.update(cx, |workspace, cx| match opened {
@@ -1873,7 +1874,7 @@ impl MainView {
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.files_ready(cx) {
             // 열지 못한 까닭도 에디터 위 줄에 보인다.
-            self.hide_diagram(window, cx);
+            self.hide_tool(window, cx);
             self.workspace
                 .update(cx, |workspace, cx| workspace.open(path, window, cx));
         }
@@ -1896,9 +1897,7 @@ impl MainView {
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown_diagram(cx).is_some() {
-            self.close_diagram(window, cx);
-        } else if self.files_ready(cx) {
+        if !self.close_shown_tool(window, cx) && self.files_ready(cx) {
             let tab = self.workspace.read(cx).active_key();
             self.close_tab_after_asking(tab, window, cx);
         }
@@ -1913,7 +1912,7 @@ impl MainView {
     }
 
     fn step_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.files_ready(cx) && !self.step_past_diagram(step, window, cx) {
+        if self.files_ready(cx) && !self.step_past_tools(step, window, cx) {
             self.workspace.update(cx, |workspace, cx| {
                 workspace.activate_next(step, window, cx);
             });
@@ -1995,27 +1994,28 @@ impl MainView {
     /// 놓으면 그 자리로 옮긴다.
     fn render_tab_bar(
         tabs: Vec<TabView>,
-        diagram: Option<DiagramTabView>,
+        tools: Vec<ToolTabView>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = match &diagram {
-            Some(diagram) if diagram.shown => tabs.len(),
-            _ => tabs.iter().position(|tab| tab.active).unwrap_or(0),
+        let selected = match tools.iter().position(|tool| tool.shown) {
+            Some(tool) => tabs.len() + tool,
+            None => tabs.iter().position(|tab| tab.active).unwrap_or(0),
         };
-        // 다이어그램 탭은 편집 탭들 다음에 두고 끌어 옮기지 않는다.
-        let diagram = diagram.map(|diagram| {
-            tab_item().label(diagram.label).suffix(
-                Button::new("diagram-close")
+        // 도구 탭은 편집 탭들 다음에 두고 끌어 옮기지 않는다.
+        let tools = tools.into_iter().map(|ToolTabView { kind, label, .. }| {
+            tab_item().label(label).suffix(
+                Button::new(kind.close_id())
                     .ghost()
                     .xsmall()
                     .label("×")
-                    .accessibility_label(tr!("다이어그램 닫기", "Close the diagram"))
-                    .on_click(cx.listener(|view, _, window, cx| {
+                    .accessibility_label(kind.close_label())
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
-                        view.close_diagram(window, cx);
+                        view.close_tool(kind, window, cx);
                     })),
             )
         });
+        let tools: Vec<_> = tools.collect();
         let items = tabs.into_iter().enumerate().map(|(index, tab)| {
             let key = tab.key;
             let dragged = DraggedTab {
@@ -2043,7 +2043,7 @@ impl MainView {
         });
         TabBar::new("editor-tabs")
             .selected_index(selected)
-            .children(items.chain(diagram))
+            .children(items.chain(tools))
             .suffix(
                 Button::new("tab-new")
                     .ghost()
@@ -4181,26 +4181,26 @@ impl Render for MainView {
             workspace.active_editor().clone(),
             workspace.active_results().clone(),
         );
-        let diagram = self.shown_diagram(cx).cloned();
+        let tool = self.shown_tool(cx).cloned();
         let tab = workspace.active_key();
-        let shown = match &diagram {
-            Some(_) => self.diagram_live(cx),
-            None => workspace.active_connection(),
-        };
         // 고른 탭이 운영 연결에 연결된 동안 에디터 위에 띠를 둔다. 연결할 때의 표시를 따른다.
-        let band = match shown.and_then(|key| self.panel.read(cx).status_of(key)) {
-            Some(ConnectionStatus::Connected {
-                name,
-                access,
-                tag: ConnectionTag::Production,
-                ..
-            }) => Some(production_band_text(name, *access)),
-            _ => None,
-        };
+        let panel = self.panel.read(cx);
+        let band = self
+            .shown_lives(cx)
+            .into_iter()
+            .find_map(|key| match panel.status_of(key)? {
+                ConnectionStatus::Connected {
+                    name,
+                    access,
+                    tag: ConnectionTag::Production,
+                    ..
+                } => Some(production_band_text(name, *access)),
+                _ => None,
+            });
         let content = HeaderContent {
             tabs: workspace.tab_views(),
-            diagram: self.diagram_tab(cx),
-            bar: diagram.is_none().then(|| FileBar {
+            tools: self.tool_tabs(cx),
+            bar: tool.is_none().then(|| FileBar {
                 encoding,
                 recent,
                 file_note,
@@ -4210,15 +4210,10 @@ impl Render for MainView {
                 transaction: self.transaction_bar(cx),
             }),
         };
-        let editing = diagram.is_none();
+        let editing = tool.is_none();
         let header = WorkHeader::show(&self.header, content, window, cx);
-        let body = match diagram {
-            Some(diagram) => vec![
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(reuse_unchanged(diagram, window)),
-            ],
+        let body = match tool {
+            Some(tool) => vec![div().flex_1().min_h_0().child(tool.element(window))],
             None => self.render_editing(editor, results, window, cx),
         };
         let theme = cx.theme();
@@ -5189,6 +5184,7 @@ mod tests {
     mod alter;
     mod backup;
     mod commit;
+    mod compare;
     mod confirm_keys;
     mod connection_test;
     mod copy;

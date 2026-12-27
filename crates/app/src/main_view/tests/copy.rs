@@ -42,6 +42,35 @@ struct Screen {
     fixture: Fixture,
 }
 
+/// 고르는 상자 `id`에 보이는 값.
+pub(super) fn chosen(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    id: &'static str,
+) -> Option<String> {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).value().map(str::to_owned)
+    })
+    .unwrap()
+}
+
+/// 고르는 상자 `id`를 열고 `name`을 고른다.
+pub(super) fn choose(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    id: &'static str,
+    name: &str,
+) {
+    click(cx, handle, id);
+    cx.run_until_parked();
+    type_keys(cx, handle, name);
+    cx.run_until_parked();
+    press(cx, handle, "enter");
+    cx.run_until_parked();
+    assert_eq!(chosen(cx, handle, id).as_deref(), Some(name));
+}
+
 fn details(columns: &[(&str, &str)]) -> RelationDetails {
     RelationDetails {
         columns: columns
@@ -170,22 +199,12 @@ impl Screen {
 
     /// 고르는 상자에 보이는 값.
     fn chosen(&self, cx: &mut TestAppContext, id: &'static str) -> Option<String> {
-        cx.update_window(self.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.find(id).value().map(str::to_owned)
-        })
-        .unwrap()
+        chosen(cx, self.handle, id)
     }
 
     /// 상자 `id`를 열고 `name`을 고른다.
     fn choose(&self, cx: &mut TestAppContext, id: &'static str, name: &str) {
-        click(cx, self.handle, id);
-        cx.run_until_parked();
-        type_keys(cx, self.handle, name);
-        cx.run_until_parked();
-        press(cx, self.handle, "enter");
-        cx.run_until_parked();
-        assert_eq!(self.chosen(cx, id).as_deref(), Some(name));
+        choose(cx, self.handle, id, name);
     }
 
     /// 열마다 (이은 열, 보내는 타입, 옮기는 방법).

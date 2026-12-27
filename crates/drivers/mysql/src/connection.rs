@@ -15,8 +15,8 @@ use dadb_core::{
     Connection, Ddl, DdlTarget, Execution, FoundName, GroupParent, MessageLog, NameQuery,
     NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, ProductVersion, QueryError,
     ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo,
-    SchemaMap, ServerError, ServerMessage, SqlDialect, TableShape, TransactionStatus,
-    TransactionWatch, Transport, Value, is_read_only_sql, tr,
+    SchemaMap, SchemaOutline, ServerError, ServerMessage, SqlDialect, TableShape,
+    TransactionStatus, TransactionWatch, Transport, Value, is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -30,6 +30,7 @@ use crate::ddl;
 use crate::decode::{column_kind, decode_text, type_name};
 use crate::error::{lost, query_error, server_error, unexpected};
 use crate::handshake::{Established, Flavor};
+use crate::outline::{self, Offered};
 use crate::packet::Packets;
 use crate::stream::Stream;
 
@@ -68,6 +69,8 @@ pub(crate) struct MySqlConnection {
     flavor: Flavor,
     /// 서버가 인덱스의 식(`STATISTICS.EXPRESSION`)을 알려 주는지.
     index_expressions: IndexExpressions,
+    /// 구조를 읽을 때 서버가 알려 주는 것(#174).
+    outline: Offered,
     /// `EXPLAIN FORMAT=TREE`가 있는 서버인지(MySQL 8.0.18부터).
     plan_trees: bool,
     capabilities: CapabilityFlags,
@@ -103,6 +106,7 @@ impl MySqlConnection {
             packets: established.packets,
             flavor: established.flavor,
             index_expressions: IndexExpressions::of(established.flavor, established.version),
+            outline: Offered::of(established.flavor, established.version),
             plan_trees: established.version >= (8, 0, 18),
             capabilities: established.capabilities,
             transport: established.transport,
@@ -601,6 +605,15 @@ impl Connection for MySqlConnection {
 
     async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError> {
         catalog::schema_map(self, schema).await
+    }
+
+    async fn schema_outline(
+        &mut self,
+        schema: &str,
+        relation: Option<&str>,
+    ) -> Result<SchemaOutline, QueryError> {
+        let offered = self.outline;
+        outline::schema_outline(self, offered, schema, relation).await
     }
 }
 

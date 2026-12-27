@@ -29,6 +29,9 @@ use crate::script::{
     Sequence, Table, Uniqueness, describe, ident, index_statements, left_out_note, qualified,
 };
 
+mod outline;
+pub(crate) use outline::schema_outline;
+
 /// 칸을 차례로 읽는다. 조회의 칸 차례와 읽는 차례가 같아야 한다.
 struct Cells<'r> {
     row: &'r TextRow,
@@ -450,6 +453,8 @@ async fn unusual_properties(
 
 /// 열 하나: 글에 넣을 것과 관계 정보에만 쓰는 것.
 struct ColumnRow {
+    /// 열이 있는 관계의 `object_id`
+    owner: Box<str>,
     column: Column,
     primary: bool,
     comment: Option<Box<str>>,
@@ -526,7 +531,8 @@ fn left_out_traits() -> [(String, &'static str); 11] {
     .map(|(condition, name)| (condition.to_owned(), name))
 }
 
-async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnRow>, QueryError> {
+/// 관계들의 열. `ids`는 `object_id` 하나나 `object_id`들을 고르는 조회다. 관계마다 정의 순서로 이어져 있다.
+async fn columns(conn: &mut SqlServerConnection, ids: &str) -> Result<Vec<ColumnRow>, QueryError> {
     let traits = left_out_traits();
     // 맞는 성질의 번호를 `;`로 이어 받는다.
     let marks = traits
@@ -547,7 +553,7 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
                 CONVERT(nvarchar(40), i.seed_value), CONVERT(nvarchar(40), i.increment_value), \
                 i.is_not_for_replication, cc.definition, cc.is_persisted, \
                 df.name, df.is_system_named, df.definition, {COMMENT}, \
-                CONCAT({marks}, '') \
+                CONCAT({marks}, ''), c.object_id \
          FROM sys.columns c {} {} \
          LEFT JOIN sys.identity_columns i ON i.object_id = c.object_id AND i.column_id = c.column_id \
          LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
@@ -559,7 +565,7 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
          CROSS APPLY (SELECT is_masked AS masked, encryption_type AS encrypted, \
                              generated_always_type AS generated FROM sys.columns y \
                       WHERE y.object_id = c.object_id AND y.column_id = c.column_id) x \
-         WHERE c.object_id = {id} ORDER BY c.column_id",
+         WHERE c.object_id IN ({ids}) ORDER BY c.object_id, c.column_id",
         type_cells("c"),
         type_joins("c"),
         comment_join("c.object_id", "c.column_id"),
@@ -568,18 +574,30 @@ async fn columns(conn: &mut SqlServerConnection, id: &str) -> Result<Vec<ColumnR
     let mut columns: Vec<ColumnRow> = rows.iter().map(|row| column_row(row, &traits)).collect();
     // 가림 함수의 표는 2016부터 있다. 가린 열이 있을 때만 읽는다.
     if rows.iter().any(|row| flag(row, 0)) {
-        let sql =
-            format!("SELECT name, masking_function FROM sys.masked_columns WHERE object_id = {id}");
+        let sql = format!(
+            "SELECT name, masking_function, object_id FROM sys.masked_columns \
+             WHERE object_id IN ({ids})"
+        );
         for mask in text_rows(conn, &sql).await? {
             let mut cells = Cells::new(&mask);
-            let (name, function) = (cells.required(), cells.text());
-            if let Some(row) = columns.iter_mut().find(|row| row.column.name == name) {
+            let (name, function, owner) = (cells.required(), cells.text(), cells.required());
+            let masked = columns
+                .iter_mut()
+                .find(|row| row.owner == owner && row.column.name == name);
+            if let Some(row) = masked {
                 // 서버는 이 글만 따옴표를 겹쳐 쓴 채로 저장한다.
                 row.column.mask = function.map(|text| text.replace("''", "'").into());
             }
         }
     }
     Ok(columns)
+}
+
+/// 마지막 칸에 적은, 그 줄이 있는 관계의 `object_id`.
+fn owner(row: &TextRow) -> Box<str> {
+    cell(row, row.len().saturating_sub(1))
+        .unwrap_or_default()
+        .into()
 }
 
 /// [`columns`]의 줄 하나.
@@ -620,6 +638,7 @@ fn column_row(row: &TextRow, traits: &[(String, &'static str)]) -> ColumnRow {
         (None, None) => ColumnValue::Plain,
     };
     ColumnRow {
+        owner: owner(row),
         column: Column {
             name,
             type_text,
@@ -762,7 +781,12 @@ impl Indexes {
     }
 }
 
-async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, QueryError> {
+/// 관계들의 인덱스와 그 관계의 `object_id`. `ids`는 [`columns`]와 같다. 관계마다 기본 키, 고유 제약, 나머지 순서이고 그 안에서는
+/// 이름순이다.
+async fn index_rows(
+    conn: &mut SqlServerConnection,
+    ids: &str,
+) -> Result<Vec<(Box<str>, IndexRow)>, QueryError> {
     let sql = format!(
         "SELECT i.name, c.name, ic.is_descending_key, ic.is_included_column, \
                 i.type, i.type_desc, i.is_primary_key, i.is_unique_constraint, i.is_unique, \
@@ -773,7 +797,7 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
                 i.allow_page_locks, x.sequential, st.no_recompute, \
                 (SELECT MAX(p.data_compression_desc) FROM sys.partitions p \
                  WHERE p.object_id = i.object_id AND p.index_id = i.index_id), \
-                x.xml_packed, x.delay \
+                x.xml_packed, x.delay, i.object_id \
          FROM sys.indexes i \
          LEFT JOIN sys.stats st ON st.object_id = i.object_id AND st.stats_id = i.index_id \
          LEFT JOIN sys.key_constraints k ON k.parent_object_id = i.object_id \
@@ -794,13 +818,20 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
                                       AND column_store_order_ordinal > 0) THEN 1 ELSE 0 END AS ordered \
                       FROM sys.indexes y \
                       WHERE y.object_id = i.object_id AND y.index_id = i.index_id) x \
-         WHERE i.object_id = {id} AND i.is_hypothetical = 0 \
-         ORDER BY i.is_primary_key DESC, i.is_unique_constraint DESC, i.name, \
+         WHERE i.object_id IN ({ids}) AND i.is_hypothetical = 0 \
+         ORDER BY i.object_id, i.is_primary_key DESC, i.is_unique_constraint DESC, i.name, \
                   ic.is_included_column, ic.key_ordinal, ic.index_column_id"
     );
-    let rows = text_rows(conn, &sql).await?;
+    Ok(text_rows(conn, &sql)
+        .await?
+        .chunk_by(|a, b| a.last() == b.last() && cell(a, 0) == cell(b, 0))
+        .map(|members| (owner(&members[0]), index_row(members)))
+        .collect())
+}
+
+async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, QueryError> {
     let mut found = Indexes::default();
-    for members in rows.chunk_by(|a, b| cell(a, 0) == cell(b, 0)) {
+    for (_, row) in index_rows(conn, id).await? {
         let IndexRow {
             index,
             filtered,
@@ -808,7 +839,7 @@ async fn indexes(conn: &mut SqlServerConnection, id: &str) -> Result<Indexes, Qu
             type_desc,
             place,
             ordered,
-        } = index_row(members);
+        } = row;
         if let Some(place) = place {
             if !found.left_out.contains(&place) {
                 found.left_out.push(place.clone());
@@ -958,6 +989,9 @@ fn index_options(cells: &mut Cells<'_>, rows: bool) -> Vec<String> {
     .collect()
 }
 
+/// 검사 제약이나 외래 키 하나. 조건이나 대상 테이블을 볼 권한이 없으면 이름만 있다.
+type ConstraintRow = Result<Constraint, Box<str>>;
+
 /// 관계의 검사 제약과 외래 키. 그 안에서는 이름순이다.
 struct Constraints {
     listed: Vec<Constraint>,
@@ -966,14 +1000,34 @@ struct Constraints {
 }
 
 async fn constraints(conn: &mut SqlServerConnection, id: &str) -> Result<Constraints, QueryError> {
+    let mut found = Constraints {
+        listed: Vec::new(),
+        hidden: Vec::new(),
+    };
+    for (_, row) in constraint_rows(conn, id).await? {
+        match row {
+            Ok(constraint) => found.listed.push(constraint),
+            Err(name) => found.hidden.push(name),
+        }
+    }
+    Ok(found)
+}
+
+/// 관계들의 검사 제약과 외래 키, 그 관계의 `object_id`. `ids`는 [`columns`]와 같고, 관계가 여럿이면 한 스키마의 것이어야 한다. 제약의
+/// 이름은 스키마 안에서 하나라 이름으로 줄을 묶는다.
+async fn constraint_rows(
+    conn: &mut SqlServerConnection,
+    ids: &str,
+) -> Result<Vec<(Box<str>, ConstraintRow)>, QueryError> {
     let checks = format!(
-        "SELECT name, is_system_named, is_disabled, is_not_for_replication, definition \
-         FROM sys.check_constraints WHERE parent_object_id = {id} ORDER BY name"
+        "SELECT name, is_system_named, is_disabled, is_not_for_replication, definition, \
+                parent_object_id \
+         FROM sys.check_constraints WHERE parent_object_id IN ({ids}) ORDER BY name"
     );
     let foreign = format!(
         "SELECT f.name, f.is_system_named, f.is_disabled, f.is_not_for_replication, \
                 rs.name, r.name, f.delete_referential_action_desc, f.update_referential_action_desc, \
-                c.name, rc.name \
+                c.name, rc.name, f.parent_object_id \
          FROM sys.foreign_keys f \
          JOIN sys.foreign_key_columns fc ON fc.constraint_object_id = f.object_id \
          JOIN sys.columns c ON c.object_id = fc.parent_object_id AND c.column_id = fc.parent_column_id \
@@ -981,12 +1035,9 @@ async fn constraints(conn: &mut SqlServerConnection, id: &str) -> Result<Constra
          LEFT JOIN sys.schemas rs ON rs.schema_id = r.schema_id \
          LEFT JOIN sys.columns rc ON rc.object_id = fc.referenced_object_id \
           AND rc.column_id = fc.referenced_column_id \
-         WHERE f.parent_object_id = {id} ORDER BY f.name, fc.constraint_column_id"
+         WHERE f.parent_object_id IN ({ids}) ORDER BY f.name, fc.constraint_column_id"
     );
-    let mut found = Constraints {
-        listed: Vec::new(),
-        hidden: Vec::new(),
-    };
+    let mut found = Vec::new();
     for (sql, read) in [
         (
             checks,
@@ -1001,16 +1052,16 @@ async fn constraints(conn: &mut SqlServerConnection, id: &str) -> Result<Constra
             };
             let (server_named, disabled) = (cells.flag(), cells.flag());
             let skips_replication = cells.flag();
-            match read(&mut cells, members) {
-                Some(rule) => found.listed.push(Constraint {
+            let constraint = read(&mut cells, members)
+                .map(|rule| Constraint {
                     name: name.into(),
                     server_named,
                     disabled,
                     rule,
                     skips_replication,
-                }),
-                None => found.hidden.push(name.into()),
-            }
+                })
+                .ok_or_else(|| name.into());
+            found.push((owner(&members[0]), constraint));
         }
     }
     Ok(found)

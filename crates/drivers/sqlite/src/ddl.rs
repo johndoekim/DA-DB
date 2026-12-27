@@ -239,7 +239,7 @@ pub(crate) fn relation_details(
 }
 
 /// 열의 정보. `create`는 관계의 저장된 글이다.
-fn column_details(
+pub(crate) fn column_details(
     conn: &Connection,
     schema: &str,
     relation: &str,
@@ -356,6 +356,7 @@ mod tests {
         ColumnClauses {
             name: "c",
             generated,
+            collation: None,
             autoincrement,
         }
     }

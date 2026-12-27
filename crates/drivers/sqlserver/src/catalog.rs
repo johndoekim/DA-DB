@@ -166,7 +166,7 @@ fn relations_sql(schema: &str) -> String {
 }
 
 /// `row`의 `first`번째 칸부터 놓인 `sys.objects.type`과 외부 테이블 표시로 정한 종류.
-fn relation_kind(row: &TextRow, first: usize) -> Option<RelationKind> {
+pub(crate) fn relation_kind(row: &TextRow, first: usize) -> Option<RelationKind> {
     // `type`은 `char(2)`라 빈칸이 붙어 온다.
     Some(match cell(row, first)?.trim_end() {
         "V" => RelationKind::View,

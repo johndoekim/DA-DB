@@ -32,7 +32,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.hide_diagram(window, cx);
+        self.hide_tool(window, cx);
         let tab = self.workspace.read(cx).active_key();
         let model = self
             .live(request.live)
@@ -148,7 +148,7 @@ impl MainView {
             return;
         };
         let shown = self.workspace.read(cx).active_key() == tab
-            && self.shown_diagram(cx).is_none()
+            && self.shown_tool(cx).is_none()
             && !window.has_active_dialog(cx);
         editor.update(cx, |editor, cx| {
             editor.insert_statement(sql, dialect, window, cx);

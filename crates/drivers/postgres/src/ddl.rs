@@ -532,7 +532,7 @@ fn identity_sequence(row: &Row) -> Result<Option<IdentitySequence>, QueryError> 
 
 /// `attidentity`(`a` 늘, `d` 기본), `attgenerated`(`s` 저장, `v` 가상, 18+), 기본값 식으로 값의 출처를 정한다.
 /// 생성 열의 식은 기본값 자리(`pg_attrdef`)에 있다.
-fn column_source(
+pub(crate) fn column_source(
     identity: char,
     generated: char,
     expression: Option<String>,
@@ -1322,12 +1322,12 @@ fn qualified(schema: &str, name: &str) -> String {
     qualified_name(schema, name, DIALECT)
 }
 
-fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, QueryError> {
+pub(crate) fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, QueryError> {
     row.try_get(index).map_err(unexpected)
 }
 
 /// `"char"` 열을 글자로. NULL과 빈 값(`attidentity` 등)은 `'\0'`이다.
-fn code(row: &Row, index: usize) -> Result<char, QueryError> {
+pub(crate) fn code(row: &Row, index: usize) -> Result<char, QueryError> {
     let value: Option<i8> = get(row, index)?;
     Ok(value
         .and_then(|value| u8::try_from(value).ok())

@@ -102,6 +102,9 @@ impl Column {
     }
 }
 
+/// 정의 뒤에 붙이는, 꺼 두었다는 표시.
+const DISABLED: &str = " DISABLED";
+
 /// 인덱스의 열 하나.
 pub(crate) struct KeyColumn {
     pub name: Box<str>,
@@ -155,13 +158,9 @@ impl Index {
                 self.constraint_body()
             );
         }
-        let unique = if self.uniqueness == Uniqueness::UniqueIndex {
-            "UNIQUE "
-        } else {
-            ""
-        };
+        let unique = self.unique();
         let name = ident(&self.name);
-        let mut text = match self.shape {
+        let text = match self.shape {
             IndexShape::Rows => format!(
                 "CREATE {unique}{} INDEX {name} ON {table} ({})",
                 self.placement(),
@@ -175,13 +174,53 @@ impl Index {
                 self.key_list()
             ),
         };
+        text + &self.tail("\n")
+    }
+
+    /// 이름과 테이블을 뺀 정의(#174). 꺼 두었으면 뒤에 `DISABLED`를 붙인다.
+    pub(crate) fn definition(&self) -> String {
+        let mut text = match self.shape {
+            _ if self.is_constraint() => self.constraint_body(),
+            IndexShape::Rows => format!(
+                "{}{} INDEX ({}){}",
+                self.unique(),
+                self.placement(),
+                self.key_list(),
+                self.tail(" ")
+            ),
+            IndexShape::Columnstore if self.clustered => {
+                format!("CLUSTERED COLUMNSTORE INDEX{}", self.tail(" "))
+            }
+            IndexShape::Columnstore => format!(
+                "NONCLUSTERED COLUMNSTORE INDEX ({}){}",
+                self.key_list(),
+                self.tail(" ")
+            ),
+        };
+        if self.disabled {
+            text.push_str(DISABLED);
+        }
+        text
+    }
+
+    fn unique(&self) -> &'static str {
+        if self.uniqueness == Uniqueness::UniqueIndex {
+            "UNIQUE "
+        } else {
+            ""
+        }
+    }
+
+    /// 열 목록 뒤의 것: 포함 열, 조건, 설정. 저마다 앞에 `before`를 둔다.
+    fn tail(&self, before: &str) -> String {
+        let mut text = String::new();
         if !self.included.is_empty() {
-            let _ = write!(text, "\nINCLUDE ({})", names(&self.included));
+            let _ = write!(text, "{before}INCLUDE ({})", names(&self.included));
         }
         if let Some(filter) = &self.filter {
-            let _ = write!(text, "\nWHERE {filter}");
+            let _ = write!(text, "{before}WHERE {filter}");
         }
-        text + &with_options(&self.options, "\n")
+        text + &with_options(&self.options, before)
     }
 
     /// 따로 만드는 문장과, 꺼 둔 것이면 끄는 문장.
@@ -231,7 +270,7 @@ impl Index {
         }
     }
 
-    fn key_list(&self) -> String {
+    pub(crate) fn key_list(&self) -> String {
         let keys: Vec<String> = self
             .keys
             .iter()
@@ -308,6 +347,11 @@ impl Constraint {
                 ident(&self.name)
             )
         })
+    }
+
+    /// 이름과 테이블을 뺀 정의(#174). 꺼 두었으면 뒤에 `DISABLED`를 붙인다.
+    pub(crate) fn definition(&self) -> String {
+        self.body() + if self.disabled { DISABLED } else { "" }
     }
 
     fn body(&self) -> String {

@@ -38,6 +38,7 @@ use crate::backup_dialog::Purpose;
 use crate::catalog_model::{CatalogModel, CatalogStatus};
 use crate::catalog_session::InspectTarget;
 use crate::catalog_tree::{CatalogTree, LoadState, Naming, NodeId, NodeKind, Parent};
+use crate::compare_view::CompareRequest;
 use crate::connection_store::{ConnectionStore, StoreState};
 use crate::diagram_view::DiagramRequest;
 use crate::driver_choice::{DriverChoice, DriverMatch, match_driver, row_target_text};
@@ -140,6 +141,7 @@ const MENU_NEW_FOLDER: Text = Text::new("새 폴더…", "New folder…");
 const MENU_RENAME_FOLDER: Text = Text::new("이름 바꾸기…", "Rename…");
 /// 스키마나 테이블의 ER 다이어그램(#173).
 pub const MENU_DIAGRAM: Text = Text::new("다이어그램 보기", "View diagram");
+pub const MENU_COMPARE: Text = Text::new("구조 비교…", "Compare structure…");
 /// 테이블을 만드는 창(#172).
 pub const MENU_CREATE_TABLE: Text = Text::new("테이블 만들기…", "Create table…");
 /// 테이블의 구조를 바꾸는 창(#172).
@@ -245,6 +247,8 @@ pub enum PanelEvent {
     DesignTable(DesignRequest),
     /// 스키마나 테이블의 ER 다이어그램을 연다(#173).
     Diagram(DiagramRequest),
+    /// 스키마나 관계의 구조를 다른 것과 비교한다(#174).
+    Compare(CompareRequest),
     /// 관계나 객체를 객체 패널에 연다(#69).
     Inspect(InspectRequest),
     /// 이 연결의 서버에서 찾는 창을 연다(#168).
@@ -2108,6 +2112,30 @@ impl ConnectionPanel {
         Some((MENU_DIAGRAM, Ok(PanelEvent::Diagram(request))))
     }
 
+    /// 스키마 행과 테이블, 뷰 행의 구조 비교(#174).
+    fn compare_item(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Option<(Text, Result<PanelEvent, ReadOnly>)> {
+        let tree = self.tree(live, cx)?;
+        let node = tree.node(id);
+        let (schema, relation) = match (&node.kind, tree.parent(id)) {
+            (NodeKind::Schema, _) => (&node.name, None),
+            (NodeKind::Relation(_), Parent::Node(schema)) => {
+                (&tree.node(schema).name, Some(Arc::from(&*node.name)))
+            }
+            _ => return None,
+        };
+        let request = CompareRequest {
+            live,
+            schema: Arc::from(&**schema),
+            relation,
+        };
+        Some((MENU_COMPARE, Ok(PanelEvent::Compare(request))))
+    }
+
     /// 스키마 행의 테이블 만들기, 테이블 행의 구조 바꾸기(#172). 외부 테이블은 다른 서버의 것이라 바꾸지 않는다.
     fn design_items(
         &self,
@@ -2932,7 +2960,7 @@ fn node_menu(
     entity.update(cx, |panel, cx| {
         panel.mark_selected(RowKey::Node(live, id), cx);
     });
-    let (database, data, name, unnamed, statements, inspect, diagram, find) = {
+    let (database, data, name, unnamed, statements, inspect, tools, find) = {
         let view = entity.read(cx);
         (
             view.listed_database(live, id, cx)
@@ -2942,7 +2970,9 @@ fn node_menu(
             view.is_unnamed(live, id, cx),
             view.statement_items(live, id, cx),
             view.inspect_request(live, id, cx),
-            view.diagram_item(live, id, cx),
+            view.diagram_item(live, id, cx)
+                .into_iter()
+                .chain(view.compare_item(live, id, cx)),
             view.find_data_request(live, id, cx),
         )
     };
@@ -3003,7 +3033,7 @@ fn node_menu(
         menu =
             menu.item(PopupMenuItem::new(MENU_DDL.get()).on_click(emit(PanelEvent::Inspect(ddl))));
     }
-    menu = with_items(menu, panel, diagram);
+    menu = with_items(menu, panel, tools);
     if let Some(find) = find {
         menu = menu.item(PopupMenuItem::new(MENU_FIND_DATA.get()).on_click(emit(find)));
     }

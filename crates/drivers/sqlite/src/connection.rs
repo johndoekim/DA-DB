@@ -7,8 +7,8 @@ use dadb_core::{
     CancelHandle, ChunkLimit, ColumnInfo, ColumnMeta, CommandOutcome, CommitMode, Connection, Ddl,
     DdlTarget, Execution, FoundName, GroupParent, NameQuery, NameScope, ObjectGroup, ObjectInfo,
     ObjectScope, PlanMode, QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk,
-    ResultStream, SchemaInfo, SchemaMap, SqlDialect, TableShape, TransactionWatch, Transport,
-    begins_implicitly,
+    ResultStream, SchemaInfo, SchemaMap, SchemaOutline, SqlDialect, TableShape, TransactionWatch,
+    Transport, begins_implicitly,
 };
 use tokio::sync::oneshot;
 
@@ -16,6 +16,7 @@ use crate::cancel::SqliteCancelHandle;
 use crate::catalog;
 use crate::ddl;
 use crate::error::{query_error, worker_gone};
+use crate::outline;
 use crate::worker::{Executed, OpenResult, Request};
 
 pub(crate) struct SqliteConnection {
@@ -226,6 +227,16 @@ impl Connection for SqliteConnection {
     async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError> {
         let schema = schema.to_owned();
         self.lookup(move |conn| catalog::schema_map(conn, &schema))
+            .await
+    }
+
+    async fn schema_outline(
+        &mut self,
+        schema: &str,
+        relation: Option<&str>,
+    ) -> Result<SchemaOutline, QueryError> {
+        let (schema, relation) = (schema.to_owned(), relation.map(str::to_owned));
+        self.lookup(move |conn| outline::schema_outline(conn, &schema, relation.as_deref()))
             .await
     }
 }

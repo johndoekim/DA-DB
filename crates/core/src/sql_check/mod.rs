@@ -39,8 +39,11 @@ pub(crate) mod tsql;
 mod undo;
 
 pub(crate) use ddl::create_table_items;
-pub use ddl::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
-pub use module_name::rename_module;
+pub use ddl::{
+    ColumnClauses, TableClauses, create_index_condition, create_index_terms, create_table_clauses,
+    create_table_columns, create_trigger_shape, created_body,
+};
+pub use module_name::{module_body, rename_module};
 pub use secrets::{MASKED_VALUE, mask_secrets};
 pub(crate) use server_view::server_condition;
 pub use server_view::{

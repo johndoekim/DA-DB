@@ -145,6 +145,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
         [
             "이름 복사",
             "다이어그램 보기",
+            "구조 비교…",
             "데이터 찾기…",
             "테이블 만들기…",
             "새로고침"
@@ -161,6 +162,7 @@ fn menus_show_their_items(cx: &mut TestAppContext) {
             "정보 보기",
             "DDL 보기",
             "다이어그램 보기",
+            "구조 비교…",
             "데이터 찾기…",
             LINE,
             "CSV 가져오기…",

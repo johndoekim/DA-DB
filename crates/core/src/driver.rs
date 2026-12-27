@@ -18,6 +18,7 @@ use crate::error::{CancelError, ConnectError, CreateFileError, QueryError};
 use crate::find_name::{FoundName, NameQuery};
 use crate::links::ReferencingKey;
 use crate::message::MessageLog;
+use crate::outline::SchemaOutline;
 use crate::plan::PlanMode;
 use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::schema_map::SchemaMap;
@@ -374,6 +375,19 @@ pub trait Connection: Send {
     ///
     /// [`Connection::schemas`]와 같다.
     async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError>;
+
+    /// 구조 비교(#174)에 쓸 스키마의 구조. 뷰도 담는다. `relation`을 주면 그 관계 하나만 읽는다. 없는 스키마나 관계는 비어 있다.
+    ///
+    /// 테이블이 수백 개여도 서버에 몇 번만 묻는다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn schema_outline(
+        &mut self,
+        schema: &str,
+        relation: Option<&str>,
+    ) -> Result<SchemaOutline, QueryError>;
 
     /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은
     /// `None`이다. 이름이 아닌 출처([`ColumnOrigin::Numbered`], [`ColumnOrigin::Described`])를 주는 드라이버가 구현한다. 기본

@@ -20,7 +20,7 @@ use crate::catalog_session::{LoadId, LoadTarget, Loaded};
 use crate::choice::{NameSelect, fill_names, name_select};
 use crate::inquiry::{Answer, InquiryError};
 use crate::live::LiveKey;
-use crate::server_names::{Names, holds_rows};
+use crate::server_names::{Names, holds_rows, same_name};
 use crate::transfer::{Asked, RowUnit, Stage, TransferForm};
 
 const NO_TREE_TEXT: Text = Text::new(
@@ -544,16 +544,6 @@ fn failed<T>(error: &InquiryError) -> Asked<T> {
     Asked::Failed(error.text(str::to_owned, NO_TREE_TEXT).into())
 }
 
-/// 이름이 `name`인 것. 똑같은 이름이 없으면 대소문자만 다른 것을 찾고, 그런 것이 여럿이면 고르지 않는다.
-fn same_name(names: &[Arc<str>], name: &str) -> Option<usize> {
-    let same = |other: &Arc<str>| other.to_lowercase() == name.to_lowercase();
-    names.iter().position(|other| **other == *name).or_else(|| {
-        let mut found = names.iter().enumerate().filter(|(_, other)| same(other));
-        let (index, _) = found.next()?;
-        found.next().is_none().then_some(index)
-    })
-}
-
 /// 처음 고를 스키마: 보내는 테이블의 스키마와 이름이 같은 것, 하나뿐이면 그것, 서버가 이름을 먼저 찾는 것 차례다.
 fn first_schema(
     schemas: &[Arc<str>],
@@ -573,24 +563,10 @@ fn first_schema(
 mod tests {
     use std::sync::Arc;
 
-    use super::{first_schema, same_name};
+    use super::first_schema;
 
     fn names(names: &[&str]) -> Vec<Arc<str>> {
         names.iter().copied().map(Arc::from).collect()
-    }
-
-    #[test]
-    fn same_name_prefers_exact_and_never_guesses() {
-        let tables = names(&["items", "Items", "orders", "USERS", "Users"]);
-        for (name, expected) in [
-            ("Items", Some(1)),
-            ("ORDERS", Some(2)),
-            // 대소문자만 다른 것이 둘이면 어느 것인지 알 수 없다.
-            ("users", None),
-            ("item", None),
-        ] {
-            assert_eq!(same_name(&tables, name), expected, "{name}");
-        }
     }
 
     #[test]

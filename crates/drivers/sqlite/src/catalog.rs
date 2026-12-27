@@ -17,7 +17,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension as _, Row};
 const SCHEMAS_SQL: &str = "SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq";
 
 /// `sqlite_`로 시작하는 이름은 SQLite 엔진이 쓰는 내부 테이블이고, 그림자 테이블(`shadow`)은 가상 테이블의 속이다.
-const RELATIONS_SQL: &str = "SELECT name, type FROM pragma_table_list \
+pub(crate) const RELATIONS_SQL: &str = "SELECT name, type FROM pragma_table_list \
      WHERE schema = ?1 COLLATE NOCASE AND type IN ('table', 'virtual', 'view') \
        AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
      ORDER BY name COLLATE NOCASE, name";
@@ -32,7 +32,7 @@ pub(crate) const SCHEMA_EXISTS_SQL: &str =
 
 /// 이름 칸. SQLite 엔진은 이름이 UTF-8인지 검사하지 않으므로 깨진 글자는 `U+FFFD`로 바꾼다. 하나 때문에 목록 전체가
 /// 실패하면 안 된다.
-fn name(row: &Row<'_>, index: usize) -> rusqlite::Result<Box<str>> {
+pub(crate) fn name(row: &Row<'_>, index: usize) -> rusqlite::Result<Box<str>> {
     let bytes = row.get_ref(index)?.as_bytes()?;
     Ok(String::from_utf8_lossy(bytes).into())
 }
@@ -48,7 +48,7 @@ pub(crate) fn schemas(conn: &Connection) -> rusqlite::Result<Vec<SchemaInfo>> {
 }
 
 /// `pragma_table_list`의 `type`.
-fn relation_kind(listed: &str) -> RelationKind {
+pub(crate) fn relation_kind(listed: &str) -> RelationKind {
     if listed == "view" {
         RelationKind::View
     } else {
@@ -244,7 +244,7 @@ pub(crate) fn text(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<Box<s
 type IndexEntry = (Box<str>, bool, Box<str>);
 
 /// 인덱스 목록. 만든 순서다.
-fn index_list(
+pub(crate) fn index_list(
     conn: &Connection,
     schema: &str,
     relation: &str,
@@ -260,7 +260,7 @@ fn index_list(
 }
 
 /// 인덱스 키 열. 식 항목은 저장된 `CREATE INDEX` 글에서 그 자리의 식을 읽는다. 읽지 못하면 `?`를 둔다.
-fn index_columns(
+pub(crate) fn index_columns(
     conn: &Connection,
     schema: &str,
     index: &str,
@@ -352,7 +352,7 @@ pub(crate) fn referencing_keys(
 }
 
 /// 기본 키의 열. 키의 차례다.
-fn primary_key(
+pub(crate) fn primary_key(
     conn: &Connection,
     schema: &str,
     relation: &str,

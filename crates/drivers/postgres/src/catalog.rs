@@ -702,7 +702,7 @@ pub(crate) async fn query(
 }
 
 /// `pg_class.relkind`(`"char"`)를 관계 종류로 바꾼다.
-fn relation_kind(kind: i8) -> Result<RelationKind, QueryError> {
+pub(crate) fn relation_kind(kind: i8) -> Result<RelationKind, QueryError> {
     match u8::try_from(kind).map(char::from) {
         Ok('r') => Ok(RelationKind::Table),
         Ok('p') => Ok(RelationKind::PartitionedTable),

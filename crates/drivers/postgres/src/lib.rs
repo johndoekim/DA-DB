@@ -10,6 +10,7 @@ mod copy_out;
 mod ddl;
 mod decode;
 mod error;
+mod outline;
 mod read_point;
 mod ready;
 mod tls;

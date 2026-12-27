@@ -10,7 +10,7 @@ use gpui_kit::{
     Render, Styled as _, WeakEntity, Window, div, px,
 };
 
-use super::diagram::DiagramTabView;
+use super::tool_tabs::ToolTabView;
 use super::{FileBar, MainView};
 use crate::sql_workspace::TabView;
 use crate::view_reuse::reuse_unchanged;
@@ -24,9 +24,9 @@ const TABS_HEIGHT: Pixels = px(32.);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HeaderContent {
     pub tabs: Vec<TabView>,
-    /// 다이어그램 탭(#173). 열지 않았으면 없다.
-    pub diagram: Option<DiagramTabView>,
-    /// 에디터의 도구 줄. 다이어그램이 보이면 없다. 다이어그램의 도구 줄은 다이어그램이 그린다.
+    /// 연 도구의 탭들.
+    pub tools: Vec<ToolTabView>,
+    /// 에디터의 도구 줄. 도구 탭이 보이면 없다. 도구의 단추는 그 화면이 그린다.
     pub bar: Option<FileBar>,
 }
 
@@ -93,11 +93,11 @@ impl Render for WorkHeader {
         let rows = self
             .content
             .clone()
-            .and_then(|HeaderContent { tabs, diagram, bar }| {
+            .and_then(|HeaderContent { tabs, tools, bar }| {
                 // 단추가 하는 일은 모두 `MainView`의 것이다.
                 self.main
                     .update(cx, |_, cx| {
-                        let tabs = MainView::render_tab_bar(tabs, diagram, cx).into_any_element();
+                        let tabs = MainView::render_tab_bar(tabs, tools, cx).into_any_element();
                         let bar = bar.map(|bar| MainView::render_file_bar(bar, cx));
                         [Some(tabs), bar.map(IntoElement::into_any_element)]
                     })

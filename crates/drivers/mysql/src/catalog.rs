@@ -129,7 +129,7 @@ pub(crate) async fn schemas(conn: &mut MySqlConnection) -> Result<Vec<SchemaInfo
 }
 
 /// 관계 종류. MariaDB 시퀀스는 트리에 넣지 않는다(PostgreSQL에서도 시퀀스 노드는 없다).
-fn relation_kind(table_type: &str) -> Option<RelationKind> {
+pub(crate) fn relation_kind(table_type: &str) -> Option<RelationKind> {
     match table_type {
         "VIEW" | "SYSTEM VIEW" => Some(RelationKind::View),
         "SEQUENCE" => None,
@@ -567,7 +567,7 @@ pub(crate) async fn schema_map(
 pub(crate) type TextRow = Vec<Option<Box<str>>>;
 
 /// 같은 열쇠가 이어진 줄끼리 묶는다. 조회가 열쇠 순으로 정렬해 두었다.
-fn runs<'a, K: PartialEq>(
+pub(crate) fn runs<'a, K: PartialEq>(
     rows: &'a [TextRow],
     key: impl Fn(&'a TextRow) -> Option<K>,
 ) -> Vec<(K, Vec<&'a TextRow>)> {

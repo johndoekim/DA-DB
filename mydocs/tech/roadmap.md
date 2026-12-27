@@ -165,7 +165,7 @@ last_verified: 2026-12-24
 - [#171](https://github.com/johndoekim/DA-DB/issues/171) 백업과 복원(끝)
 - [#172](https://github.com/johndoekim/DA-DB/issues/172) 화면에서 테이블 만들기와 고치기(끝)
 - [#173](https://github.com/johndoekim/DA-DB/issues/173) ER 다이어그램 보기(끝)
-- [#174](https://github.com/johndoekim/DA-DB/issues/174) DB 구조 비교
+- [#174](https://github.com/johndoekim/DA-DB/issues/174) DB 구조 비교(끝)
 - [#175](https://github.com/johndoekim/DA-DB/issues/175) 세션과 락 관리
 - [#176](https://github.com/johndoekim/DA-DB/issues/176) 서버 상태 대시보드
 - [#177](https://github.com/johndoekim/DA-DB/issues/177) 테이블 유지보수 메뉴
@@ -214,7 +214,8 @@ last_verified: 2026-12-24
 | AI 채팅 | 옵션(기본 꺼짐)으로만. 외부 서비스로 스키마나 데이터를 보내므로 보낼 내용을 보이고 확인받는 방식과 함께 |
 
 **넣지 않음**: DBeaver 유료판에만 있는 기능(기준 3). 무료판 수준의 차이를 다 채운 뒤 다시 본다.
-- 시각적 쿼리 빌더, 분석 차트, 작업 예약, 데이터 비교, 스키마 비교, 목 데이터 생성, ER 다이어그램 편집, Git 연동(무료판은 확장을 설치해 쓸 수 있으나 페이지 안내는 유료판이다), PostgreSQL 디버거, 클라우드 탐색기
+- 시각적 쿼리 빌더, 분석 차트, 작업 예약, 데이터 비교, 구조를 맞추는 SQL 만들기, 목 데이터 생성, ER 다이어그램 편집, Git 연동(무료판은 확장을 설치해 쓸 수 있으나 페이지 안내는 유료판이다), PostgreSQL 디버거, 클라우드 탐색기
+- 스키마 비교도 여기에 있었다. 설치된 무료판에 간단한 구조 비교가 있어 #174에서 넣었다.
 - [조사 문서 5절](dbeaver_gap.md#5-dbeaver-유료판-전용-기능-참고)의 나머지는 다른 자리가 있다. MongoDB·Redis는 #5에서 정한 P3 지원 DB 그대로다. 일부 DB의 실행 계획(SQL Server, ClickHouse)은 P3 "실행 계획 보기"에서 그 드라이버를 만들 때 정한다. 유료판 AI 공급자는 "AI 채팅"(미정)을 다시 볼 때 함께 본다.
 
 ## Phase 0 진행 순서
