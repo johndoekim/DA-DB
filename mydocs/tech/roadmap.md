@@ -175,7 +175,7 @@ last_verified: 2026-12-24
 - [#180](https://github.com/johndoekim/DA-DB/issues/180) AI 도우미
 - [#181](https://github.com/johndoekim/DA-DB/issues/181) SQL Server Windows 인증과 Active Directory(끝. Entra ID는 넣지 않음)
 - [#182](https://github.com/johndoekim/DA-DB/issues/182) TLS 클라이언트 인증서(끝. PKCS#12와 Windows 인증서 저장소는 넣지 않음)
-- [#183](https://github.com/johndoekim/DA-DB/issues/183) SSH 에이전트와 점프 서버
+- [#183](https://github.com/johndoekim/DA-DB/issues/183) SSH 에이전트와 점프 서버(끝. `~/.ssh/config`는 읽지 않음)
 - [#184](https://github.com/johndoekim/DA-DB/issues/184) SOCKS 프록시
 - [#185](https://github.com/johndoekim/DA-DB/issues/185) ClickHouse 드라이버
 - [#186](https://github.com/johndoekim/DA-DB/issues/186) DuckDB 드라이버
