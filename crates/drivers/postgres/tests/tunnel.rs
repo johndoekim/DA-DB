@@ -16,8 +16,8 @@ use common::{
     wait_until,
 };
 use dadb_core::{
-    AccessMode, ConnectError, ConnectionConfig, Driver as _, Execution, NetworkTarget, Password,
-    QueryError, Route, SshFailure, Target, TlsMode, Tunnel, TunnelStream, Value,
+    AccessMode, ConnectError, ConnectionConfig, Driver as _, Execution, LoginMethod, NetworkTarget,
+    Password, QueryError, Route, SshFailure, Target, TlsMode, Tunnel, TunnelStream, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use ssh_server::{SshServer, password_auth};
@@ -57,6 +57,7 @@ async fn silent_target_is_reported_as_unreachable_from_ssh_server() {
             host: DB_HOST.into(),
             port: 5432,
             user: "u".into(),
+            login: LoginMethod::Password,
             password: Password::new("pw"),
             database: String::new(),
             tls: TlsMode::Disable,

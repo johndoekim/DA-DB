@@ -24,8 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults,
-    NetworkTarget, ProductVersion, SqlDialect, Target, TargetForm, Transport, is_undoable_read,
+    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, LoginMethod,
+    NetworkDefaults, NetworkTarget, ProductVersion, SqlDialect, Target, TargetForm, Transport,
+    is_undoable_read,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_postgres::config::SslMode;
@@ -71,6 +72,7 @@ impl Driver for PostgresDriver {
             port: 5432,
             user: "postgres",
             database: "postgres",
+            logins: LoginMethod::PASSWORD_ONLY,
         })
     }
 
@@ -95,6 +97,7 @@ impl Driver for PostgresDriver {
         let Target::Network(target) = &config.target else {
             return Err(ConnectError::UnsupportedTarget);
         };
+        target.login.require_password()?;
         // CA 파일을 읽지 못하면 서버에 닿기 전에 알린다.
         let tls = tls::connector(&target.tls).map_err(ConnectError::Tls)?;
         let pg_config = base_config(target, config.access, config.purpose.application_name());
@@ -270,7 +273,7 @@ async fn verify_read_only(client: &Client) -> Result<(), ConnectError> {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{AccessMode, NetworkTarget, Password, Route, TlsMode};
+    use dadb_core::{AccessMode, LoginMethod, NetworkTarget, Password, Route, TlsMode};
     use tokio_postgres::config::SslNegotiation;
 
     use super::base_config;
@@ -284,6 +287,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: tls.clone(),

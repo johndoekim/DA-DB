@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use common::{CHUNK, MAIN, NetConfig as _, Running, connect, scalar, start};
 use dadb_core::{
     AccessMode, CommitMode, ConnectError, ConnectionConfig, ConnectionPurpose, Driver as _,
-    Execution, NetworkTarget, Password, QueryError, Route, SshFailure, Target, TlsMode, Transport,
-    Tunnel, TunnelStream, Value,
+    Execution, LoginMethod, NetworkTarget, Password, QueryError, Route, SshFailure, Target,
+    TlsMode, Transport, Tunnel, TunnelStream, Value,
 };
 use dadb_driver_sqlserver::SqlServerDriver;
 use ssh_server::{SshServer, password_auth};
@@ -49,6 +49,7 @@ async fn silent_target_is_reported_as_unreachable_from_ssh_server() {
             host: DB_HOST.into(),
             port: 1433,
             user: "u".into(),
+            login: LoginMethod::Password,
             password: Password::new("pw"),
             database: String::new(),
             tls: TlsMode::Disable,

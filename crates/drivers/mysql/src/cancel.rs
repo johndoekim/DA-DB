@@ -87,7 +87,7 @@ impl CancelHandle for MySqlCancelHandle {
 
 #[cfg(test)]
 mod tests {
-    use dadb_core::{CancelHandle as _, NetworkTarget, Password, Route, TlsMode};
+    use dadb_core::{CancelHandle as _, LoginMethod, NetworkTarget, Password, Route, TlsMode};
 
     use super::MySqlCancelHandle;
 
@@ -100,6 +100,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: listener.local_addr().unwrap().port(),
             user: "u".into(),
+            login: LoginMethod::Password,
             password: Password::new("s3cr3t-pw"),
             database: "profile_db".into(),
             tls: TlsMode::Disable,

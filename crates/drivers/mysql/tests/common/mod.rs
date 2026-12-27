@@ -4,8 +4,8 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, ChunkLimit, Connection, ConnectionConfig, Driver, Execution, NetworkTarget,
-    Password, QueryError, ResultStream, Route, Target, TlsMode, Value,
+    AccessMode, ChunkLimit, Connection, ConnectionConfig, Driver, Execution, LoginMethod,
+    NetworkTarget, Password, QueryError, ResultStream, Route, Target, TlsMode, Value,
 };
 use dadb_driver_mysql::MySqlDriver;
 use testcontainers_modules::mariadb::Mariadb;
@@ -86,6 +86,7 @@ impl Running {
                 host: "localhost".into(),
                 port: self.port().await,
                 user: user.into(),
+                login: LoginMethod::Password,
                 password: Password::new(password),
                 database: DATABASE.into(),
                 tls: TlsMode::Disable,

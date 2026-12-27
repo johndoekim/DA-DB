@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use dadb_core::{
-    AccessMode, ConnectionConfig, Driver, NetworkTarget, Password, Route, Target, TlsMode,
+    AccessMode, ConnectionConfig, Driver, LoginMethod, NetworkTarget, Password, Route, Target,
+    TlsMode,
 };
 
 /// 연결 대상 `사용자@호스트:포트/DB`. `;`로 여러 대상을 주면 대상마다 연결한다(#62, 비밀번호는 같다).
@@ -45,6 +46,7 @@ pub fn parse_probe_target(text: &str, password: &str) -> Option<ConnectionConfig
             host: host.to_owned(),
             port,
             user: user.to_owned(),
+            login: LoginMethod::Password,
             password: Password::new(password),
             database: database.to_owned(),
             tls: TlsMode::Disable,

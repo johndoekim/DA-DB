@@ -4,7 +4,8 @@
 //! 안전한 묶음 받기, SSH 터널, 인증서 실패의 갈래)을 지킬 수 없어서다(Task #76 수행계획서 3.1절). TLS는 다른 드라이버와 같은
 //! 설정(`dadb-driver-net`)이다.
 //!
-//! SQL 로그인만 받는다. Windows 통합 인증, 명명된 인스턴스(SQL Browser), TDS 8.0(`Encrypt=Strict`)은 지원하지 않는다.
+//! SQL 로그인과, Windows에서는 지금 Windows 계정으로 로그인한다(#181). 명명된 인스턴스(SQL Browser), TDS
+//! 8.0(`Encrypt=Strict`), Entra ID는 지원하지 않는다.
 
 mod activity;
 mod cancel;
@@ -23,16 +24,19 @@ mod prelogin;
 mod read_only;
 mod rows;
 mod script;
+#[cfg(windows)]
+mod sspi;
 mod stream;
 mod token;
 mod types;
+mod windows_login;
 
 use std::io;
 use std::time::Duration;
 
 use dadb_core::{
     AccessMode, CommitMode, ConnectError, Connection, ConnectionConfig, ConnectionPurpose, Driver,
-    NetworkDefaults, QueryError, SqlDialect, Target, TargetForm, Text, Value, tr,
+    LoginMethod, NetworkDefaults, QueryError, SqlDialect, Target, TargetForm, Text, Value, tr,
 };
 
 pub use cancel::CANCEL_TIMEOUT;
@@ -48,6 +52,13 @@ const NAMED_INSTANCE: Text = Text::new(
     "명명된 인스턴스(호스트\\이름)는 지원하지 않습니다. 호스트와 인스턴스 포트를 입력하세요",
     "Named instances (host\\name) are not supported. Enter the host and the port of the instance",
 );
+
+/// Windows 계정의 토큰은 Windows가 만든다.
+const LOGINS: &[LoginMethod] = if cfg!(windows) {
+    &[LoginMethod::Password, LoginMethod::WindowsAccount]
+} else {
+    LoginMethod::PASSWORD_ONLY
+};
 
 /// SQL Server 드라이버.
 pub struct SqlServerDriver;
@@ -68,6 +79,7 @@ impl Driver for SqlServerDriver {
             port: 1433,
             user: "sa",
             database: "",
+            logins: LOGINS,
         })
     }
 
@@ -87,6 +99,9 @@ impl Driver for SqlServerDriver {
         let Target::Network(target) = &config.target else {
             return Err(ConnectError::UnsupportedTarget);
         };
+        if !LOGINS.contains(&target.login) {
+            target.login.require_password()?;
+        }
         // SSMS처럼 적은 이름이다. 그대로 두면 "호스트를 찾지 못한다"만 보여 까닭을 알 수 없다.
         if target.host.contains('\\') {
             return Err(unreachable(NAMED_INSTANCE.get()));

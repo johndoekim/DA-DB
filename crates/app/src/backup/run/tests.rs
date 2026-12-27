@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dadb_core::{
-    BackupFormat, BackupOption, BackupScope, NetworkTarget, Password, Route, SshAuth, SshConfig,
-    SshFailure, TlsMode, ToolJob, ToolTask, Transport, Tunnel, TunnelStream,
+    BackupFormat, BackupOption, BackupScope, LoginMethod, NetworkTarget, Password, Route, SshAuth,
+    SshConfig, SshFailure, TlsMode, ToolJob, ToolTask, Transport, Tunnel, TunnelStream,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -42,6 +42,7 @@ fn run(work: FakeWork, job: ToolJob, file: &Path) -> ToolRun {
             host: "db.example.com".into(),
             port: 5433,
             user: "app".into(),
+            login: LoginMethod::Password,
             password: Password::new(PASSWORD),
             database: "shop".into(),
             tls: TlsMode::Prefer,

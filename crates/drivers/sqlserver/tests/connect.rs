@@ -9,7 +9,8 @@ use std::time::Duration;
 use common::{Files, MAIN, NetConfig as _, connect, rows, scalar, start, start_with};
 use dadb_core::{
     AccessMode, CommitMode, ConnectError, ConnectionConfig, ConnectionPurpose, Driver as _,
-    FileTarget, NetworkTarget, Password, Route, Target, TlsFailure, TlsMode, Transport, Value,
+    FileTarget, LoginMethod, NetworkTarget, Password, Route, Target, TlsFailure, TlsMode,
+    Transport, Value,
 };
 use dadb_driver_sqlserver::{CONNECT_TIMEOUT, SqlServerDriver};
 use rcgen::{
@@ -36,6 +37,7 @@ fn config_at(port: u16) -> ConnectionConfig {
             host: "127.0.0.1".into(),
             port,
             user: "sa".into(),
+            login: LoginMethod::Password,
             password: Password::new("s3cr3t-pw"),
             database: String::new(),
             tls: TlsMode::Prefer,
@@ -160,6 +162,8 @@ async fn basic_checks(tag: &str) {
     who_we_are(&config).await;
     session_settings(&config).await;
     rejections(&config).await;
+    #[cfg(windows)]
+    windows_account_is_refused(&config).await;
     read_only_is_applied(&config).await;
 }
 
@@ -213,6 +217,22 @@ async fn rejections(config: &ConnectionConfig) {
     match refused(&no_db).await {
         ConnectError::Rejected(err) => assert_eq!(err.native_code, Some(4_060)),
         other => panic!("거절이어야 한다: {other:?}"),
+    }
+}
+
+/// Linux의 SQL Server는 이 PC의 Windows 계정을 받지 않는다. 토큰을 주고받은 뒤 서버가 보낸 글이 보여야 한다. TLS를 끄면
+/// 첫 패킷만 암호화해 보내므로 두 방식을 모두 본다.
+#[cfg(windows)]
+async fn windows_account_is_refused(config: &ConnectionConfig) {
+    for tls in [TlsMode::Disable, TlsMode::Require] {
+        let mut config = config.clone();
+        config.net().login = LoginMethod::WindowsAccount;
+        config.net().tls = tls.clone();
+
+        match refused(&config).await {
+            ConnectError::Rejected(err) => assert_ne!(&*err.message, "", "{tls:?}"),
+            other => panic!("{tls:?}: 거절이어야 한다: {other:?}"),
+        }
     }
 }
 

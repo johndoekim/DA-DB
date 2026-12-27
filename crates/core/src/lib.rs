@@ -75,8 +75,8 @@ pub use complete::{
     rank_candidates, same_name, suggest_alias, type_may_be_omitted,
 };
 pub use connection::{
-    AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, NetworkTarget, Password, Route,
-    Target, TargetKind, TlsMode,
+    AccessMode, ConnectionConfig, ConnectionPurpose, FileTarget, LoginMethod, NetworkTarget,
+    Password, Route, Target, TargetKind, TlsMode,
 };
 pub use copy_out::{CopyFormat, CopyLayout, CopyOptions, decode_copy_line};
 pub use database::{DatabaseInfo, DatabaseWatch, OtherDatabases};

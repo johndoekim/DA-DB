@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnKind, CommitMode, Connection, ConnectionConfig,
     ConnectionPurpose, CopyBlock, CopyColumns, CopyField, CopyFit, Driver, EditTransaction,
-    EmptyFields, Execution, IdentityValues, ImportBatch, ImportPlan, ImportWriter, NetworkTarget,
-    Password, ResultRows, Route, RowError, RowProblem, SqlDialect, Target, TargetColumn,
-    TargetValue, TlsMode, copy_select,
+    EmptyFields, Execution, IdentityValues, ImportBatch, ImportPlan, ImportWriter, LoginMethod,
+    NetworkTarget, Password, ResultRows, Route, RowError, RowProblem, SqlDialect, Target,
+    TargetColumn, TargetValue, TlsMode, copy_select,
 };
 use dadb_driver_postgres::PostgresDriver;
 use import::read::read;
@@ -62,6 +62,7 @@ async fn postgres() -> (ContainerAsync<Postgres>, Place) {
             host: host.to_string(),
             port,
             user: "postgres".into(),
+            login: LoginMethod::Password,
             password: Password::new("postgres"),
             database: "postgres".into(),
             tls: TlsMode::Prefer,

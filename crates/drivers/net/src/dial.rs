@@ -147,7 +147,8 @@ mod tests {
     use std::time::Duration;
 
     use dadb_core::{
-        ConnectError, NetworkTarget, Password, Route, SshFailure, TlsMode, Tunnel, TunnelStream,
+        ConnectError, LoginMethod, NetworkTarget, Password, Route, SshFailure, TlsMode, Tunnel,
+        TunnelStream,
     };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
@@ -217,6 +218,7 @@ mod tests {
             host: host.into(),
             port,
             user: "u".into(),
+            login: LoginMethod::Password,
             password: Password::new("s3cr3t-pw"),
             database: String::new(),
             tls: TlsMode::Disable,

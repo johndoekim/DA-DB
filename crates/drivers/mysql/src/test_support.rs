@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use dadb_core::{NetworkTarget, Password, Route, TlsMode};
+use dadb_core::{LoginMethod, NetworkTarget, Password, Route, TlsMode};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair,
@@ -63,6 +63,7 @@ impl Running {
             host: "localhost".into(),
             port: self.port().await,
             user: user.into(),
+            login: LoginMethod::Password,
             password: Password::new(password),
             database: DATABASE.into(),
             tls: TlsMode::Disable,

@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dadb_core::{
-    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, NetworkDefaults,
-    QueryError, SqlDialect, Target, TargetForm, Value, tr,
+    AccessMode, BackupTools, ConnectError, Connection, ConnectionConfig, Driver, LoginMethod,
+    NetworkDefaults, QueryError, SqlDialect, Target, TargetForm, Value, tr,
 };
 
 pub use cancel::CANCEL_TIMEOUT;
@@ -80,6 +80,7 @@ impl Driver for MySqlDriver {
             port: 3306,
             user: "root",
             database: "",
+            logins: LoginMethod::PASSWORD_ONLY,
         })
     }
 
@@ -103,6 +104,7 @@ impl Driver for MySqlDriver {
         let Target::Network(target) = &config.target else {
             return Err(ConnectError::UnsupportedTarget);
         };
+        target.login.require_password()?;
         let connected = async {
             let (established, route) =
                 establish_as(target, config.purpose.application_name()).await?;

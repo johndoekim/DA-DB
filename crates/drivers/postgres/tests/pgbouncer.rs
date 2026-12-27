@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use common::{CHUNK, CHUNK_ROWS, POSTGRES_TAG, all_rows, command, connect, first_chunk, observer};
 use dadb_core::{
     AccessMode, Connection, ConnectionConfig, ConnectionPurpose, Ddl, DdlTarget, Driver as _,
-    Execution, GroupParent, NetworkTarget, ObjectGroup, ObjectScope, Password, QueryError,
-    RelationKind, Route, Target, TlsMode, Value,
+    Execution, GroupParent, LoginMethod, NetworkTarget, ObjectGroup, ObjectScope, Password,
+    QueryError, RelationKind, Route, Target, TlsMode, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
 use testcontainers_modules::postgres::Postgres;
@@ -86,6 +86,7 @@ async fn start_pooled(max_prepared_statements: Option<u32>) -> Pooled {
             host,
             port,
             user: "postgres".into(),
+            login: LoginMethod::Password,
             password: Password::new("postgres"),
             database: "postgres".into(),
             tls: TlsMode::Prefer,

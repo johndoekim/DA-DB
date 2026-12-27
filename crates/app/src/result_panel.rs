@@ -4924,7 +4924,8 @@ mod tests {
         use std::time::Duration;
 
         use dadb_core::{
-            AccessMode, ConnectionConfig, NetworkTarget, Password, Route, Target, TlsMode,
+            AccessMode, ConnectionConfig, LoginMethod, NetworkTarget, Password, Route, Target,
+            TlsMode,
         };
 
         use crate::fake_driver::FakeDriver;
@@ -4939,6 +4940,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("pw"),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use common::NetConfig as _;
 use common::{CHUNK, MYSQL_LATEST, Running, Server, all_rows, connect, numbers_sql, start};
 use dadb_core::{
-    AccessMode, ConnectError, ConnectionConfig, Driver as _, Execution, NetworkTarget, Password,
-    QueryError, Route, SshFailure, Target, TlsMode, Transport, Tunnel, TunnelStream,
+    AccessMode, ConnectError, ConnectionConfig, Driver as _, Execution, LoginMethod, NetworkTarget,
+    Password, QueryError, Route, SshFailure, Target, TlsMode, Transport, Tunnel, TunnelStream,
 };
 use dadb_driver_mysql::MySqlDriver;
 use ssh_server::{SshServer, password_auth};
@@ -49,6 +49,7 @@ async fn silent_target_is_reported_as_unreachable_from_ssh_server() {
             host: DB_HOST.into(),
             port: 3306,
             user: "u".into(),
+            login: LoginMethod::Password,
             password: Password::new("pw"),
             database: String::new(),
             tls: TlsMode::Disable,

@@ -2277,8 +2277,8 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ChunkLimit, CommandOutcome, CommitMode, ConnectError, ConnectionConfig,
-        NetworkTarget, Password, QueryError, ResultChunk, Route, SqlDialect, SshAuth, SshConfig,
-        SshFailure, Target, TlsMode, TransactionStatus, Transport,
+        LoginMethod, NetworkTarget, Password, QueryError, ResultChunk, Route, SqlDialect, SshAuth,
+        SshConfig, SshFailure, Target, TlsMode, TransactionStatus, Transport,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -2307,6 +2307,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new(password),
                 database: "postgres".into(),
                 tls: TlsMode::Prefer,

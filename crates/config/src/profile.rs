@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, CommitMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth,
-    SshConfig, Target, TargetKind, TlsMode, tr, tr_format,
+    AccessMode, CommitMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password,
+    Route, SshAuth, SshConfig, Target, TargetKind, TlsMode, tr, tr_format,
 };
 use serde::{Deserialize, Serialize};
 
@@ -372,6 +372,7 @@ impl ConnectionProfile {
                 host: network.host.clone(),
                 port: network.port,
                 user: network.user.clone(),
+                login: LoginMethod::Password,
                 password: password.unwrap_or_else(|| Password::new("")),
                 database: network.database.clone(),
                 tls: network.tls.clone(),
@@ -805,8 +806,8 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use dadb_core::{
-        AccessMode, ConnectionConfig, FileTarget, NetworkTarget, Password, Route, SshAuth, Target,
-        TargetKind, TlsMode,
+        AccessMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password, Route,
+        SshAuth, Target, TargetKind, TlsMode,
     };
 
     use super::{
@@ -1424,6 +1425,7 @@ mod tests {
                 host: "localhost".into(),
                 port: 5432,
                 user: "postgres".into(),
+                login: LoginMethod::Password,
                 password: Password::new("s3cr3t"),
                 database: "postgres".into(),
                 tls: TlsMode::Disable,

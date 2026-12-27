@@ -24,7 +24,7 @@ dadb-driver-sqlserver = { path = "../sqlserver", optional = true }
 
 [dev-dependencies]
 # DB 간 복사 시험(tests/copy.rs)이 네 DB를 함께 띄운다.
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
 testcontainers-modules = { workspace = true, features = ["mysql", "mariadb"] }
 rusqlite.workspace = true
 tempfile.workspace = true

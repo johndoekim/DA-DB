@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use dadb_core::{NetworkDefaults, TargetForm};
+use dadb_core::{LoginMethod, NetworkDefaults, TargetForm};
 use tempfile::TempDir;
 
 use super::*;
@@ -226,6 +226,7 @@ fn real_workspace() {
                 port: 5432,
                 user: "",
                 database: "",
+                logins: LoginMethod::PASSWORD_ONLY,
             }),
         ),
         (
@@ -234,6 +235,7 @@ fn real_workspace() {
                 port: 3306,
                 user: "",
                 database: "",
+                logins: LoginMethod::PASSWORD_ONLY,
             }),
         ),
         ("sqlite", TargetForm::File),

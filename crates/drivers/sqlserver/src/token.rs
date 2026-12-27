@@ -15,6 +15,7 @@ const LOGIN_ACK: u8 = 0xAD;
 const FEATURE_ACK: u8 = 0xAE;
 const ROW: u8 = 0xD1;
 const NULLS_ROW: u8 = 0xD2;
+const SSPI: u8 = 0xED;
 const ENV_CHANGE: u8 = 0xE3;
 const RETURN_STATUS: u8 = 0x79;
 const DONE: u8 = 0xFD;
@@ -38,6 +39,8 @@ pub(crate) enum Token {
     Info(ServerMessage),
     EnvChange(EnvChange),
     LoginAck,
+    /// Windows 로그인에서 서버가 답한 토큰(#181).
+    Sspi(Vec<u8>),
     /// 쓰지 않는 토큰.
     Skipped,
 }
@@ -111,6 +114,10 @@ pub(crate) fn token(cursor: &mut Cursor<'_>) -> Result<Token, ReadError> {
         LOGIN_ACK => {
             skip(cursor)?;
             Token::LoginAck
+        }
+        SSPI => {
+            let len = usize::from(cursor.u16()?);
+            Token::Sspi(cursor.take(len)?.to_vec())
         }
         FEATURE_ACK => {
             while cursor.u8()? != 0xFF {
