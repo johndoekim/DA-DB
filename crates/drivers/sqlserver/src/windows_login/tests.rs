@@ -1,5 +1,5 @@
-//! Windows 로그인을 가짜 SQL Server와 끝까지 주고받는다. 서버 쪽의 토큰 확인은 이 PC의 Windows가 한다. IP 주소로 붙어 도메인
-//! 컨트롤러에 묻지 않는다.
+//! Windows 로그인을 가짜 SQL Server와 끝까지 주고받는다. 서버 쪽의 토큰 확인은 이 PC의 Windows가 한다. IP 주소로 붙으면
+//! Windows가 토큰을 감싸지 않아 실제 서버와 순서가 달라지므로 이름으로 붙는다.
 
 use dadb_core::{
     AuthFailure, ConnectError, LoginMethod, NetworkTarget, Password, Route, TlsMode, Transport,
@@ -24,6 +24,8 @@ enum Reply {
     Garbage,
     /// 토큰을 보지 않고 거절한다.
     Refuse,
+    /// 토큰은 맞지만 그 계정의 로그인이 없어 거절한다.
+    RefuseLate,
 }
 
 /// 가짜 서버가 본 것.
@@ -32,6 +34,8 @@ struct Seen {
     account: Option<String>,
     /// 로그인 메시지 뒤에 온 토큰 메시지의 수.
     answers: usize,
+    /// 답을 바라지 않는 마지막 토큰을 보냈는지.
+    last_token: bool,
 }
 
 /// 클라이언트의 메시지 하나: 종류와 내용. 클라이언트가 끊었으면 `None`이다.
@@ -115,6 +119,7 @@ async fn serve(listener: TcpListener, reply: Reply) -> Seen {
     let mut seen = Seen {
         account: None,
         answers: 0,
+        last_token: false,
         login,
     };
     match reply {
@@ -127,16 +132,25 @@ async fn serve(listener: TcpListener, reply: Reply) -> Seen {
             assert!(message(&mut client).await.is_none());
             return seen;
         }
-        Reply::Check => {}
+        Reply::Check | Reply::RefuseLate => {}
     }
     let mut acceptor = Acceptor::new();
     let mut token = part(&seen.login, 78, 1).to_vec();
     loop {
         match acceptor.answer(token) {
             Answer::Continue(answer) => respond(&mut client, &sspi(&answer)).await,
-            Answer::Accepted(account) => {
+            Answer::Accepted { account, last } => {
                 seen.account = Some(account);
-                respond(&mut client, &accepted()).await;
+                // 실제 서버처럼 마지막 토큰과 로그인의 결과를 따로 보낸다.
+                seen.last_token = !last.is_empty();
+                if seen.last_token {
+                    respond(&mut client, &sspi(&last)).await;
+                }
+                let end = match reply {
+                    Reply::RefuseLate => refused("Login failed."),
+                    _ => accepted(),
+                };
+                respond(&mut client, &end).await;
                 return seen;
             }
             Answer::Refused => {
@@ -154,7 +168,7 @@ async fn serve(listener: TcpListener, reply: Reply) -> Seen {
 async fn log_in_to(reply: Reply) -> (Result<Transport, ConnectError>, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = NetworkTarget {
-        host: "127.0.0.1".into(),
+        host: "localhost".into(),
         port: listener.local_addr().unwrap().port(),
         login: LoginMethod::WindowsAccount,
         user: "쓰지 않는 이름".into(),
@@ -180,20 +194,26 @@ async fn current_account_logs_in() {
         this_account().to_lowercase()
     );
     assert_ne!(seen.answers, 0);
+    assert!(
+        seen.last_token,
+        "마지막 토큰 뒤에 결과가 오는 길을 지나야 한다"
+    );
     assert_eq!(part(&seen.login, 40, 2), b"");
     assert_eq!(part(&seen.login, 44, 2), b"");
 }
 
-/// 서버가 계정을 받지 않으면 서버의 글이 보인다.
+/// 서버가 계정을 받지 않으면 서버의 글이 보인다. 토큰을 다 주고받은 뒤에 거절해도 같다.
 #[tokio::test]
 async fn refusal_shows_the_server_message() {
-    let (result, _) = log_in_to(Reply::Refuse).await;
+    for reply in [Reply::Refuse, Reply::RefuseLate] {
+        let (result, _) = log_in_to(reply).await;
 
-    match result {
-        Err(ConnectError::Rejected(error)) => {
-            assert!(error.to_string().contains("Login failed."), "{error}");
+        match result {
+            Err(ConnectError::Rejected(error)) => {
+                assert!(error.to_string().contains("Login failed."), "{error}");
+            }
+            other => panic!("서버가 거절해야 한다: {other:?}"),
         }
-        other => panic!("서버가 거절해야 한다: {other:?}"),
     }
 }
 

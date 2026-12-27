@@ -1902,13 +1902,13 @@ SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다
 - **통신은 드라이버가 직접 한다.** TDS 7.4를 tokio로 쓴다. 있는 크레이트(`tiberius-ng`, `tiberius`, `mssql-tds`)로는 배치 실행, 행 수, 트랜잭션 상태, 결과 여럿, SSH 터널, 인증서 실패의 갈래 가운데 하나 이상을 지킬 수 없다(수행계획서 3.1절). 새 외부 의존성은 없다.
 - **연결 순서**: TCP나 SSH 터널(`dial`) → PRELOGIN → TLS(PRELOGIN 패킷 안에서 맺는다) → 로그인 → 읽기 전용 확인 → 커밋 방식. 전체 10초다. 서버에는 앱 이름(`DA-DB`, 트리는 `DA-DB tree`)만 알리고 PC 이름은 보내지 않는다.
   - TDS 8.0(`Encrypt=Strict`), Microsoft Entra ID 로그인, 다른 서버로의 안내(`ROUTING`)는 지원하지 않는다.
-  - **Windows 계정**(#181): 지금 Windows에 로그인한 계정으로 로그인한다. Windows의 SSPI(`Negotiate`)가 만든 토큰을 로그인 메시지에 넣고, 서버의 답을 다시 SSPI에 넘겨 끝날 때까지 주고받는다(`windows_login.rs`). SSPI를 부르는 `unsafe`는 `sspi.rs`에만 둔다. SSPI는 도메인 컨트롤러를 기다릴 수 있어 `spawn_blocking`으로 부른다. SPN은 `MSSQLSvc/{전체 이름}:{포트}`이고, 도메인에서는 Kerberos, 아니면 NTLM을 Windows가 고른다. 내 자격을 서버가 다른 서버에 쓰게 하는 위임은 청하지 않는다. 토큰은 쓴 뒤 지운다(`Zeroizing`). 로그인 방법은 `NetworkTarget::login`(`LoginMethod`)이고, 드라이버가 받는 방법은 `NetworkDefaults::logins`가 알린다. Windows가 아닌 곳에서는 SQL 로그인만 알린다. 받지 않는 방법이면 서버에 닿기 전에 거절한다.
+  - **Windows 계정**(#181): 지금 Windows에 로그인한 계정으로 로그인한다. Windows의 SSPI(`Negotiate`)가 만든 토큰을 로그인 메시지에 넣고, 서버의 답을 다시 SSPI에 넘겨 끝날 때까지 주고받는다(`windows_login.rs`). SSPI를 부르는 `unsafe`는 `sspi.rs`에만 둔다. SSPI는 도메인 컨트롤러를 기다릴 수 있어 `spawn_blocking`으로 부른다. SPN은 `MSSQLSvc/{전체 이름}:{포트}`이고, 도메인에서는 Kerberos, 아니면 NTLM을 Windows가 고른다. 내 자격을 서버가 다른 서버에 쓰게 하는 위임은 청하지 않는다. 토큰은 쓴 뒤 지운다(`Zeroizing`). 서버의 마지막 토큰에는 답하지 않고, 로그인의 결과는 그다음 메시지로 온다. 토큰이 길어 로그인 메시지의 패킷이 여럿이면 하나씩 보낸다. 서버는 로그인하는 동안 TLS 기록 하나에 패킷이 둘 들어 있으면 연결을 끊는다. 로그인 방법은 `NetworkTarget::login`(`LoginMethod`)이고, 드라이버가 받는 방법은 `NetworkDefaults::logins`가 알린다. Windows가 아닌 곳에서는 SQL 로그인만 알린다. 받지 않는 방법이면 서버에 닿기 전에 거절한다.
   - **명명된 인스턴스**(#181): 호스트가 `서버\이름`이면 그 서버의 SQL Server Browser(UDP 1434)에 포트를 묻고 연결한다(`browser.rs`). 1초씩 세 번 묻는다. 터널로는 UDP를 보낼 수 없어 묻지 않고, 포트를 입력하라고 알린다. 받는지는 `NetworkDefaults::host`(`HostForm`)가 알린다.
 - **TLS**: 모드에서 만든 `rustls` 설정은 다른 드라이버와 같다(`dadb-driver-net`).
 
   | `TlsMode` | 뜻 |
   |---|---|
-  | `Disable` | **로그인의 첫 패킷만** 암호화하고 그 뒤는 평문이다. 비밀번호는 늘 첫 패킷에 들어간다. 긴 Windows 토큰은 나머지가 평문으로 가지만 비밀번호가 아니다. TDS의 비밀번호는 되돌릴 수 있는 뒤섞기라 평문이나 다름없어서다(Microsoft 클라이언트도 그렇게 한다). 서버가 암호화를 강제하면 전부 암호화하고 `Transport::Tls`다 |
+  | `Disable` | **로그인의 첫 패킷만** 암호화하고 그 뒤는 평문이다. 비밀번호는 늘 첫 패킷에 들어간다. 긴 Windows 토큰은 나머지가 평문으로 가지만 비밀번호가 아니다(실제 서버는 나머지까지 암호화하면 연결을 끊는다). TDS의 비밀번호는 되돌릴 수 있는 뒤섞기라 평문이나 다름없어서다(Microsoft 클라이언트도 그렇게 한다). 서버가 암호화를 강제하면 전부 암호화하고 `Transport::Tls`다 |
   | `Prefer` | 전부 암호화. 서버가 TLS를 모르면 평문 |
   | `Require`, `VerifyCa`, `VerifyFull` | 전부 암호화. 서버가 TLS를 모르면 실패 |
 

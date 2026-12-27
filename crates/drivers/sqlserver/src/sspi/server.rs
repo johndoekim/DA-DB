@@ -22,8 +22,11 @@ pub(crate) struct Acceptor {
 pub(crate) enum Answer {
     /// 이 토큰을 보내고 다음 토큰을 기다린다.
     Continue(Vec<u8>),
-    /// 이 계정이 맞다.
-    Accepted(String),
+    /// 이 계정이 맞다. `last`는 비었거나, 클라이언트가 답하지 않는 마지막 토큰이다.
+    Accepted {
+        account: String,
+        last: Vec<u8>,
+    },
     Refused,
 }
 
@@ -109,7 +112,10 @@ impl Acceptor {
             let _ = FreeContextBuffer(names.sUserName.cast());
             name
         };
-        Answer::Accepted(name.expect("이름은 UTF-16이다"))
+        Answer::Accepted {
+            account: name.expect("이름은 UTF-16이다"),
+            last: token.to_vec(),
+        }
     }
 }
 

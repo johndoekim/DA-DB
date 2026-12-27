@@ -77,8 +77,12 @@ pub(crate) async fn establish(
     })
 }
 
-async fn write(io: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<(), ConnectError> {
-    io.write_all(bytes).await.map_err(unreachable)?;
+/// 로그인하는 동안의 패킷들을 하나씩 보낸다. 이때 서버는 TLS 기록 하나에 패킷이 둘 들어 있으면 연결을 끊는다. 긴 Windows 토큰은
+/// 패킷이 여럿이다.
+async fn write(io: &mut (impl AsyncWrite + Unpin), packets: &[u8]) -> Result<(), ConnectError> {
+    for packet in packets.chunks(usize::from(LOGIN_PACKET_SIZE)) {
+        io.write_all(packet).await.map_err(unreachable)?;
+    }
     io.flush().await.map_err(unreachable)
 }
 
@@ -185,12 +189,12 @@ async fn log_in(
                         break;
                     };
                     let (login, token) = login.answer(server).await?;
-                    if token.is_empty() {
-                        break;
+                    // 서버의 마지막 토큰이면 답할 것이 없다. 로그인의 결과는 그다음 메시지로 온다.
+                    if !token.is_empty() {
+                        let mut packets = Zeroizing::new(Vec::new());
+                        frame(Message::Sspi, &token, LOGIN_PACKET_SIZE, &mut packets);
+                        write(writer, &packets).await?;
                     }
-                    let mut packets = Zeroizing::new(Vec::new());
-                    frame(Message::Sspi, &token, LOGIN_PACKET_SIZE, &mut packets);
-                    write(writer, &packets).await?;
                     windows = Some(login);
                     reader.next_message();
                 }
@@ -225,8 +229,57 @@ async fn log_in(
 
 #[cfg(test)]
 mod tests {
-    use super::{Reader, log_in};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::AsyncWrite;
+
+    use super::{LOGIN_PACKET_SIZE, Message, Reader, frame, log_in, write};
     use crate::cursor::push_utf16;
+
+    /// 받은 쓰기를 하나씩 적는다. TLS에서는 쓰기 하나가 기록 하나다.
+    struct Writes(Vec<Vec<u8>>);
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(bytes.to_vec());
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn login_packets_are_written_one_by_one() {
+        let mut packets = Vec::new();
+        frame(
+            Message::Login7,
+            &[7; 10_000],
+            LOGIN_PACKET_SIZE,
+            &mut packets,
+        );
+        let mut io = Writes(Vec::new());
+
+        write(&mut io, &packets).await.unwrap();
+
+        assert_eq!(io.0.len(), 3);
+        for packet in &io.0 {
+            let len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            assert_eq!(len, packet.len());
+        }
+        assert_eq!(io.0.concat(), packets);
+    }
 
     /// 로그인을 받아들이며 패킷 크기를 `size`로 정하는 응답.
     fn login_response(size: &str) -> Vec<u8> {
