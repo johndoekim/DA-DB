@@ -15,11 +15,11 @@ use std::time::Duration;
 use dadb_core::{
     Activity, ChunkLimit, ColumnInfo, ColumnMeta, Connection, ConstraintKind, DatabaseInfo, Ddl,
     DdlTarget, EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation,
-    NameQuery, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases,
-    QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap, SchemaOutline,
-    SessionKey, SessionStop, SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome,
-    TableDesign, Tunnel, Value, ValueSearch, columns_probe_sql, edit_relation, edit_target,
-    linked_relation, relation_links, row_keys, tr,
+    MaintenanceTool, NameQuery, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope,
+    OtherDatabases, QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap,
+    SchemaOutline, SessionKey, SessionStop, SessionTools, SqlDialect, StatusGraph, StatusSample,
+    StopOutcome, TableDesign, Tunnel, Value, ValueSearch, columns_probe_sql, edit_relation,
+    edit_target, linked_relation, relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -246,6 +246,8 @@ pub struct CatalogSession {
     session_tools: SessionTools,
     /// 서버 상태로 그릴 그래프. 묶음과 함께 읽었다. 없으면 비어 있다.
     status_graphs: Arc<[StatusGraph]>,
+    /// 이 서버에서 되는 유지보수 작업. 묶음과 함께 읽었다.
+    maintenance: Vec<MaintenanceTool>,
     /// 명령 채널을 열어 두는 유일한 송신자. [`CatalogHandle`]은 약한 송신자만 든다.
     _commands: UnboundedSender<Command>,
 }
@@ -273,6 +275,11 @@ impl CatalogSession {
     /// 서버 상태로 그릴 그래프(#176).
     pub fn status_graphs(&self) -> &Arc<[StatusGraph]> {
         &self.status_graphs
+    }
+
+    /// 이 서버에서 되는 유지보수 작업(#177).
+    pub fn maintenance(&self) -> &[MaintenanceTool] {
+        &self.maintenance
     }
 }
 
@@ -320,6 +327,7 @@ pub(crate) fn start(
     let other_databases = connection.other_databases();
     let session_tools = connection.session_tools();
     let status_graphs = connection.status_graphs().into();
+    let maintenance = connection.maintenance();
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -340,6 +348,7 @@ pub(crate) fn start(
         other_databases,
         session_tools,
         status_graphs,
+        maintenance,
         _commands: commands,
     };
     (session, events)

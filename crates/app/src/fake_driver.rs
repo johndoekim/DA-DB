@@ -78,13 +78,13 @@ use dadb_core::{
     ColumnInfo, ColumnKey, ColumnKind, ColumnMeta, CommandOutcome, CommitMode, ConnectError,
     Connection, ConnectionConfig, ConstraintKind, CreateFileError, DatabaseInfo, DatabaseWatch,
     Date, Ddl, DdlTarget, Driver, Execution, FoundKind, FoundName, GroupLevel, GroupParent,
-    MessageLog, NameQuery, NameScope, NetworkDefaults, Nullability, ObjectDetail, ObjectGroup,
-    ObjectInfo, ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
-    RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
-    SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop, SessionTools,
-    SqlDialect, SshFailure, StatusGraph, StatusSample, StopOutcome, TableLink, TableShape, Target,
-    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
-    Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
+    MaintenanceTool, MessageLog, NameQuery, NameScope, NetworkDefaults, Nullability, ObjectDetail,
+    ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError,
+    ReferencingKey, RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route,
+    SchemaInfo, SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop,
+    SessionTools, SqlDialect, SshFailure, StatusGraph, StatusSample, StopOutcome, TableLink,
+    TableShape, Target, TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus,
+    TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
 };
 use tokio::sync::Notify;
 
@@ -122,6 +122,8 @@ pub struct FakeCatalog {
     pub status_graphs: Vec<StatusGraph>,
     /// 앞에서부터 꺼내 줄 표본. 마지막 것은 남아 되풀이한다.
     pub status_samples: VecDeque<StatusSample>,
+    /// 유지보수 작업(#177). 비어 있으면 메뉴가 없다.
+    pub maintenance: Vec<MaintenanceTool>,
     /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
     pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
@@ -154,6 +156,7 @@ impl FakeCatalog {
             stop_outcome: StopOutcome::Sent,
             status_graphs: Vec::new(),
             status_samples: VecDeque::new(),
+            maintenance: Vec::new(),
         }
     }
 
@@ -1241,6 +1244,10 @@ impl Connection for FakeConnection {
     async fn activity(&mut self) -> Result<Activity, QueryError> {
         self.catalog_call("activity".to_owned()).await?;
         Ok(self.catalog().activity.clone())
+    }
+
+    fn maintenance(&self) -> Vec<MaintenanceTool> {
+        self.catalog().maintenance.clone()
     }
 
     fn status_graphs(&self) -> Vec<StatusGraph> {

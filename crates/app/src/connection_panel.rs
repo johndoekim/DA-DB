@@ -12,10 +12,11 @@ use dadb_config::{
     MoveTarget, ProfileTarget, TargetState,
 };
 use dadb_core::{
-    AccessMode, AuthFailure, BackupScope, BackupUnit, CommitMode, ConnectError, ObjectDetail,
-    ObjectInfo, RelationKind, SessionTools, SqlDialect, StatementKind, Text, TlsFailure, TlsMode,
-    TransactionStatus, Transport, can_drop, display_label, plural, preview_select, qualified_name,
-    quote_identifier, scoped_name, table_select, tr, tr_format,
+    AccessMode, AuthFailure, BackupScope, BackupUnit, CommitMode, ConnectError, MaintenanceTarget,
+    ObjectDetail, ObjectGroup, ObjectInfo, RelationKind, RelationTarget, SessionTools, SqlDialect,
+    StatementKind, Text, TlsFailure, TlsMode, TransactionStatus, Transport, can_drop,
+    display_label, plural, preview_select, qualified_name, quote_identifier, scoped_name,
+    table_select, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -49,6 +50,7 @@ use crate::folder_dialog::{
 };
 use crate::language::width_by_language;
 use crate::live::{DatabaseKey, LiveKey};
+use crate::maintenance_dialog::MaintenanceRequest;
 use crate::object_dialog::{AlterTarget, ObjectRequest, ObjectWork};
 use crate::object_panel::{InspectRequest, ObjectTab, relation_title};
 use crate::panel_rows::{
@@ -56,6 +58,7 @@ use crate::panel_rows::{
     Spot, TreeKey, changed_span, column_detail_text, group_item_text, group_text, navigate,
     navigate_found, object_detail_text, panel_rows, relation_kind_text, search_rows,
 };
+use crate::query_state::COPY_TO_LABEL;
 use crate::server_search::data::DataStart;
 use crate::single_line::single_line_input;
 use crate::table_dialog::DesignRequest;
@@ -116,6 +119,7 @@ const MENU_COPY_NAME: Text = Text::new("이름 복사", "Copy name");
 const MENU_INSERT_NAME: Text = Text::new("이름 넣기", "Insert name");
 /// 문장을 고르는 하위 메뉴(#164).
 const MENU_INSERT_SQL: Text = Text::new("SQL 넣기", "Insert SQL");
+pub const MENU_MAINTENANCE: Text = Text::new("유지보수", "Maintenance");
 /// 테이블에 CSV 파일을 가져온다(#169).
 const MENU_IMPORT_CSV: Text = Text::new("CSV 가져오기…", "Import CSV…");
 /// DB의 도구로 백업하고 복원한다(#171).
@@ -248,6 +252,8 @@ pub enum PanelEvent {
     Backup(BackupRequest),
     /// 객체의 이름을 바꾸거나 지운다(#172).
     AlterObject(ObjectRequest),
+    /// 유지보수 작업의 확인 창을 연다(#177).
+    Maintain(MaintenanceRequest),
     /// 테이블을 만들거나 구조를 바꾼다(#172).
     DesignTable(DesignRequest),
     /// 스키마나 테이블의 ER 다이어그램을 연다(#173).
@@ -2253,6 +2259,37 @@ impl ConnectionPanel {
         .collect()
     }
 
+    /// 스키마, 관계, 인덱스, 트리거 행의 유지보수 작업(#177): 메뉴 글과 요청. 그 서버에서 되는 일만 있다.
+    fn maintenance_items(
+        &self,
+        live: LiveKey,
+        id: NodeId,
+        cx: &App,
+    ) -> Vec<(String, Result<PanelEvent, ReadOnly>)> {
+        let Some(model) = self.model(live).map(|model| model.read(cx)) else {
+            return Vec::new();
+        };
+        let Some((target, title)) = maintenance_target(model.tree(), id) else {
+            return Vec::new();
+        };
+        let tools = model.maintenance().iter();
+        tools
+            .filter(|tool| tool.applies(&target))
+            .map(|&tool| {
+                let request = MaintenanceRequest {
+                    live,
+                    tool,
+                    target: target.clone(),
+                    title: title.clone(),
+                };
+                (
+                    format!("{}…", tool.label.get()),
+                    self.unless_read_only(live, PanelEvent::Maintain(request)),
+                )
+            })
+            .collect()
+    }
+
     /// 읽기 전용 연결에서는 할 수 없는 일.
     fn unless_read_only(&self, live: LiveKey, event: PanelEvent) -> Result<PanelEvent, ReadOnly> {
         if self.is_read_only(live) {
@@ -2959,11 +2996,49 @@ fn toggle_space() -> AnyElement {
     div().w(TOGGLE_WIDTH).flex_none().into_any_element()
 }
 
+/// 유지보수할 객체와 창에 보일 이름(#177). 폴더, 열, 제약, 함수처럼 할 일이 없는 행이면 `None`이다.
+fn maintenance_target(tree: &CatalogTree, id: NodeId) -> Option<(MaintenanceTarget, String)> {
+    let node = tree.node(id);
+    if node.kind == NodeKind::Schema {
+        let target = MaintenanceTarget::Schema(Arc::from(&*node.name));
+        return Some((target, node.name.to_string()));
+    }
+    match tree.inspect_target(id)?.0 {
+        InspectTarget::Relation { schema, name, kind } => {
+            let title = relation_title(kind, &schema, &name);
+            let relation = RelationTarget { schema, name, kind };
+            Some((MaintenanceTarget::Relation(relation), title))
+        }
+        InspectTarget::Object {
+            schema,
+            relation: Some(table),
+            group,
+            name,
+            ..
+        } => {
+            let title = format!("{} {name} · {schema}.{table}", group_item_text(group));
+            let relation = RelationTarget {
+                kind: tree.relation_kind_above(id)?,
+                schema,
+                name: table,
+            };
+            let target = match group {
+                ObjectGroup::Indexes => MaintenanceTarget::Index { relation, name },
+                ObjectGroup::Triggers => MaintenanceTarget::Trigger { relation, name },
+                _ => return None,
+            };
+            Some((target, title))
+        }
+        InspectTarget::Object { relation: None, .. } => None,
+    }
+}
+
 /// 읽기 전용 연결이라 할 수 없다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadOnly;
 
 /// 트리 노드의 오른쪽 클릭 메뉴. 관계: 데이터 보기, 이름 복사, 이름 넣기, SQL 넣기(하위 메뉴), CSV 가져오기(테이블), 정보
-/// 보기, DDL 보기, 데이터 찾기, 다이어그램 보기(테이블, #173), 구조 바꾸기(테이블), 이름 바꾸기와 삭제(#172), 새로고침. 다른
+/// 보기, DDL 보기, 데이터 찾기, 다이어그램 보기(테이블, #173), 유지보수(하위 메뉴, #177), 구조 바꾸기(테이블), 이름 바꾸기와 삭제(#172), 새로고침. 다른
 /// DB: 연결, 열려 있으면 끊기, 이름 복사. 스키마: 이름 복사, 데이터 찾기, 다이어그램 보기, 테이블 만들기, 새로고침. 폴더:
 /// 새로고침. 열: 이름 복사. 객체: 이름 복사(이름이 없는 객체는 꺼 둔다), DDL 보기, 삭제. 메뉴를 열면 그 행을 고른다. 데이터
 /// 보기만 `SELECT`를 실행하고(#154), 나머지는 글을 넣거나 복사하거나 보이기만 한다.
@@ -3060,12 +3135,11 @@ fn node_menu(
     }
     let csv = csv.map(|csv| (MENU_IMPORT_CSV, csv.map(PanelEvent::ImportCsv)));
     menu = with_items(divided(menu), panel, csv);
-    if let Some(copy) = copy {
-        let item = PopupMenuItem::new(crate::query_state::COPY_TO_LABEL.get());
-        menu = menu.item(item.on_click(emit(PanelEvent::CopyTo(copy))));
-    }
+    let copy = copy.map(|copy| (COPY_TO_LABEL, Ok(PanelEvent::CopyTo(copy))));
+    menu = with_items(menu, panel, copy);
     menu = with_backup_items(menu, panel, backup);
-    menu = with_items(divided(menu), panel, design.into_iter().chain(object));
+    menu = with_maintenance(divided(menu), panel, (live, id), window, cx);
+    menu = with_items(menu, panel, design.into_iter().chain(object));
     if fold == Fold::Expandable {
         let panel = panel.clone();
         menu = divided(menu).item(PopupMenuItem::new(MENU_REFRESH.get()).on_click(
@@ -3197,6 +3271,37 @@ fn with_statements(
             menu.item(PopupMenuItem::new(*name).on_click(move |_, _, cx| {
                 panel.update(cx, |_, cx| cx.emit(insert.clone())).ok();
             }))
+        })
+    })
+}
+
+/// 유지보수 작업(#177)을 고르는 하위 메뉴. 할 일이 없으면 넣지 않는다.
+fn with_maintenance(
+    menu: PopupMenu,
+    panel: &WeakEntity<ConnectionPanel>,
+    (live, id): (LiveKey, NodeId),
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let items = panel.upgrade().map_or_else(Vec::new, |entity| {
+        entity.read(cx).maintenance_items(live, id, cx)
+    });
+    if items.is_empty() {
+        return menu;
+    }
+    let panel = panel.clone();
+    menu.submenu(MENU_MAINTENANCE.get(), window, cx, move |menu, _, _| {
+        items.iter().fold(menu, |menu, (label, event)| {
+            let item = PopupMenuItem::new(label.clone());
+            menu.item(match event {
+                Ok(event) => {
+                    let (panel, event) = (panel.clone(), event.clone());
+                    item.on_click(move |_, _, cx| {
+                        panel.update(cx, |_, cx| cx.emit(event.clone())).ok();
+                    })
+                }
+                Err(ReadOnly) => item.disabled(true),
+            })
         })
     })
 }

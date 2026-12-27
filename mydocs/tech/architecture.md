@@ -82,6 +82,7 @@ pub trait Connection: Send {
     async fn stop_session(&mut self, key: &SessionKey, stop: SessionStop) -> Result<StopOutcome, QueryError>;
     fn status_graphs(&self) -> Vec<StatusGraph>;                                // 서버 상태로 그릴 것(#176). 기본은 없음
     async fn status_sample(&mut self) -> Result<StatusSample, QueryError>;      // 지금의 값
+    fn maintenance(&self) -> Vec<MaintenanceTool>;                              // 되는 유지보수 작업(#177). 기본은 없음
     async fn relation_details(&mut self, schema: &str, relation: &str) -> Result<Option<RelationDetails>, QueryError>;
     async fn column_origins(&mut self, columns: &[ColumnInfo]) -> Result<Vec<Option<OriginName>>, QueryError>;  // 결과 열 출처의 이름(#70). 기본 구현 있음
 }
@@ -912,6 +913,16 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **app `server_status_view`**: 탭이 열려 있는 동안 트리 연결로 읽는다. 세션과 락과 달리 다른 탭을 보는 동안에도 읽는다. 쿼리를 실행하고 돌아왔을 때 그사이가 비면 쓸모가 없다. 창을 최소화하면 쉬고, 쉰 앞뒤는 선으로 잇지 않는다. 표본은 최근 10분만 둔다.
 - **그래프 `chart`**: GPUI Kit의 꺾은선 차트는 선이 하나이고 가로축이 표본의 순서라, 같은 틀(`Plot`)로 선 여럿과 시간 축을 그린다. 선의 색은 `theme::chart_colors`다. 테마의 차트 색은 모두 파랑이라 쓰지 않는다.
 - **시험**: 드라이버의 `tests/server_status.rs`가 실제 서버에서 정해진 만큼 넣고 고치고 지운 뒤 값이 그만큼 느는지 본다. 읽는 변수나 조회를 바꿨으면 꼭 돌린다.
+
+## 유지보수
+
+트리의 스키마, 테이블, 구체화 뷰, 인덱스, 트리거 메뉴에 `유지보수`가 있다(#177). 검토한 안은 [Task #177 수행계획서](../plans/task_177.md) 3절에 있다.
+
+- **드라이버가 정한다**: `maintenance`가 작업(`MaintenanceTool`)의 이름, 설명, 고를 것, SQL을 만드는 함수를 준다. 함수가 `None`을 주는 대상에는 메뉴가 나오지 않는다. 작업을 더하거나 다른 DB에 더할 때 app을 고치지 않는다.
+- **core가 아닌 이유**: 이름 바꾸기와 삭제(#172)는 `SqlDialect`만으로 SQL을 만들지만, 유지보수는 서버의 버전에 따라 되는 일이 다르다.
+- **app `maintenance_dialog`**: 무슨 일이 일어나는지, 무엇이 막히는지, 실행할 SQL을 보인다. 단추를 눌러야 실행한다. 행을 지우는 작업(`MaintenanceEffect::DeletesRows`)은 위험 색이고, 되돌릴 수 없으면 알린다.
+- **실행**: 새 SQL 탭에서 한다. 취소, 결과 행(`CHECK TABLE`), 메시지(`VACUUM VERBOSE`), 실행 기록이 직접 실행할 때와 같다. 창에서 확인했으므로 위험한 SQL인지 다시 묻지 않는다. 트랜잭션이 열려 있으면 시작하지 않는다.
+- **시험**: 드라이버의 `tests/maintenance.rs`가 작업과 고를 것의 모든 조합을 실제 서버에서 실행한다(공통 본문은 `crates/core/tests/common/maintenance.rs`). 작업을 더하면 자동으로 들어간다.
 
 ## 도구 탭
 

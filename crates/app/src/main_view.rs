@@ -120,6 +120,7 @@ mod csv_import;
 mod definition;
 mod header;
 mod linked;
+mod maintenance;
 mod make_sql;
 mod parameters;
 mod plan;
@@ -776,6 +777,7 @@ impl MainView {
             PanelEvent::CopyTo(request) => self.copy_table(request, window, cx),
             PanelEvent::Backup(request) => self.ask_backup(request, window, cx),
             PanelEvent::AlterObject(request) => self.ask_object(request, window, cx),
+            PanelEvent::Maintain(request) => self.ask_maintenance(request, window, cx),
             PanelEvent::DesignTable(request) => self.ask_table(request, window, cx),
             PanelEvent::Diagram(request) => self.open_diagram(request, window, cx),
             PanelEvent::Compare(request) => self.open_compare(request, window, cx),
@@ -1152,25 +1154,27 @@ impl MainView {
     }
 
     /// DDL을 새 편집 탭에 연다. 그 객체의 연결이 열려 있으면 그 연결을 쓰고, 아니면 연결이 없다. 실행하지 않는다.
+    /// 저장해 둔 글을 아직 읽는 중이면 열지 않고 `None`이다.
     fn open_ddl_tab(
         &mut self,
         text: &str,
         live: LiveKey,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<TabKey> {
         if !self.files_ready(cx) {
-            return;
+            return None;
         }
         let connection = self
             .live(live)
             .filter(|live| live.is_open())
             .map(|live| live.key);
-        self.workspace.update(cx, |workspace, cx| {
-            workspace.new_tab_with_text(text, connection, window, cx);
+        let tab = self.workspace.update(cx, |workspace, cx| {
+            workspace.new_tab_with_text(text, connection, window, cx)
         });
         self.editor(cx)
             .update(cx, |editor, cx| editor.focus(window, cx));
+        Some(tab)
     }
 
     /// 관계의 데이터를 새 편집 탭에 열고 실행한다(#154). 쓰던 탭의 글과 결과는 그대로다. 실행은 에디터의 실행과 같은
@@ -5217,6 +5221,7 @@ mod tests {
     mod layout;
     mod linked;
     mod log_events;
+    mod maintenance;
     mod make_sql;
     mod messages;
     mod multi;

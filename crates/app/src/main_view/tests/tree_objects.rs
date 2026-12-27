@@ -95,7 +95,12 @@ fn with_folders(
 }
 
 /// 노드 `parent`의 `at`번째 자식.
-fn child_at(cx: &mut TestAppContext, view: &Entity<MainView>, parent: u32, at: usize) -> u32 {
+pub(super) fn child_at(
+    cx: &mut TestAppContext,
+    view: &Entity<MainView>,
+    parent: u32,
+    at: usize,
+) -> u32 {
     let model = catalog(cx, view).unwrap();
     cx.update(|cx| model.read(cx).tree().children(Parent::Node(NodeId(parent)))[at].0)
 }

@@ -408,6 +408,18 @@ impl CatalogTree {
         }
     }
 
+    /// 관계 아래의 노드(열, 묶음 폴더, 객체)가 딸린 관계의 종류. 관계 아래가 아니면 `None`이다.
+    pub fn relation_kind_above(&self, id: NodeId) -> Option<RelationKind> {
+        let mut parent = self.parent(id);
+        while let Parent::Node(above) = parent {
+            if let NodeKind::Relation(kind) = self.node(above).kind {
+                return Some(kind);
+            }
+            parent = self.parent(above);
+        }
+        None
+    }
+
     /// 스키마 노드. 받은 순서다. 루트의 자식에는 다른 DB 폴더도 있어 스키마만 볼 때 이것을 쓴다.
     pub fn schemas(&self) -> impl Iterator<Item = NodeId> {
         self.root
