@@ -74,6 +74,17 @@ fn saved(dir: &Path) -> Vec<(String, String)> {
 
 /// 첫 저장된 연결에서 `sql`을 실행하는 작업을 파일에 넣는다.
 fn put_script(cx: &mut TestAppContext, view: &Entity<MainView>, fixture: &Fixture, sql: &str) {
+    let job = TaskJob::Script(ScriptTask { sql: sql.into() });
+    put_job(cx, view, fixture, job);
+}
+
+/// 첫 저장된 연결의 작업을 파일에 넣는다.
+pub(super) fn put_job(
+    cx: &mut TestAppContext,
+    view: &Entity<MainView>,
+    fixture: &Fixture,
+    job: TaskJob,
+) {
     let profile = cx.update(|cx| {
         let store: &ConnectionStore = view.read(cx).store.read(cx);
         store.profiles().first().cloned().unwrap()
@@ -86,7 +97,7 @@ fn put_script(cx: &mut TestAppContext, view: &Entity<MainView>, fixture: &Fixtur
             name: profile.name,
             database: None,
         },
-        job: TaskJob::Script(ScriptTask { sql: sql.into() }),
+        job,
     };
     change_tasks(fixture.dir.path(), TaskChange::Put(Box::new(task))).unwrap();
 }

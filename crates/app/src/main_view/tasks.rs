@@ -1,7 +1,8 @@
 //! 저장한 작업(#179): 저장하는 창과 목록을 열고, 고른 작업을 그 연결에서 실행한다.
 //!
-//! 실행은 이미 있는 길로만 한다. 스크립트는 새 탭에서 에디터의 `전체 실행`과 같은 확인을 거친다. 연결되어 있지 않으면 연결
-//! 요청에 작업을 담아 보내고([`ConnectRequest::task`]), 연결되면 이어서 실행한다.
+//! 실행은 이미 있는 길로만 한다. 스크립트는 새 탭에서 에디터의 `전체 실행`과 같은 확인을 거친다. CSV 가져오기와 백업은 저장한
+//! 것을 채운 창을 열고, 창에서 시작한다. 연결되어 있지 않으면 연결 요청에 작업을 담아 보내고([`ConnectRequest::task`]), 연결되면
+//! 이어서 실행한다.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -444,7 +445,10 @@ impl MainView {
                 self.run_in_new_tab(key, script.sql.clone(), RunOrigin::Editor, window, cx);
             }
             TaskJob::Export(export) => self.start_export(key, export.clone(), window, cx),
-            TaskJob::ImportCsv(_) | TaskJob::Backup(_) => {}
+            TaskJob::ImportCsv(import) => {
+                self.open_saved_import(key, import.clone(), window, cx);
+            }
+            TaskJob::Backup(backup) => self.open_saved_backup(key, backup.clone(), window, cx),
         }
     }
 

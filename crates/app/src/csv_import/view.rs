@@ -1,6 +1,6 @@
 //! CSV 가져오기 창의 그리기(#169).
 
-use dadb_core::tr;
+use dadb_core::{tr, tr_format};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::label::Label;
@@ -150,6 +150,17 @@ impl CsvImportForm {
                      column"
                 )
                 .to_owned(),
+            ));
+        }
+        if !self.lost.is_empty() {
+            let lost = self.lost.join(", ");
+            notes.push((
+                Tone::Warning,
+                tr_format!(
+                    "저장한 작업과 파일이나 테이블이 달라 칸을 고르지 못한 열: {lost}",
+                    "Columns left without a field because the file or table differs from the saved \
+                     task: {lost}"
+                ),
             ));
         }
         notes.extend(setup_notes(

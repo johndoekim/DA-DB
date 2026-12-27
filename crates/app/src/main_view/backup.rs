@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use dadb_config::{ConnectionTag, Settings};
+use dadb_config::{BackupTask, ConnectionTag, Settings, TaskJob};
 use dadb_core::{BackupScope, BackupTools, BackupUnit, Target, Text, tr};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use super::{ConnectRequest, MainView, OnPrepared, Prepared, TabKey, Waiting, first_of};
 use crate::backup_dialog::{
-    BackupEvent, BackupForm, BackupPlace, EndResult, Purpose, RestoreFile, ask_restore_file,
+    BackupEvent, BackupForm, BackupPlace, BackupStart, EndResult, Purpose, ask_restore_file,
     open_backup,
 };
 use crate::confirm_dialog::{FocusOnDialog, close_finished, confirm_footer};
@@ -73,16 +73,45 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(form) = self.running_backup(cx) {
-            let text = BUSY_TEXT.get().to_owned();
-            push_note(NotificationType::Info, "backup-busy", text, window, cx);
-            show(&form, window, cx);
+        if self.show_running(window, cx) {
             return;
         }
         match request.purpose {
-            Purpose::Backup => self.prepare_backup(request.clone(), None, window, cx),
+            Purpose::Backup => {
+                self.prepare_backup(request.clone(), BackupStart::Backup, window, cx);
+            }
             Purpose::Restore => self.ask_restore(request.clone(), window, cx),
         }
+    }
+
+    /// 저장한 백업(#179)을 채운 창을 연다.
+    pub(super) fn open_saved_backup(
+        &mut self,
+        live: LiveKey,
+        task: BackupTask,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.show_running(window, cx) {
+            return;
+        }
+        let request = BackupRequest {
+            live,
+            purpose: Purpose::Backup,
+            scope: task.scope.clone(),
+        };
+        self.prepare_backup(request, BackupStart::Saved(task), window, cx);
+    }
+
+    /// 도는 백업이나 복원이 있으면 알리고 그 창을 보인다.
+    fn show_running(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(form) = self.running_backup(cx) else {
+            return false;
+        };
+        let text = BUSY_TEXT.get().to_owned();
+        push_note(NotificationType::Info, "backup-busy", text, window, cx);
+        show(&form, window, cx);
+        true
     }
 
     fn ask_restore(&mut self, request: BackupRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -96,7 +125,9 @@ impl MainView {
                 return;
             };
             view.update_in(cx, |view, window, cx| match picked {
-                Ok(file) => view.prepare_backup(request, Some(file), window, cx),
+                Ok(file) => {
+                    view.prepare_backup(request, BackupStart::Restore(file), window, cx);
+                }
                 Err(reason) => refuse(reason.to_string(), window, cx),
             })
             .ok();
@@ -108,7 +139,7 @@ impl MainView {
     fn prepare_backup(
         &mut self,
         request: BackupRequest,
-        file: Option<RestoreFile>,
+        start: BackupStart,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -126,7 +157,7 @@ impl MainView {
                 }
             };
             match view.backup_place(&request, generation, connect) {
-                Ok(place) => view.open_backup_form(place, file.clone(), window, cx),
+                Ok(place) => view.open_backup_form(place, start.clone(), window, cx),
                 Err(reason) => refuse(reason.get().to_owned(), window, cx),
             }
         });
@@ -175,7 +206,7 @@ impl MainView {
     fn open_backup_form(
         &mut self,
         place: BackupPlace,
-        file: Option<RestoreFile>,
+        start: BackupStart,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -190,7 +221,7 @@ impl MainView {
             settings.tool_folders.get(driver).cloned(),
             self.backups.folder.clone(),
         );
-        let form = cx.new(|cx| BackupForm::new(place, file, folders, window, cx));
+        let form = cx.new(|cx| BackupForm::new(place, start, folders, window, cx));
         let events = cx.subscribe_in(&form, window, move |view, form, event, window, cx| {
             view.on_backup_event(driver, form, event, window, cx);
         });
@@ -213,6 +244,11 @@ impl MainView {
                 self.remember_tool_folder(driver, folder.clone(), cx);
             }
             BackupEvent::SaveFolder(folder) => self.backups.folder = Some(folder.clone()),
+            BackupEvent::SaveTask(task) => {
+                let (live, name) = (form.read(cx).live(), task.output.name.clone());
+                let job = TaskJob::Backup(task.clone());
+                self.ask_task_name(Some(live), &name, job, window, cx);
+            }
             BackupEvent::Hidden if form.read(cx).is_running() => {}
             BackupEvent::Hidden => self.forget_backup(cx),
             BackupEvent::Ended(result) => {

@@ -24,6 +24,7 @@ use crate::choice::{form_label, select_row, value_line};
 use crate::confirm_dialog::{FocusOnDialog, close_finished, confirm_footer};
 use crate::dialog_style::{dialog_body, footer_gap, open_dialog};
 use crate::object_panel::bytes_text;
+use crate::output_file::example_path;
 use crate::transfer::{Tone, percent, place_line, render_notes, render_problem};
 
 /// 도구의 줄을 보이는 자리의 높이. 넘으면 스크롤한다.
@@ -36,6 +37,8 @@ impl BackupForm {
             Work::Backup {
                 format_select,
                 content_select,
+                format,
+                output,
                 ..
             } => {
                 let formats = self.tools().map_or(0, |tools| tools.formats().len());
@@ -53,7 +56,16 @@ impl BackupForm {
                             tr!("담을 것", "Contents"),
                             "backup-content",
                             content_select,
-                        )),
+                        ))
+                        .children(output.as_ref().map(|output| {
+                            let path = example_path(output, format.extension());
+                            let path = SharedString::from(path.display().to_string());
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(form_label(tr!("만들 파일", "File to create")))
+                                .child(value_line("backup-output", path.clone(), path))
+                        })),
                 )
             }
             Work::Restore { file, .. } => body.child(Self::render_file(file, cx)),
@@ -395,7 +407,16 @@ fn footer(form: &Entity<BackupForm>, cx: &App) -> DialogFooter {
     let footer = DialogFooter::new();
     match &state.stage {
         Stage::Setup => {
+            let save_task = (state.purpose() == Purpose::Backup).then(|| {
+                Button::new("backup-save-task")
+                    .label(tr!("작업으로 저장…", "Save as task…"))
+                    .on_click(act(BackupForm::save_task))
+            });
             let start = match state.purpose() {
+                Purpose::Backup if state.output().is_some() => Button::new("backup-start")
+                    .primary()
+                    .label(tr!("백업", "Back up"))
+                    .on_click(act(BackupForm::start_saved)),
                 Purpose::Backup => Button::new("backup-start")
                     .primary()
                     .label(tr!("저장 위치 고르기…", "Choose where to save…"))
@@ -406,6 +427,8 @@ fn footer(form: &Entity<BackupForm>, cx: &App) -> DialogFooter {
                     .on_click(act(BackupForm::restore)),
             };
             footer
+                .children(save_task)
+                .child(footer_gap())
                 .child(close_button("backup-close", tr!("취소", "Cancel"), form))
                 .child(start.disabled(!state.can_start()))
         }

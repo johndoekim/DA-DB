@@ -91,6 +91,11 @@ pub fn target_path(
     }
 }
 
+/// 만들 파일의 경로를 보일 때의 꼴. 날짜와 시각은 자리만 보인다.
+pub fn example_path(output: &OutputFile, extension: &str) -> PathBuf {
+    output.path(tr!("날짜_시각", "date_time"), extension)
+}
+
 fn unwritable_text(path: &Path, error: &io::Error) -> String {
     let path = path.display();
     tr_format!(
@@ -196,8 +201,7 @@ impl OutputFields {
     /// 만들 파일의 이름. 날짜와 시각은 자리만 보인다.
     fn example(&self, cx: &App) -> Option<String> {
         let output = self.output(cx).ok()?;
-        let stamp = tr!("날짜_시각", "date_time");
-        let path = output.path(stamp, self.extension);
+        let path = example_path(&output, self.extension);
         let name = path.file_name()?.to_string_lossy().into_owned();
         Some(tr_format!("만들 파일: {name}", "File to create: {name}"))
     }
