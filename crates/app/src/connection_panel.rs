@@ -4359,6 +4359,7 @@ mod tests {
                 database: "app".into(),
                 password: PasswordStorage::Ask,
                 tls: TlsMode::Prefer,
+                client_cert: None,
                 ssh: None,
             }),
             access: AccessMode::ReadOnly,

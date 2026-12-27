@@ -126,6 +126,7 @@ mod tests {
                 database: String::new(),
                 password: PasswordStorage::Ask,
                 tls: TlsMode::Disable,
+                client_cert: None,
                 ssh: None,
             }),
             access,

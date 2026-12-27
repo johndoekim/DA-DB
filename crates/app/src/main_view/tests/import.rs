@@ -96,6 +96,7 @@ fn local(id: u64, name: &str) -> ConnectionProfile {
             database: "postgres".into(),
             password: PasswordStorage::Ask,
             tls: TlsMode::Prefer,
+            client_cert: None,
             ssh: None,
         }),
         access: AccessMode::ReadWrite,

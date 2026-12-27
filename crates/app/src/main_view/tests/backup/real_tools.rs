@@ -114,6 +114,7 @@ impl Server {
                 database: self.databases[index].clone(),
                 password: PasswordStorage::Keychain,
                 tls: TlsMode::Prefer,
+                client_cert: None,
                 ssh: None,
             }),
             access: AccessMode::ReadWrite,

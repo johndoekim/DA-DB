@@ -21,8 +21,9 @@ use std::time::SystemTime;
 use dadb_config::{
     CONNECTIONS_FILE, ConnectionId, ConnectionList, ConnectionProfile, DATA_SOURCES_FILE,
     DbeaverWorkspace, FolderId, FolderItem, ImportOutcome, ImportPlan, Keychain, KeychainError,
-    PasswordStorage, SaveError, SecretChange, SecretChanges, SecretKind, StoredConnections,
-    apply_import, default_dbeaver_dir, find_dbeaver_dir, read_dbeaver, trust_host,
+    PasswordStorage, SaveError, SecretChange, SecretChanges, SecretKind, Secrets,
+    StoredConnections, apply_import, default_dbeaver_dir, find_dbeaver_dir, read_dbeaver,
+    trust_host,
 };
 use dadb_core::{HostKey, Password, Text, tr, tr_format};
 use gpui_kit::{Context, Task};
@@ -284,16 +285,12 @@ impl ConnectionStore {
         if self.state != StoreState::Ready {
             return Err(NOT_EDITABLE.get().to_owned());
         }
-        let (mut password, mut ssh_password, mut ssh_passphrase) = (None, None, None);
+        let mut secrets = Secrets::default();
         let mut missed = Vec::new();
         for (kind, result) in read {
-            let slot = match kind {
-                SecretKind::Password => &mut password,
-                SecretKind::SshPassword => &mut ssh_password,
-                SecretKind::SshPassphrase => &mut ssh_passphrase,
-            };
             match result {
-                Ok(secret) => *slot = secret,
+                Ok(Some(secret)) => secrets.set(kind, secret),
+                Ok(None) => {}
                 Err(_) => missed.push(kind),
             }
         }
@@ -303,12 +300,7 @@ impl ConnectionStore {
             name: self.list.copy_name(&source.name),
             ..source
         };
-        self.upsert_in(
-            profile,
-            folder,
-            SecretChanges::set(password, ssh_password, ssh_passphrase),
-            cx,
-        );
+        self.upsert_in(profile, folder, SecretChanges::set(secrets), cx);
         Ok(Duplicated { id, missed })
     }
 

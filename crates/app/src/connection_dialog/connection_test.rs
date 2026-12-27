@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, PasswordStorage, ProfileInput, SecretChange, SecretKind,
-    TypedSecrets, build_profile, secret_changes,
+    Secrets, TypedSecrets, build_profile, secret_changes,
 };
 use dadb_core::{ConnectError, Driver, Password, SshFailure, TargetKind, Text, tr, tr_format};
 use gpui_kit::component::input::Enter;
@@ -38,10 +38,10 @@ const ASKED_HELP: Text = Text::new(
     "저장하지 않습니다. 비워 두면 빈 값으로 테스트합니다",
     "This is not saved. If left empty, the test uses an empty value",
 );
-/// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 SSH 비밀번호", "SSH key passphrase for the
+/// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 인증서 키 암호", "Client key passphrase for the
 /// test")가 들어간다.
 fn asked_label_width() -> Pixels {
-    width_by_language(168., 202.)
+    width_by_language(168., 218.)
 }
 /// 폼의 드라이버가 이 빌드에 없다(손으로 고친 연결 목록의 편집).
 const NO_DRIVER_TEXT: Text = Text::new(
@@ -314,6 +314,7 @@ impl ConnectionForm {
             password: self.typed_password_change(&password),
             ssh_password: &ssh_password,
             ssh_passphrase: &ssh_passphrase,
+            client_key_passphrase: "",
         };
         let changes = secret_changes(self.original.as_ref(), profile, &typed);
         let mut secrets = TestSecrets::default();
@@ -325,11 +326,11 @@ impl ConnectionForm {
                     let asked = self.asked.iter().find(|(shown, _)| *shown == kind);
                     if let Some((_, state)) = asked {
                         let typed = Password::new(state.read(cx).value().to_string());
-                        secrets.known.push((kind, typed));
+                        secrets.known.set(kind, typed);
                     }
                 }
                 (Some(PasswordStorage::Keychain), SecretChange::Set(secret)) => {
-                    secrets.known.push((kind, secret.clone()));
+                    secrets.known.set(kind, secret.clone());
                 }
                 // 편집에서 비워 둔 칸: 저장된 값을 쓴다.
                 (Some(PasswordStorage::Keychain), SecretChange::Keep | SecretChange::Delete) => {
@@ -345,7 +346,7 @@ impl ConnectionForm {
 #[derive(Default)]
 struct TestSecrets {
     /// 친 값(새 값, 비우기를 고른 빈 값, 테스트에만 쓰는 칸의 값).
-    known: Vec<(SecretKind, Password)>,
+    known: Secrets,
     /// 키체인에서 읽을 종류.
     stored: Vec<SecretKind>,
 }
@@ -358,6 +359,12 @@ fn asked_label(kind: SecretKind) -> &'static str {
         SecretKind::SshPassphrase => {
             tr!("테스트에 쓸 SSH 키 암호", "SSH key passphrase for the test")
         }
+        SecretKind::ClientKeyPassphrase => {
+            tr!(
+                "테스트에 쓸 인증서 키 암호",
+                "Client key passphrase for the test"
+            )
+        }
     }
 }
 
@@ -367,6 +374,7 @@ fn asked_field_id(kind: SecretKind) -> &'static str {
         SecretKind::Password => "conn-form-test-password",
         SecretKind::SshPassword => "conn-form-test-ssh-password",
         SecretKind::SshPassphrase => "conn-form-test-ssh-passphrase",
+        SecretKind::ClientKeyPassphrase => "conn-form-test-cert-passphrase",
     }
 }
 
@@ -381,7 +389,7 @@ async fn connect_once(
     let TestSecrets { mut known, .. } = secrets;
     for (kind, read) in stored {
         match read {
-            Ok(Some(secret)) => known.push((kind, secret)),
+            Ok(Some(secret)) => known.set(kind, secret),
             // 저장된 값이 없다: 빈 값으로 연결한다(저장된 연결도 그렇게 연결하다 묻는다).
             Ok(None) => {}
             Err(err) => {
@@ -394,16 +402,8 @@ async fn connect_once(
             }
         }
     }
-    let (mut password, mut ssh_secret) = (None, None);
-    for (kind, secret) in known {
-        match kind {
-            SecretKind::Password => password = Some(secret),
-            // 프로필이 쓰는 SSH 종류는 하나다.
-            SecretKind::SshPassword | SecretKind::SshPassphrase => ssh_secret = Some(secret),
-        }
-    }
-    let config = profile.config(password);
-    let tunnel = profile.ssh_config(ssh_secret).map(|config| TunnelRequest {
+    let config = profile.config(&known);
+    let tunnel = profile.ssh_config(&known).map(|config| TunnelRequest {
         opener: tunnels,
         config,
     });

@@ -6,9 +6,10 @@ use dadb_core::{
     with_language,
 };
 
+use super::tls::{CERT_NOT_MOVED_NOTE, TLS_VERIFY_NOTE};
 use super::*;
+use crate::client_cert::ClientCertProfile;
 use crate::dbeaver::test_workspace;
-use crate::keychain::SecretKind;
 use crate::profile::{ProfileTarget, SecretChange};
 use crate::ssh::SshAuthProfile;
 
@@ -19,7 +20,7 @@ fn network(port: u16) -> TargetForm {
         database: "",
         logins: LoginMethod::PASSWORD_ONLY,
         host: HostForm::Address,
-        client_cert: dadb_core::ClientCertSupport::Unsupported,
+        client_cert: ClientCertSupport::Supported,
     })
 }
 
@@ -32,7 +33,7 @@ fn sqlserver(host: HostForm, logins: &'static [LoginMethod]) -> TargetForm {
         database: "",
         logins,
         host,
-        client_cert: dadb_core::ClientCertSupport::Unsupported,
+        client_cert: ClientCertSupport::Unsupported,
     })
 }
 
@@ -590,14 +591,14 @@ fn ssh_password_and_key_are_mapped() {
     assert_eq!(pw.secret, PasswordStorage::Keychain);
     let secrets = &item(&plan, "pw").secrets;
     assert_eq!(
-        secrets.ssh_password.as_ref().map(Password::expose),
+        secrets.get(SecretKind::SshPassword).map(Password::expose),
         Some("ssh-pw")
     );
     assert_eq!(
-        secrets.password.as_ref().map(Password::expose),
+        secrets.get(SecretKind::Password).map(Password::expose),
         Some("db-pw")
     );
-    assert!(secrets.ssh_passphrase.is_none());
+    assert!(secrets.get(SecretKind::SshPassphrase).is_none());
 
     let key = profile(&plan, "key").ssh().unwrap();
     assert_eq!(
@@ -608,13 +609,15 @@ fn ssh_password_and_key_are_mapped() {
     );
     let secrets = &item(&plan, "key").secrets;
     assert_eq!(
-        secrets.ssh_passphrase.as_ref().map(Password::expose),
+        secrets.get(SecretKind::SshPassphrase).map(Password::expose),
         Some("phrase")
     );
     // 저장했는데 키 암호가 없으면 암호 없는 키: 빈 키 암호를 키체인에 둔다.
     let bare = &item(&plan, "bare");
     assert_eq!(
-        bare.secrets.ssh_passphrase.as_ref().map(Password::expose),
+        bare.secrets
+            .get(SecretKind::SshPassphrase)
+            .map(Password::expose),
         Some("")
     );
     assert_eq!(
@@ -776,6 +779,149 @@ fn tls_handler_keeps_verification() {
     assert!(!notes("plain").contains("TLS"));
 }
 
+/// TLS 처리기 하나를 켠 연결들을 읽는다. 연결은 (이름, 제품, 처리기 속성)이다.
+fn tls_plan(connections: &[(&str, &str, &str)]) -> ImportPlan {
+    let written: Vec<(&str, String)> = connections
+        .iter()
+        .map(|(name, product, properties)| {
+            let (driver, handler) = match *product {
+                "postgresql" => ("postgres-jdbc", "postgre_ssl"),
+                "mysql" => ("mysql8", "mysql_ssl"),
+                _ => ("microsoft", "mssql_ssl"),
+            };
+            let json = format!(
+                r#"{{"provider": "{product}", "driver": "{driver}", "name": "{name}",
+                    "configuration": {{"host": "h", "user": "u", "handlers":
+                    {{"{handler}": {{"enabled": true, "properties": {{{properties}}}}}}}}}}}"#
+            );
+            (*name, json)
+        })
+        .collect();
+    let borrowed: Vec<(&str, &str)> = written
+        .iter()
+        .map(|(id, json)| (*id, json.as_str()))
+        .collect();
+    plan(&source(&borrowed), None)
+}
+
+/// CA 파일, 클라이언트 인증서, 키의 경로를 옮긴다(#182). 호스트 이름을 보지 않던 연결은 CA가 있으면 그대로 옮긴다.
+#[test]
+fn tls_handler_keeps_certificate_files() {
+    let files =
+        r#""ssl.ca.cert": "~/ca.pem", "ssl.client.cert": "~/me.crt", "ssl.client.key": "~/me.key""#;
+    let old = r#""rootCert": "~/ca.pem", "clientCert": "~/me.crt", "clientKey": "~/me.key""#;
+    let plan = tls_plan(&[
+        (
+            "full",
+            "postgresql",
+            &format!(r#""sslMode": "verify-full", {files}"#),
+        ),
+        (
+            "ca",
+            "postgresql",
+            &format!(r#""sslMode": "verify-ca", {files}"#),
+        ),
+        (
+            "old",
+            "postgresql",
+            &format!(r#""sslMode": "verify-full", {old}"#),
+        ),
+        (
+            "require",
+            "postgresql",
+            &format!(r#""sslMode": "require", {files}"#),
+        ),
+        (
+            "off",
+            "postgresql",
+            &format!(r#""sslMode": "disable", {files}"#),
+        ),
+        ("my", "mysql", files),
+        ("ms", "sqlserver", files),
+    ]);
+    let network = |name: &str| profile(&plan, name).network().unwrap();
+    let ca_file = PathBuf::from("~/ca.pem");
+    let client = ClientCertProfile {
+        cert_file: "~/me.crt".into(),
+        key_file: "~/me.key".into(),
+        secret: PasswordStorage::Keychain,
+    };
+    let full = TlsMode::VerifyFull {
+        ca_file: Some(ca_file.clone()),
+    };
+    let ca_only = TlsMode::VerifyCa { ca_file };
+    for (name, tls, presents) in [
+        ("full", &full, true),
+        ("ca", &ca_only, true),
+        ("old", &full, true),
+        // 검증하지 않으면 CA 파일을 쓰지 않는다.
+        ("require", &TlsMode::Require, true),
+        ("off", &TlsMode::Disable, false),
+        ("my", &ca_only, true),
+        // 이 드라이버는 클라이언트 인증서를 받지 않는다.
+        ("ms", &full, false),
+    ] {
+        assert_eq!(&network(name).tls, tls, "{name}");
+        let expected = presents.then_some(&client);
+        assert_eq!(network(name).client_cert.as_deref(), expected, "{name}");
+        let notes = &item(&plan, name).notes;
+        assert!(
+            !notes.contains(&CERT_NOT_MOVED_NOTE.get().to_owned()),
+            "{name}: {notes:?}"
+        );
+        // DBeaver는 암호가 걸린 키를 쓰지 못한다. 묻지 않게 빈 암호를 저장한다.
+        let passphrase = item(&plan, name)
+            .secrets
+            .get(SecretKind::ClientKeyPassphrase);
+        assert_eq!(passphrase.map(Password::expose), presents.then_some(""));
+    }
+}
+
+/// 옮길 수 없는 인증서가 있으면 알린다. 쓰지 않는 파일이면 알리지 않는다.
+#[test]
+fn unusable_certificate_files_are_told() {
+    let plan = tls_plan(&[
+        (
+            "store",
+            "postgresql",
+            r#""sslMode": "require", "ssl.method": "KEYSTORE", "ssl.keystore": "~/k.jks",
+               "ssl.client.cert": "~/me.crt", "ssl.client.key": "~/me.key""#,
+        ),
+        (
+            "inside",
+            "postgresql",
+            r#""sslMode": "verify-full", "ssl.ca.cert.value": "-----BEGIN""#,
+        ),
+        (
+            "relative",
+            "mysql",
+            r#""ssl.client.cert": "me.crt", "ssl.client.key": "~/me.key""#,
+        ),
+        ("half", "mysql", r#""ssl.client.cert": "~/me.crt""#),
+        (
+            "unused-ca",
+            "postgresql",
+            r#""sslMode": "require", "ssl.ca.cert": "ca.pem""#,
+        ),
+    ]);
+    for (name, told) in [
+        ("store", true),
+        ("inside", true),
+        ("relative", true),
+        ("half", true),
+        ("unused-ca", false),
+    ] {
+        let notes = &item(&plan, name).notes;
+        let has = notes.contains(&CERT_NOT_MOVED_NOTE.get().to_owned());
+        assert_eq!(has, told, "{name}: {notes:?}");
+        assert_eq!(profile(&plan, name).client_cert(), None, "{name}");
+    }
+    assert_eq!(
+        profile(&plan, "inside").network().unwrap().tls,
+        TlsMode::VerifyFull { ca_file: None }
+    );
+}
+
 /// 네트워크 프로필을 쓰는 연결은 처리기 설정이 연결 파일에 없어(켜짐만 적힌다) 프로필 이름을 들어 막는다.
 #[test]
 fn network_profile_handlers_are_blocked() {
@@ -825,8 +971,7 @@ fn passwords_follow_save_flag_and_keychain() {
     let password = |name: &str| {
         item(&plan, name)
             .secrets
-            .password
-            .as_ref()
+            .get(SecretKind::Password)
             .map(|password| password.expose().to_owned())
     };
     assert_eq!(storage("saved"), PasswordStorage::Keychain);
@@ -861,7 +1006,7 @@ fn passwords_follow_save_flag_and_keychain() {
         no_keychain
             .items
             .iter()
-            .all(|item| item.secrets.password.is_none())
+            .all(|item| item.secrets.get(SecretKind::Password).is_none())
     );
     assert!(
         no_keychain

@@ -4,17 +4,21 @@
 //! 설정이 켜졌거나 이름에 운영 표시가 있는 사용자 유형, 정의를 찾지 못한 유형은 운영이다(CLAUDE.md 7절). 옮기지 못하는
 //! 터널이나 처리기가 있으면 그 연결은 가져오지 않는다(터널 없이 들이면 다른 길로 연결한다).
 
+mod tls;
+
 use std::collections::HashSet;
 use std::time::SystemTime;
 
 use dadb_core::{
-    AccessMode, CommitMode, HostForm, LoginMethod, Password, TargetForm, Text, plural, tr,
-    tr_format,
+    AccessMode, ClientCertSupport, CommitMode, HostForm, LoginMethod, NetworkDefaults, Password,
+    TargetForm, Text, plural, tr, tr_format,
 };
 
 use super::source::{ConnectionType, Handler, SourceConnection};
 use super::{DbeaverWorkspace, WorkspaceConnection};
+use crate::client_cert::ClientCertInput;
 use crate::folder::{ConnectionList, FolderId};
+use crate::keychain::{SecretKind, Secrets};
 use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage, ProfileInput, SecretChanges,
     TlsKind, build_profile,
@@ -125,13 +129,6 @@ const NO_SSH_PASSWORD_NOTE: Text = Text::new(
     "DBeaver에 저장된 SSH 비밀번호가 없어 연결할 때 묻습니다",
     "DBeaver has no saved SSH password, so you will be asked when you connect",
 );
-const TLS_VERIFY_NOTE: Text = Text::new(
-    "TLS 인증서 검증은 '인증서 검증(전체)'로 옮겼습니다. CA 파일은 옮기지 않아 OS 인증서 저장소로 \
-     검증합니다. DBeaver에서 CA 파일을 썼다면 편집에서 선택하세요",
-    "TLS certificate verification was imported as 'Verify certificate (full)'. The CA file is not \
-     imported, so the OS certificate store is used. If you used a CA file in DBeaver, choose it \
-     when you edit the connection",
-);
 const BOOTSTRAP_NOTE: Text = Text::new(
     "연결 시작 설정(기본 스키마·카탈로그, 시작 쿼리, 격리 수준)은 옮기지 않았습니다",
     "Connection startup settings (default schema or catalog, startup queries, isolation level) \
@@ -187,7 +184,7 @@ pub struct ImportItem {
     /// 옮기지 않았거나 바꿔 옮긴 설정. 가져오지 못하면 비었다.
     pub notes: Vec<String>,
     profile: Option<ConnectionProfile>,
-    secrets: ItemSecrets,
+    secrets: Secrets,
 }
 
 /// 가져올 수 있는지.
@@ -207,14 +204,6 @@ impl ItemState {
     pub fn importable(&self) -> bool {
         !matches!(self, Self::Blocked(_))
     }
-}
-
-/// 연결 하나의 옮길 비밀값.
-#[derive(Default)]
-struct ItemSecrets {
-    password: Option<Password>,
-    ssh_password: Option<Password>,
-    ssh_passphrase: Option<Password>,
 }
 
 /// 가져온 결과.
@@ -303,7 +292,7 @@ fn plan_item(
         state: ItemState::Ready,
         notes,
         profile: None,
-        secrets: ItemSecrets::default(),
+        secrets: Secrets::default(),
     };
     let settings = Settings {
         tag,
@@ -358,7 +347,7 @@ fn build(
     drivers: &[(&str, TargetForm)],
     settings: Settings,
     notes: &mut Vec<String>,
-) -> Result<(ConnectionProfile, ItemSecrets), String> {
+) -> Result<(ConnectionProfile, Secrets), String> {
     let (Some(provider), Some(driver)) = (source.provider.as_deref(), source.driver.as_deref())
     else {
         return Err(tr!(
@@ -398,13 +387,14 @@ fn build(
         password: PasswordStorage::Ask,
         tls: TlsKind::NEW_CONNECTION,
         ca_file: String::new(),
+        client_cert: ClientCertInput::off(),
         path: String::new(),
         access: settings.access,
         tag: settings.tag,
         commit: settings.commit,
         ssh: SshInput::off(),
     };
-    let mut secrets = ItemSecrets::default();
+    let mut secrets = Secrets::default();
     match form {
         TargetForm::File => {
             input.path = source
@@ -420,28 +410,14 @@ fn build(
                 .unwrap_or_default();
         }
         TargetForm::Network(defaults) => {
-            let ssh = network_handlers(source, &mut input, notes)?;
-            let (host, port, name) = address(source)?;
-            input.host = server(host, port.as_deref(), defaults.host)?;
-            input.port = port.unwrap_or_else(|| defaults.port.to_string());
-            input.database = name;
-            input.login = login(source, defaults.logins, notes);
-            if input.login == LoginMethod::Password {
-                input.user = stored
-                    .user
-                    .clone()
-                    .or_else(|| source.user.clone())
-                    .unwrap_or_default();
-                secrets.password =
-                    db_password(source, &stored, &mut input, settings.keychain, notes);
-            }
-            if let Some(handler) = ssh {
-                let (ssh, password, passphrase) =
-                    ssh_input(handler, stored, settings.keychain, notes)?;
-                input.ssh = ssh;
-                secrets.ssh_password = password;
-                secrets.ssh_passphrase = passphrase;
-            }
+            secrets = fill_network(
+                &mut input,
+                source,
+                stored,
+                &defaults,
+                settings.keychain,
+                notes,
+            )?;
         }
     }
     notes.extend(properties_note(&source.properties));
@@ -453,10 +429,57 @@ fn build(
     Ok((profile, secrets))
 }
 
-/// 켜진 네트워크 처리기를 본다. SSH 터널이면 돌려주고, TLS 처리기면 TLS 방식을 옮긴다([`tls_kind`]). 그 밖은
+/// 네트워크 DB의 주소, 로그인, TLS, SSH를 `input`에 옮기고 키체인에 넣을 비밀값을 준다.
+fn fill_network(
+    input: &mut ProfileInput,
+    source: &SourceConnection,
+    stored: super::credentials::StoredSecrets,
+    defaults: &NetworkDefaults,
+    keychain: bool,
+    notes: &mut Vec<String>,
+) -> Result<Secrets, String> {
+    let mut secrets = Secrets::default();
+    let takes_client_cert = defaults.client_cert == ClientCertSupport::Supported;
+    let ssh = network_handlers(source, takes_client_cert, input, notes)?;
+    let (host, port, name) = address(source)?;
+    input.host = server(host, port.as_deref(), defaults.host)?;
+    input.port = port.unwrap_or_else(|| defaults.port.to_string());
+    input.database = name;
+    input.login = login(source, defaults.logins, notes);
+    if input.login == LoginMethod::Password {
+        input.user = stored
+            .user
+            .clone()
+            .or_else(|| source.user.clone())
+            .unwrap_or_default();
+        if let Some(password) = db_password(source, &stored, input, keychain, notes) {
+            secrets.set(SecretKind::Password, password);
+        }
+    }
+    // DBeaver는 키 암호를 저장하는 칸이 없어 암호 없는 키만 쓴다. SSH 키처럼 빈 암호를 키체인에 둔다.
+    if input.client_cert.enabled && keychain {
+        input.client_cert.secret = PasswordStorage::Keychain;
+        secrets.set(SecretKind::ClientKeyPassphrase, Password::new(""));
+    }
+    if let Some(handler) = ssh {
+        let (ssh, secret) = ssh_input(handler, stored, keychain, notes)?;
+        if let Some(secret) = secret {
+            let kind = match ssh.auth {
+                SshAuthKind::Password => SecretKind::SshPassword,
+                SshAuthKind::Key => SecretKind::SshPassphrase,
+            };
+            secrets.set(kind, secret);
+        }
+        input.ssh = ssh;
+    }
+    Ok(secrets)
+}
+
+/// 켜진 네트워크 처리기를 본다. SSH 터널이면 돌려주고, TLS 처리기면 TLS 방식과 인증서 파일을 옮긴다(`tls` 모듈). 그 밖은
 /// 가져오지 못한다. 네트워크 프로필을 쓰면 처리기 설정이 연결 파일에 없어 가져오지 못한다.
 fn network_handlers<'a>(
     source: &'a SourceConnection,
+    takes_client_cert: bool,
     input: &mut ProfileInput,
     notes: &mut Vec<String>,
 ) -> Result<Option<&'a Handler>, String> {
@@ -478,18 +501,10 @@ fn network_handlers<'a>(
         if handler.id == "ssh_tunnel" {
             ssh = Some(handler);
         } else if handler.id.to_lowercase().contains("ssl") {
-            input.tls = tls_kind(source, handler);
-            notes.push(if input.tls == TlsKind::VerifyFull {
-                TLS_VERIFY_NOTE.get().to_owned()
-            } else {
-                tr_format!(
-                    "TLS는 '{}'로 옮겼습니다. 인증서 파일(CA, 클라이언트 인증서)은 옮기지 \
-                     않았습니다",
-                    "TLS was imported as '{}'. Certificate files (CA, client certificate) were \
-                     not imported",
-                    input.tls.label()
-                )
-            });
+            let settings = tls::tls_settings(source, handler, takes_client_cert, notes);
+            input.tls = settings.kind;
+            input.ca_file = settings.ca_file;
+            input.client_cert = settings.client_cert;
         } else {
             return Err(tr_format!(
                 "네트워크 처리기({})는 옮기지 못합니다",
@@ -499,31 +514,6 @@ fn network_handlers<'a>(
         }
     }
     Ok(ssh)
-}
-
-/// 켜진 TLS 처리기의 방식. PostgreSQL 처리기는 libpq 이름의 `sslMode`를 쓰고, MySQL 처리기는 `ssl.verify.server`
-/// (없으면 켜짐)로 서버 인증서를 검증한다. SQL Server 처리기는 연결의 "서버 인증서 신뢰"가 꺼져 있으면 검증한다. 검증하던 연결은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로
-/// 옮긴다. 검증을 끈 채 옮기면 가로채기를 막지 못하고 알아채기도 어렵다. 모르는 꼴이면 `필수`다.
-fn tls_kind(source: &SourceConnection, handler: &Handler) -> TlsKind {
-    if let Some(mode) = handler.text("sslMode") {
-        return match mode.to_ascii_lowercase().as_str() {
-            "disable" => TlsKind::Disable,
-            "allow" | "prefer" => TlsKind::Prefer,
-            "verify-ca" | "verify-full" => TlsKind::VerifyFull,
-            _ => TlsKind::Require,
-        };
-    }
-    let verifies = if handler.id == "mssql_ssl" {
-        !source.trusts_server_certificate
-    } else {
-        let mysql = source.provider.as_deref() == Some("mysql");
-        handler.flag("ssl.verify.server").unwrap_or(mysql)
-    };
-    if verifies {
-        TlsKind::VerifyFull
-    } else {
-        TlsKind::Require
-    }
 }
 
 /// SSH 터널이 점프 서버를 거치는지. DBeaver 앱(`SSHUtils.loadHostConfigurations`)은 `jumpServer.count`(없으면
@@ -633,13 +623,13 @@ fn db_password(
     }
 }
 
-/// SSH 칸과 옮길 SSH 비밀번호, 키 암호. 옮기지 못하는 터널이면 까닭.
+/// SSH 칸과 옮길 비밀값(SSH 비밀번호나 키 암호). 옮기지 못하는 터널이면 까닭.
 fn ssh_input(
     handler: &Handler,
     stored: super::credentials::StoredSecrets,
     keychain: bool,
     notes: &mut Vec<String>,
-) -> Result<(SshInput, Option<Password>, Option<Password>), String> {
+) -> Result<(SshInput, Option<Password>), String> {
     if uses_jump_server(handler) {
         return Err(tr!(
             "SSH 점프 서버는 옮기지 못합니다",
@@ -715,10 +705,7 @@ fn ssh_input(
             PasswordStorage::Ask
         },
     };
-    Ok(match auth {
-        SshAuthKind::Password => (input, secret, None),
-        SshAuthKind::Key => (input, None, secret),
-    })
+    Ok((input, secret))
 }
 
 /// 연결 유형에서 운영 표시와 커밋 방식. 파일의 정의를 먼저 쓰고([`BUILTIN_TYPES`]), 판단이 기본 유형의 처음 값과
@@ -873,15 +860,7 @@ pub fn apply_import(
         let id = profile.id;
         list.upsert(profile, folder);
         outcome.imported.push(id);
-        let ItemSecrets {
-            password,
-            ssh_password,
-            ssh_passphrase,
-        } = item.secrets;
-        outcome.secrets.push((
-            id,
-            SecretChanges::set(password, ssh_password, ssh_passphrase),
-        ));
+        outcome.secrets.push((id, SecretChanges::set(item.secrets)));
     }
     outcome
 }

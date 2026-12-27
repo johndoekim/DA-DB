@@ -27,6 +27,7 @@ fn production(id: u64) -> ConnectionProfile {
             database: "sales".into(),
             password: PasswordStorage::Keychain,
             tls: TlsMode::Require,
+            client_cert: None,
             ssh: Some(SshProfile {
                 host: "bastion".into(),
                 port: 2222,
@@ -55,6 +56,7 @@ fn asking(id: u64) -> ConnectionProfile {
             database: "postgres".into(),
             password: PasswordStorage::Ask,
             tls: TlsMode::Prefer,
+            client_cert: None,
             ssh: None,
         }),
         access: AccessMode::ReadWrite,

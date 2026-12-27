@@ -14,9 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dadb_config::{
-    ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile, PasswordStorage,
-    ProfileInput, ProfileTarget, SecretChanges, SecretKind, TlsKind, TypedPassword, TypedSecrets,
-    build_profile, secret_changes,
+    ClientCertInput, ConnectionId, ConnectionProfile, ConnectionTag, FieldError, FieldSection,
+    NetworkProfile, PasswordStorage, ProfileInput, ProfileTarget, SecretChanges, SecretKind,
+    Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile, secret_changes,
 };
 use dadb_core::{
     AccessMode, CommitMode, CreateFileError, Driver, HostForm, LoginMethod, Password, TargetForm,
@@ -61,9 +61,9 @@ fn form_label_width() -> Pixels {
     width_by_language(88., 116.)
 }
 
-/// 비밀값 묻기의 이름표 칸의 폭. 가장 긴 이름표("SSH 비밀번호", "SSH key passphrase")가 들어간다.
+/// 비밀값 묻기의 이름표 칸의 폭. 가장 긴 이름표("인증서 키 암호", "Client key passphrase")가 들어간다.
 fn prompt_label_width() -> Pixels {
-    width_by_language(108., 132.)
+    width_by_language(108., 148.)
 }
 
 /// 이름표 칸과 간격만큼 들여 쓴 자리(입력란의 왼쪽 끝).
@@ -411,6 +411,7 @@ impl ConnectionForm {
             password: self.password_storage,
             tls: self.tls,
             ca_file: value(&self.ca_file),
+            client_cert: ClientCertInput::off(),
             path: value(&self.path),
             access: self.access,
             tag: self.tag,
@@ -617,10 +618,9 @@ impl ConnectionForm {
     pub fn set_error(&mut self, error: Option<FieldError>, cx: &mut Context<Self>) {
         self.error = error;
         if let Some(error) = error {
-            self.tab = if error.is_ssh() {
-                FormTab::Ssh
-            } else {
-                FormTab::Connection
+            self.tab = match error.section() {
+                FieldSection::Server | FieldSection::ClientCert => FormTab::Connection,
+                FieldSection::Ssh => FormTab::Ssh,
             };
         }
         cx.notify();
@@ -1497,6 +1497,7 @@ pub fn open_connection_dialog(
                             password: form.typed_password_change(&password),
                             ssh_password: &ssh_password,
                             ssh_passphrase: &ssh_passphrase,
+                            client_key_passphrase: "",
                         };
                         let secrets = secret_changes(form.original.as_ref(), &profile, &typed);
                         on_save(profile, secrets, cx);
@@ -1512,8 +1513,6 @@ pub fn open_connection_dialog(
     form.update(cx, |form, cx| form.focus_name(window, cx));
 }
 
-/// 묻기에서 얻은 비밀값들.
-pub type Secrets = Vec<(SecretKind, Password)>;
 /// 비밀값 묻기에서 연결을 눌렀다.
 pub type OnSecrets = Rc<dyn Fn(Secrets, &mut Window, &mut App)>;
 
@@ -1524,7 +1523,7 @@ pub struct MissingSecret {
     pub reason: Option<String>,
 }
 
-/// 연결할 때 비밀값(DB 비밀번호, SSH 비밀번호나 키 암호)을 묻는 폼. 필요한 칸만 보인다. 여기서 친 값은 저장하지
+/// 연결할 때 비밀값(DB 비밀번호, SSH 비밀번호나 키 암호, 인증서의 키 암호)을 묻는 폼. 필요한 칸만 보인다. 여기서 친 값은 저장하지
 /// 않는다.
 pub struct SecretPrompt {
     name: String,
@@ -1596,6 +1595,7 @@ fn secret_field_label(kind: SecretKind) -> &'static str {
         SecretKind::Password => tr!("비밀번호", "Password"),
         SecretKind::SshPassword => tr!("SSH 비밀번호", "SSH password"),
         SecretKind::SshPassphrase => tr!("SSH 키 암호", "SSH key passphrase"),
+        SecretKind::ClientKeyPassphrase => tr!("인증서 키 암호", "Client key passphrase"),
     }
 }
 
@@ -1605,6 +1605,7 @@ fn secret_field_id(kind: SecretKind) -> &'static str {
         SecretKind::Password => "conn-prompt-password",
         SecretKind::SshPassword => "conn-prompt-ssh-password",
         SecretKind::SshPassphrase => "conn-prompt-ssh-passphrase",
+        SecretKind::ClientKeyPassphrase => "conn-prompt-cert-passphrase",
     }
 }
 

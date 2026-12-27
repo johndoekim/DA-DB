@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
-    AccessMode, CommitMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password,
-    Route, SshAuth, SshConfig, Target, TargetKind, TlsMode, split_instance, tr, tr_format,
+    AccessMode, ClientCert, CommitMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget,
+    Password, Route, SshAuth, SshConfig, Target, TargetKind, TlsMode, split_instance, tr,
+    tr_format,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::keychain::SecretKind;
+use crate::client_cert::{ClientCertInput, ClientCertProfile, client_cert_profile};
+use crate::keychain::{SecretKind, Secrets};
 use crate::path::{
     PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
 };
@@ -240,6 +242,8 @@ pub struct NetworkProfile {
     pub password: PasswordStorage,
     /// 연결 암호화와 인증서 검증 방식.
     pub tls: TlsMode,
+    /// 서버에 내밀 클라이언트 인증서(#182, 형식 9). TLS를 쓰지 않으면 없다.
+    pub client_cert: Option<Box<ClientCertProfile>>,
     /// SSH 터널. 있으면 `host`와 `port`는 SSH 서버에서 본 주소다.
     pub ssh: Option<SshProfile>,
 }
@@ -286,6 +290,12 @@ impl ConnectionProfile {
         self.network().and_then(|network| network.ssh.as_ref())
     }
 
+    /// 클라이언트 인증서 설정.
+    #[must_use]
+    pub fn client_cert(&self) -> Option<&ClientCertProfile> {
+        (self.network()).and_then(|network| network.client_cert.as_deref())
+    }
+
     /// 비밀번호를 두는 곳. 파일 대상과 Windows 계정으로 로그인하는 연결은 비밀번호가 없어 `None`이다.
     #[must_use]
     pub fn password_storage(&self) -> Option<PasswordStorage> {
@@ -306,20 +316,22 @@ impl ConnectionProfile {
     /// `kind`의 비밀값을 두는 곳. 이 연결이 쓰지 않는 종류면 `None`이다.
     #[must_use]
     pub fn secret_storage(&self, kind: SecretKind) -> Option<PasswordStorage> {
-        if kind == SecretKind::Password {
-            return self.password_storage();
+        match kind {
+            SecretKind::Password => self.password_storage(),
+            SecretKind::SshPassword | SecretKind::SshPassphrase => self
+                .ssh()
+                .filter(|_| self.ssh_secret_kind() == Some(kind))
+                .map(|ssh| ssh.secret),
+            SecretKind::ClientKeyPassphrase => self.client_cert().map(|client| client.secret),
         }
-        self.ssh()
-            .filter(|_| self.ssh_secret_kind() == Some(kind))
-            .map(|ssh| ssh.secret)
     }
 
-    /// 연결할 때 쓸 사본. CA 파일·SSH 키 파일·파일 DB 경로의 앞 `~`를 `home`으로 바꾼다(#72). 손으로 고친
+    /// 연결할 때 쓸 사본. CA 파일·클라이언트 인증서와 키·SSH 키 파일·파일 DB 경로의 앞 `~`를 `home`으로 바꾼다(#72). 손으로 고친
     /// 파일의 상대 CA·키 경로는 앱을 띄운 폴더에 따라 달라져 거절한다. 파일 DB의 상대 경로는 지금처럼 둔다.
     ///
     /// # Errors
     ///
-    /// CA·키 파일이 상대 경로이거나, `~`로 시작하는데 `home`이 없으면 [`PathError`].
+    /// CA·인증서·키 파일이 상대 경로이거나, `~`로 시작하는데 `home`이 없으면 [`PathError`].
     pub fn with_home(&self, home: Option<&Path>) -> Result<ConnectionProfile, PathError> {
         let mut profile = self.clone();
         match &mut profile.target {
@@ -334,6 +346,14 @@ impl ConnectionProfile {
                 {
                     resolve_field(ca_file, PathField::CaFile, |path| resolve_path(path, home))?;
                 }
+                if let Some(client) = &mut network.client_cert {
+                    for (path, field) in [
+                        (&mut client.cert_file, PathField::ClientCert),
+                        (&mut client.key_file, PathField::ClientKey),
+                    ] {
+                        resolve_field(path, field, |path| resolve_path(path, home))?;
+                    }
+                }
                 if let Some(SshProfile {
                     auth: SshAuthProfile::KeyFile { path },
                     ..
@@ -346,11 +366,12 @@ impl ConnectionProfile {
         Ok(profile)
     }
 
-    /// 터널을 열 때 쓸 설정. `secret`은 SSH 비밀번호나 키 암호다(`None`이면 빈 값). 터널을 쓰지 않으면 `None`이다.
+    /// 터널을 열 때 쓸 설정. `secrets`에서 이 연결의 SSH 비밀번호나 키 암호를 쓴다(없으면 빈 값). 터널을 쓰지 않으면
+    /// `None`이다.
     #[must_use]
-    pub fn ssh_config(&self, secret: Option<Password>) -> Option<SshConfig> {
+    pub fn ssh_config(&self, secrets: &Secrets) -> Option<SshConfig> {
         let ssh = self.ssh()?;
-        let secret = secret.unwrap_or_else(|| Password::new(""));
+        let secret = secrets.or_empty(self.ssh_secret_kind()?);
         Some(SshConfig {
             host: ssh.host.clone(),
             port: ssh.port,
@@ -365,27 +386,33 @@ impl ConnectionProfile {
         })
     }
 
-    /// 드라이버에 넘길 연결 설정. 네트워크 대상은 `password`를 쓰고(`None`이면 빈 비밀번호), 파일 대상은
-    /// 비밀번호를 받지 않는다.
+    /// 드라이버에 넘길 연결 설정. 네트워크 대상은 `secrets`의 비밀번호와 클라이언트 인증서의 키 암호를 쓰고(없으면 빈 값),
+    /// 파일 대상은 비밀값을 받지 않는다.
     ///
     /// 터널을 쓰는 연결의 길은 [`Route::Unopened`]다. 부르는 쪽이 터널을 열어 길을 바꾼다. 바꾸지 않으면
     /// 드라이버가 연결하지 않는다.
     #[must_use]
-    pub fn config(&self, password: Option<Password>) -> ConnectionConfig {
+    pub fn config(&self, secrets: &Secrets) -> ConnectionConfig {
         let target = match &self.target {
             ProfileTarget::Network(network) => Target::Network(NetworkTarget {
                 host: network.host.clone(),
                 port: network.port,
                 user: network.user.clone(),
                 login: network.login,
-                password: password.unwrap_or_else(|| Password::new("")),
+                password: secrets.or_empty(SecretKind::Password),
                 database: network.database.clone(),
                 tls: network.tls.clone(),
                 route: match network.ssh {
                     Some(_) => Route::Unopened,
                     None => Route::Direct,
                 },
-                client_cert: None,
+                client_cert: network.client_cert.as_ref().map(|client| {
+                    Box::new(ClientCert {
+                        cert_file: client.cert_file.clone(),
+                        key_file: client.key_file.clone(),
+                        passphrase: secrets.or_empty(SecretKind::ClientKeyPassphrase),
+                    })
+                }),
             }),
             ProfileTarget::File { path } => Target::File(FileTarget { path: path.clone() }),
         };
@@ -432,6 +459,8 @@ pub struct ProfileInput {
     pub tls: TlsKind,
     /// CA 파일 경로. 검증 모드가 아니면 쓰지 않는다.
     pub ca_file: String,
+    /// 클라이언트 인증서 칸(#182). 받지 않는 드라이버면 꺼서 넘긴다.
+    pub client_cert: ClientCertInput,
     /// 파일 DB 경로.
     pub path: String,
     /// 쓰기를 허용하는지.
@@ -475,6 +504,16 @@ pub enum FieldError {
     RelativeCaFile,
     /// SSH 키 파일이 상대 경로다(#72).
     RelativeKeyFile,
+    /// TLS를 껐는데 클라이언트 인증서를 쓴다(#182).
+    ClientCertWithoutTls,
+    /// 클라이언트 인증서 파일이 없다.
+    EmptyClientCert,
+    /// 클라이언트 인증서의 개인 키 파일이 없다.
+    EmptyClientKey,
+    /// 클라이언트 인증서 파일이 상대 경로다.
+    RelativeClientCert,
+    /// 클라이언트 인증서의 개인 키 파일이 상대 경로다.
+    RelativeClientKey,
 }
 
 impl FieldError {
@@ -526,19 +565,40 @@ impl FieldError {
                 "키 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
                 "Enter an absolute path for the key file (it can start with ~)"
             ),
+            Self::ClientCertWithoutTls => tr!(
+                "클라이언트 인증서를 쓰려면 TLS를 켜세요",
+                "Turn on TLS to use a client certificate"
+            ),
+            Self::EmptyClientCert => tr!("인증서 파일을 지정하세요", "Choose a certificate file"),
+            Self::EmptyClientKey => tr!(
+                "인증서의 개인 키 파일을 지정하세요",
+                "Choose the private key file of the certificate"
+            ),
+            Self::RelativeClientCert => tr!(
+                "인증서 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
+                "Enter an absolute path for the certificate file (it can start with ~)"
+            ),
+            Self::RelativeClientKey => tr!(
+                "인증서의 키 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
+                "Enter an absolute path for the certificate's key file (it can start with ~)"
+            ),
         }
     }
 
-    /// SSH 칸의 오류인지. 화면이 그 탭을 열어 보인다.
+    /// 이 오류를 고칠 칸이 있는 자리. 화면이 그 탭을 열어 보인다.
     #[must_use]
-    pub fn is_ssh(self) -> bool {
+    pub fn section(self) -> FieldSection {
         match self {
             Self::EmptySshHost
             | Self::BadSshHost
             | Self::BadSshPort
             | Self::EmptySshUser
             | Self::EmptyKeyFile
-            | Self::RelativeKeyFile => true,
+            | Self::RelativeKeyFile => FieldSection::Ssh,
+            Self::EmptyClientCert
+            | Self::EmptyClientKey
+            | Self::RelativeClientCert
+            | Self::RelativeClientKey => FieldSection::ClientCert,
             Self::EmptyHost
             | Self::BadHost
             | Self::BadPort
@@ -546,9 +606,21 @@ impl FieldError {
             | Self::EmptyPath
             | Self::SocketWithSsh
             | Self::InstanceWithSsh
-            | Self::RelativeCaFile => false,
+            | Self::RelativeCaFile
+            | Self::ClientCertWithoutTls => FieldSection::Server,
         }
     }
+}
+
+/// 연결 창의 칸이 모인 자리.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldSection {
+    /// 서버 주소, 계정, TLS, 파일.
+    Server,
+    /// SSH 터널.
+    Ssh,
+    /// 클라이언트 인증서.
+    ClientCert,
 }
 
 /// 입력값으로 프로필을 만든다. `input.kind` 모양의 칸만 쓰고 다른 모양의 칸은 버린다. 앞뒤 공백은 지운다.
@@ -641,6 +713,7 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
             LoginMethod::WindowsAccount => PasswordStorage::Ask,
         },
         tls,
+        client_cert: client_cert_profile(&input.client_cert, input.tls)?.map(Box::new),
         ssh: ssh_profile(&input.ssh, host)?,
     })
 }
@@ -766,59 +839,48 @@ pub struct TypedSecrets<'a> {
     pub ssh_password: &'a str,
     /// SSH 키 암호 칸.
     pub ssh_passphrase: &'a str,
+    /// 클라이언트 인증서의 키 암호 칸(#182).
+    pub client_key_passphrase: &'a str,
 }
 
 /// 프로필을 저장할 때 종류마다 키체인에 할 일.
-pub struct SecretChanges([SecretChange; 3]);
+pub struct SecretChanges([SecretChange; SecretKind::ALL.len()]);
 
 impl SecretChanges {
     /// DB 비밀번호만 바꾼다.
     #[must_use]
     pub fn password(change: SecretChange) -> Self {
-        Self([change, SecretChange::Keep, SecretChange::Keep])
+        let mut changes = Self([const { SecretChange::Keep }; SecretKind::ALL.len()]);
+        changes.0[SecretKind::Password as usize] = change;
+        changes
     }
 
-    /// 새 연결의 종류마다 쓸 비밀값. `None`인 종류는 그대로 둔다(가져오기, #74).
+    /// 새 연결의 종류마다 쓸 비밀값. 없는 종류는 그대로 둔다(가져오기, #74).
     #[must_use]
-    pub fn set(
-        password: Option<Password>,
-        ssh_password: Option<Password>,
-        ssh_passphrase: Option<Password>,
-    ) -> Self {
-        let change =
-            |secret: Option<Password>| secret.map_or(SecretChange::Keep, SecretChange::Set);
-        Self([
-            change(password),
-            change(ssh_password),
-            change(ssh_passphrase),
-        ])
+    pub fn set(secrets: Secrets) -> Self {
+        Self(
+            secrets
+                .into_each()
+                .map(|secret| secret.map_or(SecretChange::Keep, SecretChange::Set)),
+        )
     }
 
     /// 모든 종류의 항목을 지운다(연결을 지울 때).
     #[must_use]
     pub fn delete_all() -> Self {
-        Self([
-            SecretChange::Delete,
-            SecretChange::Delete,
-            SecretChange::Delete,
-        ])
+        Self([const { SecretChange::Delete }; SecretKind::ALL.len()])
     }
 
     /// `kind`에 할 일.
     #[must_use]
     pub fn get(&self, kind: SecretKind) -> &SecretChange {
-        let [password, ssh_password, ssh_passphrase] = &self.0;
-        match kind {
-            SecretKind::Password => password,
-            SecretKind::SshPassword => ssh_password,
-            SecretKind::SshPassphrase => ssh_passphrase,
-        }
+        &self.0[kind as usize]
     }
 }
 
 /// 저장할 때 종류마다 키체인에 할 일을 정한다. `previous`가 `None`이면 새 연결이다.
 ///
-/// 종류마다 [`secret_change`]를 따른다. SSH 인증 방식을 바꾸거나 터널을 끄면 쓰지 않는 종류의 항목을 지운다.
+/// 종류마다 [`secret_change`]를 따른다. SSH 인증 방식을 바꾸거나 터널이나 인증서를 끄면 쓰지 않는 종류의 항목을 지운다.
 #[must_use]
 pub fn secret_changes(
     previous: Option<&ConnectionProfile>,
@@ -830,6 +892,7 @@ pub fn secret_changes(
             SecretKind::Password => typed.password,
             SecretKind::SshPassword => TypedPassword::Typed(typed.ssh_password),
             SecretKind::SshPassphrase => TypedPassword::Typed(typed.ssh_passphrase),
+            SecretKind::ClientKeyPassphrase => TypedPassword::Typed(typed.client_key_passphrase),
         };
         secret_change(
             previous.and_then(|profile| profile.secret_storage(kind)),
@@ -850,11 +913,12 @@ mod tests {
     };
 
     use super::{
-        ConnectionId, ConnectionProfile, ConnectionTag, FieldError, NetworkProfile,
+        ConnectionId, ConnectionProfile, ConnectionTag, FieldError, FieldSection, NetworkProfile,
         PasswordStorage, ProfileInput, ProfileTarget, SecretChange, TlsKind, TypedPassword,
         TypedSecrets, build_profile, connection_label, secret_change, secret_changes,
     };
-    use crate::keychain::SecretKind;
+    use crate::client_cert::{ClientCertInput, ClientCertProfile};
+    use crate::keychain::{SecretKind, Secrets};
     use crate::path::tests::abs;
     use crate::path::{PathError, PathField, PathProblem};
     use crate::ssh::{SshAuthKind, SshAuthProfile, SshInput, SshProfile};
@@ -871,6 +935,7 @@ mod tests {
             password: PasswordStorage::Keychain,
             tls: TlsKind::Disable,
             ca_file: String::new(),
+            client_cert: ClientCertInput::off(),
             path: String::new(),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
@@ -892,6 +957,20 @@ mod tests {
                 secret: PasswordStorage::Keychain,
             },
             ..input(host, "5432")
+        }
+    }
+
+    /// 클라이언트 인증서를 켠 입력값(#182).
+    fn client_cert_input() -> ProfileInput {
+        ProfileInput {
+            tls: TlsKind::Require,
+            client_cert: ClientCertInput {
+                enabled: true,
+                cert_file: format!(" \"{}\" ", abs("client.crt").display()),
+                key_file: " ~/keys/client.key ".into(),
+                secret: PasswordStorage::Keychain,
+            },
+            ..input("db", "5432")
         }
     }
 
@@ -918,7 +997,12 @@ mod tests {
                 let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
 
                 assert_eq!((profile.access, profile.tag), (access, tag));
-                assert_eq!(profile.config(Some(Password::new("pw"))).access, access);
+                assert_eq!(
+                    profile
+                        .config(&Secrets::password(Password::new("pw")))
+                        .access,
+                    access
+                );
             }
         }
     }
@@ -973,7 +1057,7 @@ mod tests {
             build_profile(ConnectionId(1), "postgres", &input).map(|p| network(&p).tls.clone())
         };
         assert_eq!(ca("ca.pem").unwrap_err(), FieldError::RelativeCaFile);
-        assert!(!FieldError::RelativeCaFile.is_ssh());
+        assert_ne!(FieldError::RelativeCaFile.section(), FieldSection::Ssh);
         assert_eq!(
             ca("~/ca.pem").unwrap(),
             TlsMode::VerifyFull {
@@ -1000,7 +1084,7 @@ mod tests {
                 .map(|p| p.ssh().unwrap().auth.clone())
         };
         assert_eq!(key("id").unwrap_err(), FieldError::RelativeKeyFile);
-        assert!(FieldError::RelativeKeyFile.is_ssh());
+        assert_eq!(FieldError::RelativeKeyFile.section(), FieldSection::Ssh);
         assert_eq!(
             key("'~/.ssh/id_ed25519'").unwrap(),
             SshAuthProfile::KeyFile {
@@ -1303,7 +1387,7 @@ mod tests {
             FieldError::EmptySshUser,
             FieldError::EmptyKeyFile,
         ] {
-            assert!(error.is_ssh(), "{error:?}");
+            assert_eq!(error.section(), FieldSection::Ssh, "{error:?}");
         }
         for error in [
             FieldError::EmptyHost,
@@ -1312,7 +1396,7 @@ mod tests {
             FieldError::InstanceWithSsh,
             FieldError::CaFileRequired,
         ] {
-            assert!(!error.is_ssh(), "{error:?}");
+            assert_ne!(error.section(), FieldSection::Ssh, "{error:?}");
         }
     }
 
@@ -1329,7 +1413,7 @@ mod tests {
         assert_eq!(profile.name, "db01:1433/postgres");
         assert_eq!(network(&profile).user, "");
         assert_eq!(profile.password_storage(), None);
-        let config = profile.config(None);
+        let config = profile.config(&Secrets::default());
         assert_eq!(connection_label(&config), "db01:1433/postgres");
         assert!(matches!(
             config.target,
@@ -1340,6 +1424,7 @@ mod tests {
             password: TypedPassword::Typed(""),
             ssh_password: "",
             ssh_passphrase: "",
+            client_key_passphrase: "",
         };
         let changes = secret_changes(Some(&saved), &profile, &typed);
         assert!(matches!(
@@ -1370,12 +1455,126 @@ mod tests {
         );
     }
 
+    /// 경로를 다듬어 저장하고, 연결할 때 `~`를 풀고 키 암호와 함께 드라이버에 넘긴다(#182).
+    #[test]
+    fn client_certificate_reaches_the_driver() {
+        let profile = build_profile(ConnectionId(1), "postgres", &client_cert_input()).unwrap();
+        let expected = ClientCertProfile {
+            cert_file: abs("client.crt"),
+            key_file: "~/keys/client.key".into(),
+            secret: PasswordStorage::Keychain,
+        };
+        assert_eq!(profile.client_cert(), Some(&expected));
+
+        let home = abs("home");
+        let resolved = profile.with_home(Some(&home)).unwrap();
+        let mut secrets = Secrets::password(Password::new("db-pw"));
+        secrets.set(SecretKind::ClientKeyPassphrase, Password::new("key-pw"));
+        let Target::Network(target) = resolved.config(&secrets).target else {
+            panic!("네트워크 대상이어야 한다");
+        };
+        let client = target.client_cert.unwrap();
+        assert_eq!(client.cert_file, abs("client.crt"));
+        assert_eq!(client.key_file, home.join("keys/client.key"));
+        assert_eq!(client.passphrase.expose(), "key-pw");
+        assert_eq!(target.password.expose(), "db-pw");
+
+        // 손으로 고친 상대 경로는 그 연결만 거절한다.
+        let mut hand = profile;
+        if let ProfileTarget::Network(network) = &mut hand.target {
+            network.client_cert.as_mut().unwrap().key_file = "client.key".into();
+        }
+        assert_eq!(
+            hand.with_home(Some(&home)).unwrap_err(),
+            PathError {
+                field: PathField::ClientKey,
+                path: "client.key".into(),
+                problem: PathProblem::Relative,
+            }
+        );
+    }
+
+    #[test]
+    fn client_certificate_fields_are_checked() {
+        type Case = (fn(&mut ProfileInput), FieldError, FieldSection);
+        let build = |change: fn(&mut ProfileInput)| {
+            let mut typed = client_cert_input();
+            change(&mut typed);
+            build_profile(ConnectionId(1), "postgres", &typed)
+        };
+        let cases: [Case; 5] = [
+            (
+                |typed| typed.client_cert.cert_file = " ".into(),
+                FieldError::EmptyClientCert,
+                FieldSection::ClientCert,
+            ),
+            (
+                |typed| typed.client_cert.key_file = "\"\"".into(),
+                FieldError::EmptyClientKey,
+                FieldSection::ClientCert,
+            ),
+            (
+                |typed| typed.client_cert.cert_file = "client.crt".into(),
+                FieldError::RelativeClientCert,
+                FieldSection::ClientCert,
+            ),
+            (
+                |typed| typed.client_cert.key_file = "keys/client.key".into(),
+                FieldError::RelativeClientKey,
+                FieldSection::ClientCert,
+            ),
+            // TLS 칸은 서버 탭에 있다.
+            (
+                |typed| typed.tls = TlsKind::Disable,
+                FieldError::ClientCertWithoutTls,
+                FieldSection::Server,
+            ),
+        ];
+        for (change, error, section) in cases {
+            assert_eq!(build(change).unwrap_err(), error);
+            assert_eq!(error.section(), section, "{error:?}");
+        }
+        // 끈 칸은 보지 않는다.
+        let off = build(|typed| {
+            typed.tls = TlsKind::Disable;
+            typed.client_cert.enabled = false;
+            typed.client_cert.cert_file = "client.crt".into();
+        });
+        assert_eq!(off.unwrap().client_cert(), None);
+    }
+
+    /// 인증서를 끄면 키체인의 키 암호도 지운다.
+    #[test]
+    fn turning_the_client_certificate_off_deletes_its_passphrase() {
+        let kind = SecretKind::ClientKeyPassphrase;
+        let on = build_profile(ConnectionId(1), "postgres", &client_cert_input()).unwrap();
+        let off = build_profile(ConnectionId(1), "postgres", &input("db", "5432")).unwrap();
+        assert_eq!(on.secret_storage(kind), Some(PasswordStorage::Keychain));
+        assert_eq!(off.secret_storage(kind), None);
+        let typed = |passphrase| TypedSecrets {
+            password: TypedPassword::Typed(""),
+            ssh_password: "",
+            ssh_passphrase: "",
+            client_key_passphrase: passphrase,
+        };
+
+        let added = secret_changes(None, &on, &typed("key-pw"));
+        let SecretChange::Set(secret) = added.get(kind) else {
+            panic!("키 암호를 저장해야 한다");
+        };
+        assert_eq!(secret.expose(), "key-pw");
+        let kept = secret_changes(Some(&on), &on, &typed(""));
+        assert!(matches!(kept.get(kind), SecretChange::Keep));
+        let removed = secret_changes(Some(&on), &off, &typed(""));
+        assert!(matches!(removed.get(kind), SecretChange::Delete));
+    }
+
     /// 터널을 쓰는 연결의 설정은 터널을 열기 전에 드라이버가 받지 않는다.
     #[test]
     fn ssh_config_is_not_direct() {
         let route = |typed: &ProfileInput| {
             let profile = build_profile(ConnectionId(1), "postgres", typed).unwrap();
-            match profile.config(None).target {
+            match profile.config(&Secrets::default()).target {
                 Target::Network(network) => network.route,
                 Target::File(_) => panic!("네트워크 대상이어야 한다"),
             }
@@ -1388,9 +1587,14 @@ mod tests {
     #[test]
     fn ssh_config_uses_secret() {
         let mut typed = ssh_input("db.internal");
-        let secret = || Password::new("ssh-s3cr3t");
+        // 쓰는 방식의 비밀값만 고른다.
+        let secrets = Secrets::from_iter([
+            (SecretKind::Password, Password::new("db-pw")),
+            (SecretKind::SshPassword, Password::new("ssh-s3cr3t")),
+            (SecretKind::SshPassphrase, Password::new("ssh-phrase")),
+        ]);
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
-        let config = profile.ssh_config(Some(secret())).unwrap();
+        let config = profile.ssh_config(&secrets).unwrap();
         assert_eq!(
             (config.host.as_str(), config.port, config.user.as_str()),
             ("bastion.example.com", 2222, "dev")
@@ -1399,15 +1603,15 @@ mod tests {
 
         typed.ssh.auth = SshAuthKind::Key;
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
-        let config = profile.ssh_config(Some(secret())).unwrap();
+        let config = profile.ssh_config(&secrets).unwrap();
         assert!(matches!(
             config.auth,
             SshAuth::KeyFile { path, passphrase }
-                if path == abs("id_ed25519") && passphrase.expose() == "ssh-s3cr3t"
+                if path == abs("id_ed25519") && passphrase.expose() == "ssh-phrase"
         ));
 
         let plain = build_profile(ConnectionId(1), "postgres", &input("db", "5432")).unwrap();
-        assert!(plain.ssh_config(Some(secret())).is_none());
+        assert!(plain.ssh_config(&secrets).is_none());
     }
 
     #[test]
@@ -1461,14 +1665,17 @@ mod tests {
 
         assert_eq!(profile.name, "C:\\data\\app.db");
         assert_eq!(profile.target(), "C:\\data\\app.db");
-        assert_eq!(connection_label(&profile.config(None)), "C:\\data\\app.db");
+        assert_eq!(
+            connection_label(&profile.config(&Secrets::default())),
+            "C:\\data\\app.db"
+        );
     }
 
     #[test]
     fn file_config_has_no_password() {
         let profile = build_profile(ConnectionId(1), "sqlite", &file_input("app.db")).unwrap();
 
-        let config = profile.config(Some(Password::new("ignored")));
+        let config = profile.config(&Secrets::password(Password::new("ignored")));
 
         match config.target {
             Target::File(FileTarget { path }) => assert_eq!(path, PathBuf::from("app.db")),
@@ -1485,9 +1692,12 @@ mod tests {
             build_profile(ConnectionId(1), "postgres", &input("localhost", "5432")).unwrap();
         profile.commit = CommitMode::Manual;
 
-        assert_eq!(profile.config(None).commit, CommitMode::Manual);
+        assert_eq!(
+            profile.config(&Secrets::default()).commit,
+            CommitMode::Manual
+        );
         profile.access = AccessMode::ReadOnly;
-        assert_eq!(profile.config(None).commit, CommitMode::Auto);
+        assert_eq!(profile.config(&Secrets::default()).commit, CommitMode::Auto);
         assert_eq!(profile.commit, CommitMode::Manual);
     }
 
@@ -1496,7 +1706,7 @@ mod tests {
         let profile =
             build_profile(ConnectionId(1), "postgres", &input("localhost", "5432")).unwrap();
 
-        let config = profile.config(Some(Password::new(" pw ")));
+        let config = profile.config(&Secrets::password(Password::new(" pw ")));
 
         let Target::Network(target) = config.target else {
             panic!("네트워크 대상이어야 한다");
@@ -1507,7 +1717,7 @@ mod tests {
             (&*target.host, target.port, &*target.user, &*target.database),
             ("localhost", 5432, "postgres", "postgres")
         );
-        let Target::Network(empty) = profile.config(None).target else {
+        let Target::Network(empty) = profile.config(&Secrets::default()).target else {
             panic!("네트워크 대상이어야 한다");
         };
         assert_eq!(empty.password.expose(), "");
@@ -1583,11 +1793,16 @@ mod tests {
             password: TypedPassword::Typed("db-pw"),
             ssh_password: typed_ssh.0,
             ssh_passphrase: typed_ssh.1,
+            client_key_passphrase: "",
         };
         let changes = secret_changes(previous.as_ref(), &build(next), &typed);
-        SecretKind::ALL
-            .map(|kind| shown(changes.get(kind)))
-            .join(" ")
+        [
+            SecretKind::Password,
+            SecretKind::SshPassword,
+            SecretKind::SshPassphrase,
+        ]
+        .map(|kind| shown(changes.get(kind)))
+        .join(" ")
     }
 
     #[test]
