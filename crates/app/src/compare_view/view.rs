@@ -17,6 +17,7 @@ use gpui_kit::{
 
 use super::table::{ddl_label, relation_text};
 use super::{CompareEvent, CompareView, Outcome, SIDES, Stage, scope_note, version_note};
+use crate::choice::LABEL_WIDTH;
 use crate::server_names::{Names, labeled_row, name_box};
 use crate::transfer::Asked;
 
@@ -102,15 +103,27 @@ impl CompareView {
                 labeled_row(base.get()).child(Label::new(base_name).id("compare-base").truncate()),
             )
             .child(
-                labeled_row(target.get()).items_start().child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(boxes)
-                        .child(action),
-                ),
+                // 상자가 여러 줄이 되어도 이름표는 첫 줄의 가운데에 맞춘다.
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        h_flex()
+                            .w(LABEL_WIDTH)
+                            .h_8()
+                            .flex_none()
+                            .items_center()
+                            .child(target.get()),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(boxes)
+                            .child(action),
+                    ),
             )
             .children(
                 hint.map(|(text, color)| Label::new(text).id("compare-hint").text_color(color)),
