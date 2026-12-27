@@ -78,6 +78,19 @@ pub fn danger_text(theme: &Theme) -> Hsla {
     )
 }
 
+/// 그래프의 선 색: 파랑, 주황, 청록. 테마의 차트 색은 모두 파랑이라 선끼리 가려지지 않는다.
+///
+/// 셋은 색각이 달라도 서로 가려지게 고른 값이고, 밝은 바탕과 어두운 바탕에 다른 값을 쓴다. 주황과 청록은 밝은 바탕에서 대비가
+/// 낮으므로 범례에 이름과 값을 글로 함께 적는다.
+pub fn chart_colors(theme: &Theme) -> [Hsla; 3] {
+    let colors = if theme.is_dark() {
+        [0x0033_8ced, 0x00e7_6624, 0x0000_a888]
+    } else {
+        [0x0025_7de0, 0x00f4_7230, 0x0000_b894]
+    };
+    colors.map(|color| gpui_kit::rgb(color).into())
+}
+
 /// [`readable_shade`]가 글자색을 옮기는 걸음 수.
 const SHADE_STEPS: u8 = 20;
 

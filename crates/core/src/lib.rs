@@ -34,6 +34,7 @@ mod paste;
 mod plan;
 mod result;
 mod schema_map;
+mod server_status;
 mod sql_check;
 mod stats;
 mod table_design;
@@ -138,6 +139,9 @@ pub use result::{
     ResultRows, SortDirection,
 };
 pub use schema_map::{LinkRow, MappedTable, SchemaMap, TableLink, links_of};
+pub use server_status::{
+    StatusGraph, StatusLine, StatusSample, StatusSource, StatusUnit, status_values,
+};
 pub use sql_check::{
     ClientCopy, ColumnClauses, CountScope, MASKED_VALUE, Risk, RiskKind, ServerMatching, ServerSql,
     ServerView, ServerViewGap, SqlDialect, StatementInsertion, TableClauses, begins_implicitly,

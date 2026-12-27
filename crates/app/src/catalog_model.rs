@@ -4,7 +4,9 @@
 //! 연결할 때 만들고 연결을 버릴 때 함께 버린다. 버리면 트리 연결을 맺던 일도 멈추고, 맺었으면 닫히고, 결과를
 //! 받던 작업도 멈춘다. 그래서 다시 연결했을 때 옛 연결의 늦은 결과가 새 모델에 붙지 않는다.
 
-use dadb_core::{QueryError, SessionTools, SqlDialect};
+use std::sync::Arc;
+
+use dadb_core::{QueryError, SessionTools, SqlDialect, StatusGraph};
 use gpui_kit::{Context, EventEmitter, Task};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -146,6 +148,16 @@ impl CatalogModel {
         match &self.link {
             CatalogLink::Open(session) => session.session_tools(),
             CatalogLink::Connecting(_) | CatalogLink::Unavailable(_) => SessionTools::None,
+        }
+    }
+
+    /// 서버 상태로 그릴 그래프(#176). 볼 것이 없거나 트리 연결이 열리기 전이면 `None`이다.
+    pub fn status_graphs(&self) -> Option<&Arc<[StatusGraph]>> {
+        match &self.link {
+            CatalogLink::Open(session) => {
+                Some(session.status_graphs()).filter(|graphs| !graphs.is_empty())
+            }
+            CatalogLink::Connecting(_) | CatalogLink::Unavailable(_) => None,
         }
     }
 

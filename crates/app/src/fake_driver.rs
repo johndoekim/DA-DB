@@ -82,9 +82,9 @@ use dadb_core::{
     ObjectInfo, ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
     RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
     SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop, SessionTools,
-    SqlDialect, SshFailure, StopOutcome, TableLink, TableShape, Target, TargetForm, Time,
-    TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch, Transport, VIEW_LIMITS,
-    Value, begins_implicitly, rank_names,
+    SqlDialect, SshFailure, StatusGraph, StatusSample, StopOutcome, TableLink, TableShape, Target,
+    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
+    Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
 };
 use tokio::sync::Notify;
 
@@ -118,6 +118,10 @@ pub struct FakeCatalog {
     pub activity: Activity,
     /// 다른 세션을 멈추라고 했을 때의 답(#175).
     pub stop_outcome: StopOutcome,
+    /// 서버 상태로 그릴 그래프(#176). 비어 있으면 메뉴가 없다.
+    pub status_graphs: Vec<StatusGraph>,
+    /// 앞에서부터 꺼내 줄 표본. 마지막 것은 남아 되풀이한다.
+    pub status_samples: VecDeque<StatusSample>,
     /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
     pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
@@ -148,6 +152,8 @@ impl FakeCatalog {
             outlines: HashMap::new(),
             activity: Activity::default(),
             stop_outcome: StopOutcome::Sent,
+            status_graphs: Vec::new(),
+            status_samples: VecDeque::new(),
         }
     }
 
@@ -1235,6 +1241,21 @@ impl Connection for FakeConnection {
     async fn activity(&mut self) -> Result<Activity, QueryError> {
         self.catalog_call("activity".to_owned()).await?;
         Ok(self.catalog().activity.clone())
+    }
+
+    fn status_graphs(&self) -> Vec<StatusGraph> {
+        self.catalog().status_graphs.clone()
+    }
+
+    async fn status_sample(&mut self) -> Result<StatusSample, QueryError> {
+        self.catalog_call("status".to_owned()).await?;
+        let samples = &mut self.catalog().status_samples;
+        let next = if samples.len() > 1 {
+            samples.pop_front()
+        } else {
+            samples.front().cloned()
+        };
+        Ok(next.expect("시험이 표본을 넣는다"))
     }
 
     async fn stop_session(

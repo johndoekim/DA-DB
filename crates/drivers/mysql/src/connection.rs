@@ -16,8 +16,8 @@ use dadb_core::{
     NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope, PlanMode, ProductVersion,
     QueryError, ReferencingKey, RelationDetails, RelationInfo, ResultChunk, ResultStream,
     SchemaInfo, SchemaMap, SchemaOutline, ServerError, ServerMessage, SessionKey, SessionStop,
-    SessionTools, SqlDialect, StopOutcome, TableShape, TransactionStatus, TransactionWatch,
-    Transport, Value, is_read_only_sql, tr,
+    SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome, TableShape,
+    TransactionStatus, TransactionWatch, Transport, Value, is_read_only_sql, tr,
 };
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
@@ -34,6 +34,7 @@ use crate::error::{lost, query_error, server_error, unexpected};
 use crate::handshake::{Established, Flavor};
 use crate::outline::{self, Offered};
 use crate::packet::Packets;
+use crate::status;
 use crate::stream::Stream;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를 이만큼으로 막는다.
@@ -544,6 +545,15 @@ impl Connection for MySqlConnection {
 
     fn session_tools(&self) -> SessionTools {
         SessionTools::CancelAndEnd
+    }
+
+    fn status_graphs(&self) -> Vec<StatusGraph> {
+        status::graphs(self.flavor)
+    }
+
+    async fn status_sample(&mut self) -> Result<StatusSample, QueryError> {
+        let flavor = self.flavor;
+        status::sample(self, flavor).await
     }
 
     async fn activity(&mut self) -> Result<Activity, QueryError> {

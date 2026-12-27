@@ -6,6 +6,7 @@
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::activity::{Activity, SessionKey, SessionStop, SessionTools, StopOutcome};
 use crate::backup::{BackupTools, ProductVersion};
@@ -23,6 +24,7 @@ use crate::outline::SchemaOutline;
 use crate::plan::PlanMode;
 use crate::result::{ColumnInfo, ColumnOrigin, OriginName, ResultChunk};
 use crate::schema_map::SchemaMap;
+use crate::server_status::{StatusGraph, StatusSample};
 use crate::sql_check::SqlDialect;
 use crate::table_design::TableShape;
 use crate::transaction::{CommitMode, TransactionWatch};
@@ -420,6 +422,25 @@ pub trait Connection: Send {
     ) -> Result<StopOutcome, QueryError> {
         let _ = (key, stop);
         Ok(StopOutcome::Gone)
+    }
+
+    /// 서버 상태로 그릴 그래프(#176). 연결을 맺은 뒤 바뀌지 않는다. 기본값은 없음이고, 그러면 화면은 메뉴를 보이지 않고
+    /// [`Connection::status_sample`]을 부르지 않는다.
+    fn status_graphs(&self) -> Vec<StatusGraph> {
+        Vec::new()
+    }
+
+    /// 지금의 서버 상태(#176). 값은 [`Connection::status_graphs`]의 선의 순서다. 되풀이해 부르므로 서버에 부담이 적은 조회만
+    /// 한다.
+    ///
+    /// # Errors
+    ///
+    /// [`Connection::schemas`]와 같다.
+    async fn status_sample(&mut self) -> Result<StatusSample, QueryError> {
+        Ok(StatusSample {
+            taken: Instant::now(),
+            values: Vec::new(),
+        })
     }
 
     /// 결과 열마다 출처의 이름(#70). `columns`와 같은 순서이고, 출처가 없거나 찾지 못한 열(그사이 지운 테이블 등)은

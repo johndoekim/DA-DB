@@ -17,9 +17,9 @@ use dadb_core::{
     DdlTarget, EditTarget, Execution, FoundName, FoundRows, ImportTarget, Link, LinkedRelation,
     NameQuery, NotEditable, ObjectDetail, ObjectGroup, ObjectInfo, ObjectScope, OtherDatabases,
     QueryError, RelationDetails, RelationInfo, RelationKind, SchemaInfo, SchemaMap, SchemaOutline,
-    SessionKey, SessionStop, SessionTools, SqlDialect, StopOutcome, TableDesign, Tunnel, Value,
-    ValueSearch, columns_probe_sql, edit_relation, edit_target, linked_relation, relation_links,
-    row_keys, tr,
+    SessionKey, SessionStop, SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome,
+    TableDesign, Tunnel, Value, ValueSearch, columns_probe_sql, edit_relation, edit_target,
+    linked_relation, relation_links, row_keys, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -108,6 +108,8 @@ pub enum LoadTarget {
     },
     /// 서버의 세션과 락(#175).
     Activity,
+    /// 지금의 서버 상태(#176).
+    ServerStatus,
     /// 다른 세션의 쿼리를 취소하거나 세션을 끊는다(#175).
     StopSession { key: SessionKey, stop: SessionStop },
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
@@ -203,6 +205,8 @@ pub enum Loaded {
     SchemaOutline(Box<SchemaOutline>),
     /// 서버의 세션과 락(#175).
     Activity(Box<Activity>),
+    /// 지금의 서버 상태(#176).
+    ServerStatus(StatusSample),
     /// 다른 세션을 멈추라고 한 결과(#175).
     Stopped(StopOutcome),
     /// 다른 DB로 옮길 테이블이나 뷰의 열(#170).
@@ -240,6 +244,8 @@ pub struct CatalogSession {
     other_databases: OtherDatabases,
     /// 서버의 다른 세션에 할 수 있는 일. 묶음과 함께 읽었다.
     session_tools: SessionTools,
+    /// 서버 상태로 그릴 그래프. 묶음과 함께 읽었다. 없으면 비어 있다.
+    status_graphs: Arc<[StatusGraph]>,
     /// 명령 채널을 열어 두는 유일한 송신자. [`CatalogHandle`]은 약한 송신자만 든다.
     _commands: UnboundedSender<Command>,
 }
@@ -262,6 +268,11 @@ impl CatalogSession {
     /// 서버의 다른 세션에 할 수 있는 일(#175).
     pub fn session_tools(&self) -> SessionTools {
         self.session_tools
+    }
+
+    /// 서버 상태로 그릴 그래프(#176).
+    pub fn status_graphs(&self) -> &Arc<[StatusGraph]> {
+        &self.status_graphs
     }
 }
 
@@ -308,6 +319,7 @@ pub(crate) fn start(
         .with_scopes(|group| connection.name_scope(group));
     let other_databases = connection.other_databases();
     let session_tools = connection.session_tools();
+    let status_graphs = connection.status_graphs().into();
     let gate = CancelGate::new(connection.cancel_handle());
     let (commands, command_rx) = unbounded_channel();
     let (event_tx, events) = unbounded_channel();
@@ -327,6 +339,7 @@ pub(crate) fn start(
         groups,
         other_databases,
         session_tools,
+        status_graphs,
         _commands: commands,
     };
     (session, events)
@@ -424,6 +437,11 @@ async fn serve(
     }
 }
 
+async fn read_activity(connection: &mut dyn Connection) -> Result<Loaded, QueryError> {
+    let activity = connection.activity().await?;
+    Ok(Loaded::Activity(Box::new(activity)))
+}
+
 async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<Loaded, QueryError> {
     match target {
         LoadTarget::Schemas => connection.schemas().await.map(Loaded::Schemas),
@@ -503,10 +521,8 @@ async fn fetch(connection: &mut dyn Connection, target: &LoadTarget) -> Result<L
                 .await?;
             Ok(Loaded::SchemaOutline(Box::new(outline)))
         }
-        LoadTarget::Activity => {
-            let activity = connection.activity().await?;
-            Ok(Loaded::Activity(Box::new(activity)))
-        }
+        LoadTarget::Activity => read_activity(connection).await,
+        LoadTarget::ServerStatus => connection.status_sample().await.map(Loaded::ServerStatus),
         LoadTarget::StopSession { key, stop } => connection
             .stop_session(key, *stop)
             .await
