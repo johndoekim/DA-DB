@@ -128,6 +128,7 @@ mod tests {
                 tls: TlsMode::Disable,
                 client_cert: None,
                 ssh: None,
+                proxy: None,
             }),
             access,
             tag: ConnectionTag::Untagged,

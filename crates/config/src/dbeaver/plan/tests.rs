@@ -11,6 +11,7 @@ use super::*;
 use crate::client_cert::ClientCertProfile;
 use crate::dbeaver::test_workspace;
 use crate::profile::{ProfileTarget, SecretChange};
+use crate::proxy::{ProxyLoginProfile, ProxyProfile};
 use crate::ssh::SshAuthProfile;
 
 fn network(port: u16) -> TargetForm {
@@ -659,6 +660,13 @@ fn unsupported_tunnels_are_blocked() {
                 ),
             ),
             (
+                "other",
+                &pg(
+                    "other",
+                    r#", "handlers": {"kubernetes": {"enabled": true, "properties": {}}}"#,
+                ),
+            ),
+            (
                 "off",
                 &pg(
                     "off",
@@ -676,13 +684,80 @@ fn unsupported_tunnels_are_blocked() {
         "SSH 점프 서버 1의 설정이 없어 옮기지 못합니다"
     );
     assert!(blocked(&plan, "remote").contains("원격 주소"));
+    assert_eq!(blocked(&plan, "proxy"), "프록시 호스트를 입력하세요");
     assert_eq!(
-        blocked(&plan, "proxy"),
-        "네트워크 처리기(socks_proxy)는 옮기지 못합니다"
+        blocked(&plan, "other"),
+        "네트워크 처리기(kubernetes)는 옮기지 못합니다"
     );
     assert!(profile(&plan, "off").ssh().is_none(), "꺼진 처리기는 무시");
     // 사용자가 없으면 대화상자와 같은 검증으로 막는다.
     assert_eq!(blocked(&plan, "none"), "SSH 사용자를 입력하세요");
+}
+
+/// 프록시의 주소와 계정을 옮긴다(#184). SSH 터널과 함께 쓴 것도 옮긴다.
+#[test]
+fn socks_proxy_is_mapped() {
+    let handler = |more: &str| {
+        format!(
+            r#"{{"type": "PROXY", "enabled": true, "save-password": true, "properties": {{"socks-host": "proxy.example" {more}}}}}"#
+        )
+    };
+    let proxied = |handler: &str| format!(r#", "handlers": {{"socks_proxy": {handler}}}"#);
+    let plan = plan(
+        &source(&[
+            (
+                "full",
+                &pg("full", &proxied(&handler(r#", "socks-port": 1081.0"#))),
+            ),
+            ("open", &pg("open", &proxied(&handler("")))),
+            ("lost", &pg("lost", &proxied(&handler("")))),
+            (
+                "both",
+                &pg(
+                    "both",
+                    &ssh(r#", "authType": "AGENT", "user": "dev""#).replacen(
+                        r#""handlers": {"#,
+                        &format!(r#""handlers": {{"socks_proxy": {}, "#, handler("")),
+                        1,
+                    ),
+                ),
+            ),
+        ]),
+        Some(
+            r#"{"full": {"network/socks_proxy": {"user": "socks", "password": "proxy-pw"}},
+                "lost": {"network/socks_proxy": {"user": "socks"}}}"#,
+        ),
+    );
+
+    let proxy = |name| profile(&plan, name).proxy().unwrap();
+    let login = |secret| {
+        Some(ProxyLoginProfile {
+            user: "socks".into(),
+            secret,
+        })
+    };
+    assert_eq!(
+        *proxy("full"),
+        ProxyProfile {
+            host: "proxy.example".into(),
+            port: 1081,
+            login: login(PasswordStorage::Keychain),
+        }
+    );
+    let secret =
+        |name| (item(&plan, name).secrets.get(SecretKind::ProxyPassword)).map(Password::expose);
+    assert_eq!(secret("full"), Some("proxy-pw"));
+    assert_eq!((proxy("open").port, &proxy("open").login), (1080, &None));
+    assert_eq!(proxy("lost").login, login(PasswordStorage::Ask));
+    assert_eq!(secret("lost"), None);
+    let asks =
+        |name| (item(&plan, name).notes.iter()).any(|note| note.contains("프록시 비밀번호가 없어"));
+    assert_eq!(
+        [asks("full"), asks("open"), asks("lost")],
+        [false, false, true]
+    );
+    assert_eq!(proxy("both").host, "proxy.example");
+    assert!(profile(&plan, "both").ssh().is_some());
 }
 
 /// 에이전트에는 비밀값이 없다. 저장된 것이 남아 있어도 옮기지 않는다.

@@ -414,7 +414,9 @@ pub fn check_ssh_server(input: &SshServerInput) -> Result<SshServerProfile, Fiel
 mod tests {
     use std::path::Path;
 
-    use dadb_core::{AccessMode, CommitMode, ConnectionConfig, LoginMethod, Target, TargetKind};
+    use dadb_core::{
+        AccessMode, CommitMode, ConnectionConfig, LoginMethod, Target, TargetKind, TunnelConfig,
+    };
 
     use super::*;
     use crate::client_cert::ClientCertInput;
@@ -424,6 +426,7 @@ mod tests {
         ConnectionId, ConnectionProfile, ConnectionTag, ProfileInput, SecretChange, TlsKind,
         TypedJump, TypedPassword, TypedSecrets, build_profile, secret_changes,
     };
+    use crate::proxy::ProxyInput;
 
     fn server(host: &str, auth: SshAuthKind, secret: PasswordStorage) -> SshServerProfile {
         check_ssh_server(&SshServerInput {
@@ -481,6 +484,7 @@ mod tests {
                 },
                 jumps,
             },
+            proxy: ProxyInput::off(),
         };
         build_profile(ConnectionId(1), "postgres", &input).unwrap()
     }
@@ -493,6 +497,7 @@ mod tests {
     ) -> Vec<String> {
         let typed = TypedSecrets {
             password: TypedPassword::Typed(""),
+            proxy_password: "",
             ssh_password: "",
             ssh_passphrase: "",
             client_key_passphrase: "",
@@ -641,7 +646,9 @@ mod tests {
             .map(|kind| (kind, Password::new(format!("{kind:?}"))))
             .collect();
 
-        let config = saved.ssh_config(&secrets).unwrap();
+        let Some(TunnelConfig::Ssh(config)) = saved.tunnel_config(&secrets) else {
+            panic!("SSH 터널이어야 한다");
+        };
 
         let secret = |server: &SshServer| match &server.auth {
             SshAuth::Password(secret) => format!("{} {}", server.host, secret.expose()),

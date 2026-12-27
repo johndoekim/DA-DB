@@ -15,9 +15,7 @@ use dadb_config::{
     ConnectionId, ConnectionProfile, PasswordStorage, ProfileInput, SecretChange, SecretKind,
     Secrets, build_profile,
 };
-use dadb_core::{
-    ConnectError, Driver, Password, SshFailure, TargetKind, Text, TunnelConfig, tr, tr_format,
-};
+use dadb_core::{ConnectError, Driver, Password, SshFailure, TargetKind, Text, tr, tr_format};
 use gpui_kit::component::input::Enter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
@@ -376,6 +374,9 @@ fn asked_label(kind: SecretKind) -> &'static str {
                 "Client key passphrase for the test"
             )
         }
+        SecretKind::ProxyPassword => {
+            tr!("테스트에 쓸 프록시 비밀번호", "Proxy password for the test")
+        }
         SecretKind::JumpPassword(_) => {
             tr!(
                 "테스트에 쓸 점프 서버 비밀번호",
@@ -398,6 +399,7 @@ fn asked_field_id(kind: SecretKind) -> ElementId {
         SecretKind::SshPassword => "conn-form-test-ssh-password".into(),
         SecretKind::SshPassphrase => "conn-form-test-ssh-passphrase".into(),
         SecretKind::ClientKeyPassphrase => "conn-form-test-cert-passphrase".into(),
+        SecretKind::ProxyPassword => "conn-form-test-proxy-password".into(),
         SecretKind::JumpPassword(slot) => jump_id("conn-form-test-jump-password", slot),
         SecretKind::JumpPassphrase(slot) => jump_id("conn-form-test-jump-passphrase", slot),
     }
@@ -428,9 +430,9 @@ async fn connect_once(
         }
     }
     let config = profile.config(&known);
-    let tunnel = profile.ssh_config(&known).map(|config| TunnelRequest {
+    let tunnel = (profile.tunnel_config(&known)).map(|config| TunnelRequest {
         opener: tunnels,
-        config: TunnelConfig::Ssh(config),
+        config,
     });
     match session::try_connect(driver, config, tunnel).await {
         Ok(()) => TestOutcome::Passed,

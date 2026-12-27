@@ -18,8 +18,9 @@ use std::sync::Arc;
 
 use dadb_config::{
     ClientCertInput, ConnectionId, ConnectionProfile, ConnectionTag, FieldError, FieldSection,
-    JumpSlot, NetworkProfile, PasswordStorage, ProfileInput, ProfileTarget, SecretChanges,
-    SecretKind, Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile, secret_changes,
+    JumpSlot, NetworkProfile, PasswordStorage, ProfileInput, ProfileTarget, ProxyInput,
+    SecretChanges, SecretKind, Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile,
+    secret_changes,
 };
 use dadb_core::{
     AccessMode, ClientCertSupport, CommitMode, CreateFileError, Driver, HostForm, LoginMethod,
@@ -440,6 +441,7 @@ impl ConnectionForm {
             tag: self.tag,
             commit: self.commit,
             ssh: self.ssh.read(cx).input(cx),
+            proxy: ProxyInput::off(),
         }
     }
 
@@ -664,6 +666,7 @@ impl ConnectionForm {
         let jumps = ssh.typed_jumps();
         let typed = TypedSecrets {
             password: self.typed_password_change(&password),
+            proxy_password: "",
             ssh_password: &ssh.typed_password(cx),
             ssh_passphrase: &ssh.typed_passphrase(cx),
             client_key_passphrase: &self.client_cert.read(cx).typed_passphrase(cx),
@@ -686,7 +689,7 @@ impl ConnectionForm {
         self.error = error;
         if let Some(error) = error {
             self.tab = match error.section() {
-                FieldSection::Server => FormTab::Connection,
+                FieldSection::Server | FieldSection::Proxy => FormTab::Connection,
                 FieldSection::Ssh => FormTab::Ssh,
                 FieldSection::ClientCert => FormTab::ClientCert,
             };
@@ -1667,6 +1670,7 @@ fn secret_field_label(kind: SecretKind) -> &'static str {
         SecretKind::SshPassword => tr!("SSH 비밀번호", "SSH password"),
         SecretKind::SshPassphrase => tr!("SSH 키 암호", "SSH key passphrase"),
         SecretKind::ClientKeyPassphrase => tr!("인증서 키 암호", "Client key passphrase"),
+        SecretKind::ProxyPassword => tr!("프록시 비밀번호", "Proxy password"),
         SecretKind::JumpPassword(_) => tr!("점프 서버 비밀번호", "Jump server password"),
         SecretKind::JumpPassphrase(_) => tr!("점프 서버 키 암호", "Jump key passphrase"),
     }
@@ -1679,6 +1683,7 @@ fn secret_field_id(kind: SecretKind) -> ElementId {
         SecretKind::SshPassword => "conn-prompt-ssh-password".into(),
         SecretKind::SshPassphrase => "conn-prompt-ssh-passphrase".into(),
         SecretKind::ClientKeyPassphrase => "conn-prompt-cert-passphrase".into(),
+        SecretKind::ProxyPassword => "conn-prompt-proxy-password".into(),
         SecretKind::JumpPassword(slot) => jump_id("conn-prompt-jump-password", slot),
         SecretKind::JumpPassphrase(slot) => jump_id("conn-prompt-jump-passphrase", slot),
     }

@@ -1,7 +1,7 @@
 # DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있다.
 # 화면 확인용 예시(scripts/fixtures/dbeaver_seed, capture_app.ps1 -Seed, #74). DBeaver 가져오기 대화상자에서 같은 이름의 연결
 # 행(분석)이 처음에 골라지지 않는 것을 보려고 둔 연결 하나다. DBeaver 쪽은 scripts/fixtures/dbeaver_workspace다.
-version = 10
+version = 11
 
 [[connections]]
 id = "7401"

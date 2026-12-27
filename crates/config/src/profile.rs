@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
     AccessMode, ClientCert, CommitMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget,
-    Password, Route, SshConfig, Target, TargetKind, TlsMode, split_instance, tr, tr_format,
+    Password, Route, SshConfig, Target, TargetKind, TlsMode, TunnelConfig, split_instance, tr,
+    tr_format,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,7 @@ use crate::keychain::{SecretKind, Secrets};
 use crate::path::{
     PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
 };
+use crate::proxy::{ProxyInput, ProxyProfile, proxy_profile};
 use crate::ssh::{JumpSlot, SshAuthProfile, SshInput, SshProfile, SshServerProfile, ssh_profile};
 
 /// 저장된 연결의 id. 이름을 바꿔도 바뀌지 않아서 키체인 항목 이름에 쓴다.
@@ -245,11 +247,13 @@ pub struct NetworkProfile {
     pub client_cert: Option<Box<ClientCertProfile>>,
     /// SSH 터널. 있으면 `host`와 `port`는 SSH 서버에서 본 주소다.
     pub ssh: Option<Box<SshProfile>>,
+    /// 이 PC에서 가장 먼저 거칠 SOCKS5 프록시(#184, 형식 11). 터널이 없으면 `host`와 `port`는 프록시에서 본 주소다.
+    pub proxy: Option<Box<ProxyProfile>>,
 }
 
 impl ConnectionProfile {
     /// 이 설정에서 DB 이름만 `database`로 바꾼 것(#161). 서버의 다른 DB를 열 때 쓴다. 저장하지 않는다. 읽기 전용, 태그, TLS,
-    /// SSH 터널은 그대로다. 파일 대상은 바뀌지 않는다.
+    /// SSH 터널, 프록시는 그대로다. 파일 대상은 바뀌지 않는다.
     #[must_use]
     pub fn with_database(mut self, database: &str) -> Self {
         if let ProfileTarget::Network(network) = &mut self.target {
@@ -295,6 +299,12 @@ impl ConnectionProfile {
         (self.network()).and_then(|network| network.client_cert.as_deref())
     }
 
+    /// 프록시 설정.
+    #[must_use]
+    pub fn proxy(&self) -> Option<&ProxyProfile> {
+        self.network().and_then(|network| network.proxy.as_deref())
+    }
+
     /// 비밀번호를 두는 곳. 파일 대상과 Windows 계정으로 로그인하는 연결은 비밀번호가 없어 `None`이다.
     #[must_use]
     pub fn password_storage(&self) -> Option<PasswordStorage> {
@@ -326,6 +336,9 @@ impl ConnectionProfile {
                 .filter(|_| self.ssh_secret_kind() == Some(kind))
                 .map(|ssh| ssh.server.secret),
             SecretKind::ClientKeyPassphrase => self.client_cert().map(|client| client.secret),
+            SecretKind::ProxyPassword => (self.proxy())
+                .and_then(|proxy| proxy.login.as_ref())
+                .map(|login| login.secret),
             SecretKind::JumpPassword(slot) | SecretKind::JumpPassphrase(slot) => self
                 .jump(slot)
                 .filter(|jump| jump.auth.jump_secret(slot) == Some(kind))
@@ -333,19 +346,20 @@ impl ConnectionProfile {
         }
     }
 
-    /// 이 연결이 쓰는 비밀값의 종류. 화면에 묻는 순서대로다: DB 비밀번호, 거칠 순서대로 점프 서버, SSH 서버, 인증서의 키 암호.
+    /// 이 연결이 쓰는 비밀값의 종류. 화면에 묻는 순서대로다: DB 비밀번호, 거칠 순서대로 프록시와 점프 서버와 SSH 서버, 인증서의
+    /// 키 암호.
     #[must_use]
     pub fn secret_kinds(&self) -> Vec<SecretKind> {
-        let password = self.password_storage().map(|_| SecretKind::Password);
+        let used = |kind: SecretKind| self.secret_storage(kind).map(|_| kind);
         let jumps = self.ssh().into_iter().flat_map(|ssh| {
             (ssh.jumps.iter()).filter_map(|jump| jump.server.auth.jump_secret(jump.slot))
         });
-        let client = self.client_cert().map(|_| SecretKind::ClientKeyPassphrase);
-        password
+        used(SecretKind::Password)
             .into_iter()
+            .chain(used(SecretKind::ProxyPassword))
             .chain(jumps)
             .chain(self.ssh_secret_kind())
-            .chain(client)
+            .chain(used(SecretKind::ClientKeyPassphrase))
             .collect()
     }
 
@@ -399,16 +413,19 @@ impl ConnectionProfile {
         Ok(profile)
     }
 
-    /// 터널을 열 때 쓸 설정. `secrets`에서 서버마다 그 비밀번호나 키 암호를 쓴다(없으면 빈 값). 터널을 쓰지 않으면
-    /// `None`이다.
+    /// DB까지 가는 길을 열 때 쓸 설정. `secrets`에서 프록시와 서버마다 그 비밀번호나 키 암호를 쓴다(없으면 빈 값). 바로
+    /// 연결하면 `None`이다.
     #[must_use]
-    pub fn ssh_config(&self, secrets: &Secrets) -> Option<SshConfig> {
-        let ssh = self.ssh()?;
+    pub fn tunnel_config(&self, secrets: &Secrets) -> Option<TunnelConfig> {
+        let proxy = self.proxy().map(|proxy| proxy.to_config(secrets));
+        let Some(ssh) = self.ssh() else {
+            return proxy.map(TunnelConfig::Proxy);
+        };
         let secret = |kind: Option<SecretKind>| {
             kind.map_or_else(|| Password::new(""), |kind| secrets.or_empty(kind))
         };
-        Some(SshConfig {
-            proxy: None,
+        Some(TunnelConfig::Ssh(SshConfig {
+            proxy,
             jumps: (ssh.jumps.iter())
                 .map(|jump| {
                     let kind = jump.server.auth.jump_secret(jump.slot);
@@ -418,13 +435,13 @@ impl ConnectionProfile {
             server: ssh
                 .server
                 .to_server(secret(ssh.server.auth.server_secret())),
-        })
+        }))
     }
 
     /// 드라이버에 넘길 연결 설정. 네트워크 대상은 `secrets`의 비밀번호와 클라이언트 인증서의 키 암호를 쓰고(없으면 빈 값),
     /// 파일 대상은 비밀값을 받지 않는다.
     ///
-    /// 터널을 쓰는 연결의 길은 [`Route::Unopened`]다. 부르는 쪽이 터널을 열어 길을 바꾼다. 바꾸지 않으면
+    /// 터널이나 프록시를 쓰는 연결의 길은 [`Route::Unopened`]다. 부르는 쪽이 길을 열어 바꾼다. 바꾸지 않으면
     /// 드라이버가 연결하지 않는다.
     #[must_use]
     pub fn config(&self, secrets: &Secrets) -> ConnectionConfig {
@@ -437,9 +454,9 @@ impl ConnectionProfile {
                 password: secrets.or_empty(SecretKind::Password),
                 database: network.database.clone(),
                 tls: network.tls.clone(),
-                route: match network.ssh {
-                    Some(_) => Route::Unopened,
-                    None => Route::Direct,
+                route: match (&network.ssh, &network.proxy) {
+                    (None, None) => Route::Direct,
+                    _ => Route::Unopened,
                 },
                 client_cert: network.client_cert.as_ref().map(|client| {
                     Box::new(ClientCert {
@@ -506,6 +523,8 @@ pub struct ProfileInput {
     pub commit: CommitMode,
     /// SSH 터널 칸. 네트워크 모양에서만 쓴다.
     pub ssh: SshInput,
+    /// 프록시 칸(#184). 네트워크 모양에서만 쓴다.
+    pub proxy: ProxyInput,
 }
 
 /// 입력값이 연결 정보로 맞지 않는다.
@@ -549,6 +568,18 @@ pub enum FieldError {
     RelativeClientCert,
     /// 클라이언트 인증서의 개인 키 파일이 상대 경로다.
     RelativeClientKey,
+    /// 프록시 호스트가 비었다(#184).
+    EmptyProxyHost,
+    /// 프록시 호스트에 접속 주소(`…://`)나 계정(`…@`)이 들어 있다.
+    BadProxyHost,
+    /// 프록시 포트가 1~65535 숫자가 아니다.
+    BadProxyPort,
+    /// 프록시 비밀번호를 쳤는데 사용자가 비었다.
+    EmptyProxyUser,
+    /// 유닉스 소켓 경로를 프록시와 함께 썼다.
+    SocketWithProxy,
+    /// 인스턴스 이름(`서버\\인스턴스`)을 프록시와 함께 썼다.
+    InstanceWithProxy,
 }
 
 impl FieldError {
@@ -617,6 +648,28 @@ impl FieldError {
                 "인증서의 키 파일은 절대 경로로 입력하세요(~로 시작해도 됩니다)",
                 "Enter an absolute path for the certificate's key file (it can start with ~)"
             ),
+            Self::EmptyProxyHost => tr!("프록시 호스트를 입력하세요", "Enter a proxy host"),
+            Self::BadProxyHost => tr!(
+                "프록시 호스트에는 주소만 입력하세요(사용자, 비밀번호, '://' 없이)",
+                "Enter only the address as the proxy host (no user, password or '://')"
+            ),
+            Self::BadProxyPort => tr!(
+                "프록시 포트는 1~65535 사이의 숫자로 입력하세요",
+                "Enter a proxy port number from 1 to 65535"
+            ),
+            Self::EmptyProxyUser => tr!(
+                "프록시 사용자를 입력하세요. 로그인하지 않으려면 비밀번호를 지우세요",
+                "Enter a proxy user. To connect without a login, clear the password"
+            ),
+            Self::SocketWithProxy => tr!(
+                "프록시로는 소켓 경로에 연결할 수 없습니다. 호스트 이름을 입력하세요",
+                "A socket path cannot be reached through a proxy. Enter a host name"
+            ),
+            Self::InstanceWithProxy => tr!(
+                "프록시로는 인스턴스의 포트를 찾을 수 없습니다. 인스턴스 이름을 빼고 포트를 입력하세요",
+                "The port of an instance cannot be found through a proxy. Remove the instance \
+                 name and enter the port"
+            ),
         }
     }
 
@@ -634,6 +687,10 @@ impl FieldError {
             | Self::EmptyClientKey
             | Self::RelativeClientCert
             | Self::RelativeClientKey => FieldSection::ClientCert,
+            Self::EmptyProxyHost
+            | Self::BadProxyHost
+            | Self::BadProxyPort
+            | Self::EmptyProxyUser => FieldSection::Proxy,
             Self::EmptyHost
             | Self::BadHost
             | Self::BadPort
@@ -641,6 +698,8 @@ impl FieldError {
             | Self::EmptyPath
             | Self::SocketWithSsh
             | Self::InstanceWithSsh
+            | Self::SocketWithProxy
+            | Self::InstanceWithProxy
             | Self::RelativeCaFile
             | Self::ClientCertWithoutTls => FieldSection::Server,
         }
@@ -656,6 +715,8 @@ pub enum FieldSection {
     Ssh,
     /// 클라이언트 인증서.
     ClientCert,
+    /// 프록시.
+    Proxy,
 }
 
 /// 입력값으로 프로필을 만든다. `input.kind` 모양의 칸만 쓰고 다른 모양의 칸은 버린다. 앞뒤 공백은 지운다.
@@ -669,7 +730,7 @@ pub enum FieldSection {
 /// # Errors
 ///
 /// 네트워크 모양: 호스트가 비었거나 접속 주소·계정이 들어 있거나, 포트가 1~65535 숫자가 아니거나,
-/// "인증서 검증(CA만)"인데 CA 파일이 없으면 [`FieldError`]. 터널을 켰으면 SSH 칸도 본다. 파일 모양: 경로가
+/// "인증서 검증(CA만)"인데 CA 파일이 없으면 [`FieldError`]. 터널이나 프록시를 켰으면 그 칸도 본다. 파일 모양: 경로가
 /// 비었으면 [`FieldError::EmptyPath`].
 pub fn build_profile(
     id: ConnectionId,
@@ -750,6 +811,7 @@ fn network_profile(input: &ProfileInput) -> Result<NetworkProfile, FieldError> {
         tls,
         client_cert: client_cert_profile(&input.client_cert, input.tls)?.map(Box::new),
         ssh: ssh_profile(&input.ssh, host)?,
+        proxy: proxy_profile(&input.proxy, host)?.map(Box::new),
     })
 }
 
@@ -870,6 +932,8 @@ impl<'a> TypedPassword<'a> {
 pub struct TypedSecrets<'a> {
     /// DB 비밀번호.
     pub password: TypedPassword<'a>,
+    /// 프록시 비밀번호 칸(#184).
+    pub proxy_password: &'a str,
     /// SSH 비밀번호 칸(#72 전에는 키 암호와 한 칸이었다).
     pub ssh_password: &'a str,
     /// SSH 키 암호 칸.
@@ -910,6 +974,7 @@ impl<'a> TypedSecrets<'a> {
             SecretKind::SshPassword => TypedPassword::Typed(self.ssh_password),
             SecretKind::SshPassphrase => TypedPassword::Typed(self.ssh_passphrase),
             SecretKind::ClientKeyPassphrase => TypedPassword::Typed(self.client_key_passphrase),
+            SecretKind::ProxyPassword => TypedPassword::Typed(self.proxy_password),
             SecretKind::JumpPassword(slot) => jump(slot, |jump| jump.password),
             SecretKind::JumpPassphrase(slot) => jump(slot, |jump| jump.passphrase),
         }
@@ -953,7 +1018,7 @@ impl SecretChanges {
 
 /// 저장할 때 종류마다 키체인에 할 일을 정한다. `previous`가 `None`이면 새 연결이다.
 ///
-/// 종류마다 [`secret_change`]를 따른다. SSH 인증 방식을 바꾸거나 터널이나 인증서를 끄거나 점프 서버를 빼면 쓰지 않는 종류의
+/// 종류마다 [`secret_change`]를 따른다. SSH 인증 방식을 바꾸거나 터널이나 프록시나 인증서를 끄거나 점프 서버를 빼면 쓰지 않는 종류의
 /// 항목을 지운다.
 #[must_use]
 pub fn secret_changes(
@@ -977,7 +1042,7 @@ mod tests {
 
     use dadb_core::{
         AccessMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget, Password, Route,
-        SshAuth, Target, TargetKind, TlsMode,
+        SshAuth, SshConfig, Target, TargetKind, TlsMode, TunnelConfig,
     };
 
     use super::{
@@ -989,6 +1054,7 @@ mod tests {
     use crate::keychain::{SecretKind, Secrets};
     use crate::path::tests::abs;
     use crate::path::{PathError, PathField, PathProblem};
+    use crate::proxy::ProxyInput;
     use crate::ssh::{
         JumpServers, SshAuthKind, SshAuthProfile, SshInput, SshProfile, SshServerInput,
         SshServerProfile,
@@ -1012,6 +1078,7 @@ mod tests {
             tag: ConnectionTag::Untagged,
             commit: dadb_core::CommitMode::Auto,
             ssh: SshInput::off(),
+            proxy: ProxyInput::off(),
         }
     }
 
@@ -1499,6 +1566,7 @@ mod tests {
         // 키체인에 있던 비밀번호는 지운다.
         let typed = TypedSecrets {
             password: TypedPassword::Typed(""),
+            proxy_password: "",
             ssh_password: "",
             ssh_passphrase: "",
             client_key_passphrase: "",
@@ -1631,6 +1699,7 @@ mod tests {
         assert_eq!(off.secret_storage(kind), None);
         let typed = |passphrase| TypedSecrets {
             password: TypedPassword::Typed(""),
+            proxy_password: "",
             ssh_password: "",
             ssh_passphrase: "",
             client_key_passphrase: passphrase,
@@ -1646,6 +1715,13 @@ mod tests {
         assert!(matches!(kept.get(kind), SecretChange::Keep));
         let removed = secret_changes(Some(&on), &off, &typed(""));
         assert!(matches!(removed.get(kind), SecretChange::Delete));
+    }
+
+    fn ssh_config(profile: &ConnectionProfile, secrets: &Secrets) -> SshConfig {
+        match profile.tunnel_config(secrets) {
+            Some(TunnelConfig::Ssh(config)) => config,
+            _ => panic!("SSH 터널이어야 한다"),
+        }
     }
 
     /// 터널을 쓰는 연결의 설정은 터널을 열기 전에 드라이버가 받지 않는다.
@@ -1673,7 +1749,7 @@ mod tests {
             (SecretKind::SshPassphrase, Password::new("ssh-phrase")),
         ]);
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
-        let config = profile.ssh_config(&secrets).unwrap();
+        let config = ssh_config(&profile, &secrets);
         assert_eq!(
             (
                 config.server.host.as_str(),
@@ -1686,7 +1762,7 @@ mod tests {
 
         typed.ssh.server.auth = SshAuthKind::Key;
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
-        let config = profile.ssh_config(&secrets).unwrap();
+        let config = ssh_config(&profile, &secrets);
         assert!(matches!(
             config.server.auth,
             SshAuth::KeyFile { path, passphrase }
@@ -1694,7 +1770,7 @@ mod tests {
         ));
 
         let plain = build_profile(ConnectionId(1), "postgres", &input("db", "5432")).unwrap();
-        assert!(plain.ssh_config(&secrets).is_none());
+        assert!(plain.tunnel_config(&secrets).is_none());
     }
 
     #[test]
@@ -1874,6 +1950,7 @@ mod tests {
         let previous = previous.map(build);
         let typed = TypedSecrets {
             password: TypedPassword::Typed("db-pw"),
+            proxy_password: "",
             ssh_password: typed_ssh.0,
             ssh_passphrase: typed_ssh.1,
             client_key_passphrase: "",

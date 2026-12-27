@@ -4389,6 +4389,7 @@ mod tests {
                 tls: TlsMode::Prefer,
                 client_cert: None,
                 ssh: None,
+                proxy: None,
             }),
             access: AccessMode::ReadOnly,
             tag: ConnectionTag::Production,
