@@ -404,8 +404,8 @@ fn asked_ssh_password_gets_its_own_field(cx: &mut TestAppContext) {
     let form = asking_form(cx, handle, &view);
     fill_bastion(cx, handle, &form, "");
     cx.update_window(handle, |_, window, cx| {
-        let ssh = form.read(cx).ssh_form().clone();
-        ssh.update(cx, |ssh, cx| ssh.save_secret(false, window, cx));
+        let server = form.read(cx).ssh_form().read(cx).server().clone();
+        server.update(cx, |server, cx| server.set_save_secret(false, window, cx));
     })
     .unwrap();
 

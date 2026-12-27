@@ -5246,6 +5246,7 @@ mod tests {
     mod history;
     mod import;
     mod jump;
+    mod jump_servers;
     mod layout;
     mod linked;
     mod log_events;

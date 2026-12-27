@@ -94,6 +94,9 @@ impl ConnectionForm {
             self.client_cert.read(cx).typed_passphrase(cx).as_ref(),
         )
             .hash(&mut hasher);
+        for jump in ssh.typed_jumps() {
+            (jump.slot, jump.added, jump.password, jump.passphrase).hash(&mut hasher);
+        }
         for (kind, state) in &self.asked {
             (*kind, state.read(cx).value().as_ref()).hash(&mut hasher);
         }
@@ -142,7 +145,7 @@ impl ConnectionForm {
             .flatten();
         password
             .into_iter()
-            .chain(self.ssh.read(cx).asked_kinds())
+            .chain(self.ssh.read(cx).asked_kinds(cx))
             .chain(client_cert)
             .collect()
     }

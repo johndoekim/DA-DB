@@ -7,8 +7,10 @@
 
 mod client_cert;
 mod connection_test;
+mod jumps;
 mod login;
 mod ssh;
+mod ssh_server;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -602,8 +604,8 @@ impl ConnectionForm {
 
     #[cfg(test)]
     fn field_state(&self, field: FormField, cx: &App) -> Entity<InputState> {
-        if let Some(state) = self.ssh.read(cx).field_state(field) {
-            return state.clone();
+        if let Some(state) = self.ssh.read(cx).field_state(field, cx) {
+            return state;
         }
         if let Some(state) = self.client_cert.read(cx).field_state(field) {
             return state.clone();
@@ -659,12 +661,13 @@ impl ConnectionForm {
     fn secret_changes(&self, profile: &ConnectionProfile, cx: &App) -> SecretChanges {
         let password = self.typed_password(cx);
         let ssh = self.ssh.read(cx);
+        let jumps = ssh.typed_jumps();
         let typed = TypedSecrets {
             password: self.typed_password_change(&password),
             ssh_password: &ssh.typed_password(cx),
             ssh_passphrase: &ssh.typed_passphrase(cx),
             client_key_passphrase: &self.client_cert.read(cx).typed_passphrase(cx),
-            jumps: &[],
+            jumps: &jumps,
         };
         secret_changes(self.original.as_ref(), profile, &typed)
     }
@@ -1040,7 +1043,7 @@ fn field(
 }
 
 /// 입력란 아래에 입력란 너비로 줄을 바꿔 보이는 안내.
-fn help(id: &'static str, text: &'static str, color: Hsla) -> impl IntoElement {
+fn help(id: &'static str, text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
     div()
         .pl(indent())
         .child(Label::new(text).id(id).text_xs().text_color(color))
