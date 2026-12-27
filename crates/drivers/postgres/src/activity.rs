@@ -19,6 +19,9 @@ const SINCE: &str = "to_char(a.backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH2
 
 /// 클라이언트의 세션. 서버가 스스로 띄운 것은 뺀다. `backend_type`은 10부터 있어 행을 JSON으로 바꿔 읽는다.
 ///
+/// 권한이 없으면 다른 사용자의 `backend_type`이 NULL이라 이것만으로는 가를 수 없다. 논리 복제를 띄우는 작업은 사용자가 있지만 DB가
+/// 없다. 클라이언트의 세션에는 늘 DB가 있다.
+///
 /// 하는 일이 있는 세션의 시간은 그 문장을 시작한 뒤이고, 나머지는 그 상태가 된 뒤다.
 fn sessions_sql() -> String {
     format!(
@@ -32,7 +35,7 @@ fn sessions_sql() -> String {
                      THEN a.wait_event_type || ': ' || a.wait_event END, \
                 nullif(a.query, ''), a.pid = pg_catalog.pg_backend_pid() \
          FROM pg_catalog.pg_stat_activity a \
-         WHERE a.usesysid IS NOT NULL \
+         WHERE a.usesysid IS NOT NULL AND a.datid IS NOT NULL \
            AND coalesce(pg_catalog.to_jsonb(a) ->> 'backend_type', 'client backend') = 'client backend'"
     )
 }

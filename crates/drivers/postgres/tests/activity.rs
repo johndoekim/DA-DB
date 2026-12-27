@@ -77,10 +77,9 @@ async fn other_users_are_hidden() {
     assert_eq!(hidden.state, SessionState::Hidden);
     assert_eq!((hidden.sql.as_ref(), hidden.elapsed), (None, None));
     assert!(hidden.user.is_some());
-    let HiddenSessions::Some(count) = seen.hidden else {
-        panic!("가려진 세션이 있다: {:?}", seen.hidden);
-    };
-    assert!(count >= 1);
+    // 서버가 스스로 띄운 작업은 세션으로 세지 않는다.
+    assert_eq!(seen.hidden, HiddenSessions::Some(1));
+    assert_eq!(seen.sessions.len(), 2);
     let own = seen.sessions.iter().find(|session| session.is_self);
     assert_eq!(
         own.map(|session| session.state),
