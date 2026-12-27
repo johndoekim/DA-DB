@@ -43,6 +43,18 @@ pub fn rename_module<'a>(
     text
 }
 
+/// `definition`(`CREATE VIEW …` 등)에서 만드는 이름까지를 뺀 글(#174). 이름이 다르거나 이름을 다르게 적은(`dbo.v`, `[dbo].[v]`) 두 객체의
+/// 정의를 견줄 때 쓴다. 이름을 찾지 못하면 전체다.
+#[must_use]
+pub fn module_body(definition: &str) -> &str {
+    let tokens = tokenize(definition, DIALECT);
+    created_name(definition, &tokens)
+        .and_then(|name| tokens.get(name)?.last())
+        .and_then(|last| definition.get(last.span.end..))
+        .unwrap_or(definition)
+        .trim()
+}
+
 /// `parts`(이름과 점)가 바로 `schema.name`인지.
 fn is_named(sql: &str, parts: &[Token], schema: &str, name: &str) -> bool {
     let [first, _, last] = parts else {
@@ -78,7 +90,7 @@ fn name_at(tokens: &[Token], index: usize) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::rename_module;
+    use super::{module_body, rename_module};
 
     #[test]
     fn stored_name_follows_the_object() {
@@ -143,5 +155,17 @@ mod tests {
         ] {
             assert_eq!(rename_module(text, "app", "new v", None), text);
         }
+    }
+
+    #[test]
+    fn body_does_not_hold_the_name() {
+        for name in ["v", "dbo.v", "[dbo] . [v]", "\"dbo\".\"v\""] {
+            for create in ["CREATE VIEW", "create or alter /* x */ view"] {
+                let text = format!("{create} {name} WITH SCHEMABINDING AS SELECT 1 AS a\n");
+                assert_eq!(module_body(&text), "WITH SCHEMABINDING AS SELECT 1 AS a");
+            }
+        }
+        // 이름을 찾지 못하면 전체다.
+        assert_eq!(module_body(" SELECT 1 "), "SELECT 1");
     }
 }

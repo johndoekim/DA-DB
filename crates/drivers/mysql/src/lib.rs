@@ -17,6 +17,7 @@ mod ddl;
 mod decode;
 mod error;
 mod handshake;
+mod outline;
 mod packet;
 mod stream;
 #[cfg(test)]

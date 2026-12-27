@@ -12,6 +12,7 @@ mod ddl;
 mod error;
 mod names;
 mod open;
+mod outline;
 mod value;
 mod worker;
 

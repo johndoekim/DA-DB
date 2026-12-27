@@ -9,9 +9,9 @@ use dadb_core::{
     CommandOutcome, CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, Execution,
     FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo, ObjectScope,
     OriginName, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
-    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SqlDialect,
-    TableShape, Text, TransactionStatus, TransactionWatch, Transport, begins_implicitly,
-    client_copy, is_commit, is_undoable_read, tr, tr_format,
+    RelationDetails, RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SchemaOutline,
+    SqlDialect, TableShape, Text, TransactionStatus, TransactionWatch, Transport,
+    begins_implicitly, client_copy, is_commit, is_undoable_read, tr, tr_format,
 };
 use futures_util::StreamExt as _;
 use futures_util::future::join;
@@ -25,6 +25,7 @@ use crate::copy_out;
 use crate::ddl;
 use crate::decode::{Decoder, decoder_for, needs_money_scale};
 use crate::error::{Heard, query_error};
+use crate::outline;
 use crate::read_point::{Prelude, ReadPoint, prelude};
 use crate::ready::ReadyLog;
 
@@ -453,6 +454,14 @@ impl Connection for PgConnection {
 
     async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError> {
         catalog::schema_map(&self.client, &self.cancel, schema).await
+    }
+
+    async fn schema_outline(
+        &mut self,
+        schema: &str,
+        relation: Option<&str>,
+    ) -> Result<SchemaOutline, QueryError> {
+        outline::schema_outline(&self.client, &self.cancel, &self.ready, schema, relation).await
     }
 
     async fn column_origins(

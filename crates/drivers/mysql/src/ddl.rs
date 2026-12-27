@@ -360,14 +360,14 @@ pub(crate) async fn relation_details(
     }))
 }
 
-fn non_empty(text: Option<&str>) -> Option<Box<str>> {
+pub(crate) fn non_empty(text: Option<&str>) -> Option<Box<str>> {
     text.filter(|text| !text.is_empty()).map(Into::into)
 }
 
 /// 열의 값이 어디서 오는지. `COLUMN_DEFAULT`, `EXTRA`, `GENERATION_EXPRESSION`으로 본다. MariaDB 서버는 기본값이
 /// 없는 열의 `COLUMN_DEFAULT`를 `NULL`이라는 글로 주고 글자 기본값은 따옴표로 감싼다(MySQL 서버는 SQL NULL과
 /// 감싸지 않은 글).
-fn column_source(
+pub(crate) fn column_source(
     flavor: Flavor,
     default: Option<&str>,
     extra: &str,

@@ -100,6 +100,8 @@ pub struct ColumnClauses<'a> {
     pub generated: Option<&'a str>,
     /// `AUTOINCREMENT`가 있다.
     pub autoincrement: bool,
+    /// `COLLATE 이름`의 이름(따옴표 포함).
+    pub collation: Option<&'a str>,
 }
 
 /// `CREATE [TEMP] TABLE [IF NOT EXISTS] [스키마.]이름 (열 정의, 테이블 제약) …` 글의 열 정의를 적은 순서로 읽는다.
@@ -117,15 +119,25 @@ pub fn create_table_columns(sql: &str, dialect: SqlDialect) -> Option<Vec<Column
 /// `CREATE TABLE` 글의 괄호 안을 최상위 `,`로 나눈 토큰. 열 정의와 테이블 제약이 적은 순서로 온다.
 pub(crate) fn create_table_items(sql: &str, dialect: SqlDialect) -> Option<Vec<Vec<Token>>> {
     let tokens = tokenize(sql, dialect);
+    let at = after_name(sql, &tokens, "TABLE")?;
+    if tokens.get(at)?.kind != TokenKind::LParen {
+        return None;
+    }
+    let items = top_level_items(&tokens[at + 1..])?;
+    Some(items.into_iter().map(<[Token]>::to_vec).collect())
+}
+
+/// `CREATE [TEMP] [VIRTUAL] <kind> [IF NOT EXISTS] [스키마.]이름` 바로 뒤 토큰의 번호. 모양이 다르면 `None`이다.
+fn after_name(sql: &str, tokens: &[Token], kind: &str) -> Option<usize> {
     let word = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.is_word(sql, word));
     if !word(0, "CREATE") {
         return None;
     }
     let mut at = 1;
-    if word(at, "TEMP") || word(at, "TEMPORARY") {
+    if word(at, "TEMP") || word(at, "TEMPORARY") || word(at, "VIRTUAL") {
         at += 1;
     }
-    if !word(at, "TABLE") {
+    if !word(at, kind) {
         return None;
     }
     at += 1;
@@ -145,11 +157,90 @@ pub(crate) fn create_table_items(sql: &str, dialect: SqlDialect) -> Option<Vec<V
         }
         at += 2;
     }
-    if tokens.get(at)?.kind != TokenKind::LParen {
+    Some(at)
+}
+
+/// `CREATE [VIRTUAL] <kind> … 이름` 글에서 이름 뒤의 글(#174): 뷰의 `AS SELECT …`, 가상 테이블의 `USING fts5(…)`. 모양이 다르면
+/// `None`이다.
+#[must_use]
+pub fn created_body<'a>(sql: &'a str, kind: &str, dialect: SqlDialect) -> Option<&'a str> {
+    let tokens = tokenize(sql, dialect);
+    let first = tokens.get(after_name(sql, &tokens, kind)?)?;
+    sql.get(first.span.start..).map(str::trim_end)
+}
+
+/// `CREATE TABLE` 글에만 있어 SQLite 엔진이 표 모양으로 알려 주지 않는 것(#174).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableClauses<'a> {
+    /// 검사 제약의 괄호 안 글. 열에 적은 것과 테이블에 적은 것을 적은 순서로 담는다.
+    pub checks: Vec<&'a str>,
+    /// 제약에 붙은 `ON CONFLICT …`과 `DEFERRABLE …`, 닫는 괄호 뒤의 테이블 옵션(`STRICT`, `WITHOUT ROWID`). 적은 순서다.
+    pub options: Vec<&'a str>,
+}
+
+/// `CREATE TABLE` 글의 [`TableClauses`]. 다른 문장이거나 괄호가 닫히지 않은 글은 `None`이다.
+#[must_use]
+pub fn create_table_clauses(sql: &str, dialect: SqlDialect) -> Option<TableClauses<'_>> {
+    let tokens = tokenize(sql, dialect);
+    let open = after_name(sql, &tokens, "TABLE")?;
+    if tokens.get(open)?.kind != TokenKind::LParen {
         return None;
     }
-    let items = top_level_items(&tokens[at + 1..])?;
-    Some(items.into_iter().map(<[Token]>::to_vec).collect())
+    let word = |at: usize, word: &str| tokens.get(at).is_some_and(|token| token.is_word(sql, word));
+    let text = |from: usize, to: usize| sql.get(tokens[from].span.start..tokens.get(to)?.span.end);
+    let mut found = TableClauses::default();
+    let mut depth = 0_usize;
+    for (at, token) in tokens.iter().enumerate().skip(open + 1) {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen if depth == 0 => {
+                let options = tokens[at + 1..].split(|token| token.kind == TokenKind::Comma);
+                found.options.extend(options.filter_map(|option| {
+                    sql.get(option.first()?.span.start..option.last()?.span.end)
+                }));
+                return Some(found);
+            }
+            TokenKind::RParen => depth -= 1,
+            _ if depth > 0 => {}
+            _ if token.is_word(sql, "CHECK")
+                && tokens
+                    .get(at + 1)
+                    .is_some_and(|next| next.kind == TokenKind::LParen) =>
+            {
+                found.checks.push(parenthesized(sql, &tokens[at + 1..])?);
+            }
+            _ if token.is_word(sql, "ON") && word(at + 1, "CONFLICT") => {
+                found.options.extend(text(at, at + 2));
+            }
+            _ if token.is_word(sql, "DEFERRABLE") => {
+                let from = if word(at - 1, "NOT") { at - 1 } else { at };
+                let to = if word(at + 1, "INITIALLY") {
+                    at + 2
+                } else {
+                    at
+                };
+                found.options.extend(text(from, to));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `CREATE INDEX` 글의 `WHERE` 뒤 조건(#174). 없으면 `None`이다.
+#[must_use]
+pub fn create_index_condition(sql: &str, dialect: SqlDialect) -> Option<&str> {
+    let tokens = tokenize(sql, dialect);
+    let mut depth = 0_usize;
+    let condition = tokens.iter().position(|token| {
+        match token.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && token.is_word(sql, "WHERE")
+    })? + 1;
+    sql.get(tokens.get(condition)?.span.start..tokens.last()?.span.end)
 }
 
 /// 여는 괄호 뒤의 토큰을 닫는 괄호까지 최상위 `,`로 나눈다. 닫히지 않으면 `None`.
@@ -190,11 +281,17 @@ fn column_clauses<'a>(sql: &'a str, item: &[Token]) -> Option<ColumnClauses<'a>>
         return None;
     }
     let mut generated = None;
+    let mut collation = None;
     let mut depth = 0_usize;
     for (index, token) in rest.iter().enumerate() {
         match token.kind {
             TokenKind::LParen => depth += 1,
             TokenKind::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && token.is_word(sql, "COLLATE") => {
+                collation = rest
+                    .get(index + 1)
+                    .and_then(|name| sql.get(name.span.clone()));
+            }
             _ if depth == 0
                 && token.is_word(sql, "AS")
                 && rest
@@ -210,6 +307,7 @@ fn column_clauses<'a>(sql: &'a str, item: &[Token]) -> Option<ColumnClauses<'a>>
         name: sql.get(name.span.clone())?,
         generated,
         autoincrement: rest.iter().any(|token| token.is_word(sql, "AUTOINCREMENT")),
+        collation,
     })
 }
 
@@ -251,7 +349,10 @@ fn index_term<'a>(sql: &'a str, mut tokens: &[Token]) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ColumnClauses, create_index_terms, create_table_columns, create_trigger_shape};
+    use super::{
+        ColumnClauses, TableClauses, create_index_condition, create_index_terms,
+        create_table_clauses, create_table_columns, create_trigger_shape, created_body,
+    };
     use crate::catalog::{TriggerEvent, TriggerTiming};
     use crate::sql_check::SqlDialect;
 
@@ -341,6 +442,7 @@ mod tests {
         ColumnClauses {
             name,
             generated,
+            collation: None,
             autoincrement,
         }
     }
@@ -366,7 +468,10 @@ mod tests {
                 clauses("price", None, false),
                 clauses("total", Some("price * (1 + tax)"), false),
                 clauses("[half price]", Some("price / 2"), false),
-                clauses("`note`", None, false),
+                ColumnClauses {
+                    collation: Some("NOCASE"),
+                    ..clauses("`note`", None, false)
+                },
                 clauses("tax", None, false),
             ])
         );
@@ -386,5 +491,60 @@ mod tests {
         ] {
             assert_eq!(create_table_columns(sql, SqlDialect::Sqlite), None, "{sql}");
         }
+    }
+
+    #[test]
+    fn table_clauses_are_read_in_order() {
+        let read = |sql| create_table_clauses(sql, SqlDialect::Sqlite);
+        assert_eq!(
+            read(
+                "CREATE TABLE t (a INT CHECK (a IN (1, 2)) UNIQUE ON CONFLICT ignore, \
+                 b DEFAULT (x) REFERENCES u NOT DEFERRABLE, \"check\" TEXT DEFAULT 'CHECK (1)', \
+                 CONSTRAINT c CHECK (a > b), \
+                 FOREIGN KEY (a) REFERENCES u DEFERRABLE INITIALLY DEFERRED) WITHOUT ROWID, STRICT"
+            ),
+            Some(TableClauses {
+                checks: vec!["a IN (1, 2)", "a > b"],
+                options: vec![
+                    "ON CONFLICT ignore",
+                    "NOT DEFERRABLE",
+                    "DEFERRABLE INITIALLY DEFERRED",
+                    "WITHOUT ROWID",
+                    "STRICT"
+                ],
+            })
+        );
+        assert_eq!(read("CREATE TABLE t (a)"), Some(TableClauses::default()));
+        for other in ["CREATE TABLE t (a", "CREATE VIEW v AS SELECT 1", ""] {
+            assert_eq!(read(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn body_follows_the_created_name() {
+        let view = |sql| created_body(sql, "VIEW", SqlDialect::Sqlite);
+        assert_eq!(
+            view("CREATE TEMP VIEW IF NOT EXISTS main.\"v 1\" (a) AS SELECT 1 "),
+            Some("(a) AS SELECT 1")
+        );
+        assert_eq!(view("CREATE TABLE t (a)"), None);
+        assert_eq!(
+            created_body(
+                "create virtual table w using fts5(a)",
+                "TABLE",
+                SqlDialect::Sqlite
+            ),
+            Some("using fts5(a)")
+        );
+    }
+
+    #[test]
+    fn index_condition_is_outside_the_terms() {
+        let read = |sql| create_index_condition(sql, SqlDialect::Sqlite);
+        assert_eq!(
+            read("CREATE INDEX i ON t (a, (SELECT 1 WHERE 1)) where a > 0 AND b IN (1)"),
+            Some("a > 0 AND b IN (1)")
+        );
+        assert_eq!(read("CREATE INDEX \"where\" ON t (a)"), None);
     }
 }

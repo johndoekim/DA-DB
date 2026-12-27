@@ -81,9 +81,9 @@ use dadb_core::{
     NameQuery, NameScope, NetworkDefaults, Nullability, ObjectDetail, ObjectGroup, ObjectInfo,
     ObjectScope, OtherDatabases, PlanMode, ProductVersion, QueryError, ReferencingKey,
     RelationDetails, RelationInfo, RelationKind, ResultChunk, ResultStream, Route, SchemaInfo,
-    SchemaMap, ServerError, ServerMessage, SqlDialect, SshFailure, TableLink, TableShape, Target,
-    TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus, TransactionWatch,
-    Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
+    SchemaMap, SchemaOutline, ServerError, ServerMessage, SqlDialect, SshFailure, TableLink,
+    TableShape, Target, TargetForm, Time, TimestampTz, TlsFailure, TlsMode, TransactionStatus,
+    TransactionWatch, Transport, VIEW_LIMITS, Value, begins_implicitly, rank_names,
 };
 use tokio::sync::Notify;
 
@@ -111,6 +111,8 @@ pub struct FakeCatalog {
     pub value_counts: HashMap<String, Vec<i64>>,
     /// `스키마.관계` → 다른 연결로 복사(#170)가 읽는 행. 값은 `details`의 열 순서다.
     pub rows: HashMap<String, Vec<Vec<Value>>>,
+    /// 스키마 → 구조 비교(#174)가 읽는 구조.
+    pub outlines: HashMap<String, SchemaOutline>,
     /// 묶음 → 이름 범위. 넣지 않은 묶음은 높이를 따른다(스키마 아래면 스키마, 관계 아래면 관계).
     pub name_scopes: HashMap<ObjectGroup, NameScope>,
 }
@@ -138,6 +140,7 @@ impl FakeCatalog {
             name_scopes: HashMap::new(),
             value_counts: HashMap::new(),
             rows: HashMap::new(),
+            outlines: HashMap::new(),
         }
     }
 
@@ -1200,6 +1203,28 @@ impl Connection for FakeConnection {
             (&a.schema, &a.table, &a.columns).cmp(&(&b.schema, &b.table, &b.columns))
         });
         Ok(SchemaMap::of(relations, columns, links))
+    }
+
+    async fn schema_outline(
+        &mut self,
+        schema: &str,
+        relation: Option<&str>,
+    ) -> Result<SchemaOutline, QueryError> {
+        let of = relation.map_or_else(String::new, |relation| format!(".{relation}"));
+        self.catalog_call(format!("outline:{schema}{of}")).await?;
+        if let Some(err) = failing_schema(schema) {
+            return Err(err);
+        }
+        let mut outline = self
+            .catalog()
+            .outlines
+            .get(schema)
+            .cloned()
+            .unwrap_or_default();
+        outline
+            .relations
+            .retain(|found| relation.is_none_or(|relation| *found.name == *relation));
+        Ok(outline)
     }
 
     async fn execute(&mut self, sql: &str) -> Result<Execution<'_>, QueryError> {

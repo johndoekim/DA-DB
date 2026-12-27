@@ -14,8 +14,8 @@ use dadb_core::{
     CommitMode, Connection, DatabaseInfo, DatabaseWatch, Ddl, DdlTarget, DescribedStatement,
     Execution, FoundName, GroupParent, MessageLog, NameQuery, NameScope, ObjectGroup, ObjectInfo,
     ObjectScope, OriginName, OtherDatabases, PlanMode, QueryError, ReferencingKey, RelationDetails,
-    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SqlDialect, TableShape,
-    TransactionStatus, TransactionWatch, Transport, Value, is_commit, tr,
+    RelationInfo, ResultChunk, ResultStream, SchemaInfo, SchemaMap, SchemaOutline, SqlDialect,
+    TableShape, TransactionStatus, TransactionWatch, Transport, Value, is_commit, tr,
 };
 use tokio::io::ReadHalf;
 use tokio::sync::Mutex;
@@ -711,6 +711,14 @@ impl Connection for SqlServerConnection {
 
     async fn schema_map(&mut self, schema: &str) -> Result<SchemaMap, QueryError> {
         catalog::schema_map(self, schema).await
+    }
+
+    async fn schema_outline(
+        &mut self,
+        schema: &str,
+        relation: Option<&str>,
+    ) -> Result<SchemaOutline, QueryError> {
+        ddl::schema_outline(self, schema, relation).await
     }
 
     async fn column_origins(

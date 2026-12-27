@@ -26,6 +26,7 @@ mod lang;
 mod links;
 mod make_sql;
 mod message;
+mod outline;
 mod parameters;
 mod paste;
 mod plan;
@@ -112,6 +113,10 @@ pub use make_sql::{InList, StatementKind, in_list, statement_template};
 pub use message::{
     MAX_MESSAGE_BYTES, MAX_MESSAGES, MAX_ONE_MESSAGE_BYTES, MessageLog, MessageTail, ServerMessage,
 };
+pub use outline::{
+    OutlinedColumn, OutlinedPart, OutlinedRelation, PartKind, SchemaOutline, foreign_key_text,
+    key_text, without_home,
+};
 pub use parameters::{
     BindError, BoundSql, Parameter, ParameterError, ParameterKind, ParameterScope, ParameterValue,
     Parameters, find_parameters,
@@ -125,12 +130,12 @@ pub use result::{
 pub use schema_map::{LinkRow, MappedTable, SchemaMap, TableLink, links_of};
 pub use sql_check::{
     ClientCopy, ColumnClauses, CountScope, MASKED_VALUE, Risk, RiskKind, ServerMatching, ServerSql,
-    ServerView, ServerViewGap, SqlDialect, StatementInsertion, begins_implicitly,
+    ServerView, ServerViewGap, SqlDialect, StatementInsertion, TableClauses, begins_implicitly,
     can_query_on_server, changes_session, client_copy, copy_layout, copy_source_query,
-    create_index_terms, create_table_columns, create_trigger_shape, find_risks,
-    insert_after_statement, is_commit, is_read_only_sql, is_undoable_read, lifts_read_only,
-    mask_secrets, rename_module, server_count_sql, server_view_sql, source_relation,
-    split_statements, statements_to_run,
+    create_index_condition, create_index_terms, create_table_clauses, create_table_columns,
+    create_trigger_shape, created_body, find_risks, insert_after_statement, is_commit,
+    is_read_only_sql, is_undoable_read, lifts_read_only, mask_secrets, module_body, rename_module,
+    server_count_sql, server_view_sql, source_relation, split_statements, statements_to_run,
 };
 pub use stats::{CellStats, NumberStats, StatsBuilder};
 pub use table_design::{
