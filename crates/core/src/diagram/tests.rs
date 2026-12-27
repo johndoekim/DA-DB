@@ -359,10 +359,9 @@ fn large_tables_are_cut() {
     assert_eq!((wide.rows.len(), wide.hidden), (60, 242));
     assert_eq!(&*wide.rows[59].name, "last_key");
     assert_eq!(diagram.links[0].from_row, Some(59));
-    assert_eq!(
-        wide.rect.height,
-        DIAGRAM_HEADER_HEIGHT + DIAGRAM_ROW_HEIGHT * 61.
-    );
+    // 줄 61개가 모두 들어가고, 한 줄이 더 들어갈 만큼 비지는 않는다.
+    let spare = wide.rect.height - DIAGRAM_HEADER_HEIGHT - DIAGRAM_ROW_HEIGHT * 61.;
+    assert!((0. ..DIAGRAM_ROW_HEIGHT).contains(&spare), "{spare}");
     let lengthy = &diagram.tables[2];
     assert!(lengthy.title.ends_with('…'));
     for row in &lengthy.rows {

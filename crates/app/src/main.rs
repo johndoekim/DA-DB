@@ -25,6 +25,7 @@ mod csv_file;
 mod csv_import;
 mod definition;
 mod diagnostics;
+mod diagram_view;
 mod dialog_style;
 mod driver_choice;
 mod export;

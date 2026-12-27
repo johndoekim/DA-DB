@@ -163,7 +163,7 @@ last_verified: 2026-12-24
 - [#170](https://github.com/johndoekim/DA-DB/issues/170) DB 간 데이터 복사(끝)
 - [#171](https://github.com/johndoekim/DA-DB/issues/171) 백업과 복원(끝)
 - [#172](https://github.com/johndoekim/DA-DB/issues/172) 화면에서 테이블 만들기와 고치기(끝)
-- [#173](https://github.com/johndoekim/DA-DB/issues/173) ER 다이어그램 보기
+- [#173](https://github.com/johndoekim/DA-DB/issues/173) ER 다이어그램 보기(끝)
 - [#174](https://github.com/johndoekim/DA-DB/issues/174) DB 구조 비교
 - [#175](https://github.com/johndoekim/DA-DB/issues/175) 세션과 락 관리
 - [#176](https://github.com/johndoekim/DA-DB/issues/176) 서버 상태 대시보드

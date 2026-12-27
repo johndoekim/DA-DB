@@ -32,6 +32,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hide_diagram(window, cx);
         let tab = self.workspace.read(cx).active_key();
         let model = self
             .live(request.live)
@@ -146,7 +147,9 @@ impl MainView {
         let Some(editor) = self.workspace.read(cx).editor_of(tab).cloned() else {
             return;
         };
-        let shown = self.workspace.read(cx).active_key() == tab && !window.has_active_dialog(cx);
+        let shown = self.workspace.read(cx).active_key() == tab
+            && self.shown_diagram(cx).is_none()
+            && !window.has_active_dialog(cx);
         editor.update(cx, |editor, cx| {
             editor.insert_statement(sql, dialect, window, cx);
             if shown {

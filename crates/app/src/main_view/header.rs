@@ -10,18 +10,33 @@ use gpui_kit::{
     Render, Styled as _, WeakEntity, Window, div, px,
 };
 
+use super::diagram::DiagramTabView;
 use super::{FileBar, MainView};
 use crate::sql_workspace::TabView;
 use crate::view_reuse::reuse_unchanged;
 
 /// 두 줄의 높이. 다시 쓰는 뷰는 내용으로 높이를 정할 수 없다. 탭 줄 32 px, 도구 줄 40 px다.
 pub(super) const HEIGHT: Pixels = px(72.);
+/// 탭 줄만 있을 때의 높이.
+const TABS_HEIGHT: Pixels = px(32.);
 
 /// 두 줄에 보일 것 모두. 여기 없는 것을 그리면 바뀌어도 화면에 나타나지 않는다(테마는 GPUI가 새로 그린다).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HeaderContent {
     pub tabs: Vec<TabView>,
-    pub bar: FileBar,
+    /// 다이어그램 탭(#173). 열지 않았으면 없다.
+    pub diagram: Option<DiagramTabView>,
+    /// 에디터의 도구 줄. 다이어그램이 보이면 없다. 다이어그램의 도구 줄은 다이어그램이 그린다.
+    pub bar: Option<FileBar>,
+}
+
+impl HeaderContent {
+    fn height(&self) -> Pixels {
+        match self.bar {
+            Some(_) => HEIGHT,
+            None => TABS_HEIGHT,
+        }
+    }
 }
 
 pub(super) struct WorkHeader {
@@ -51,6 +66,7 @@ impl WorkHeader {
         window: &Window,
         cx: &mut App,
     ) -> impl IntoElement + use<> {
+        let height = content.height();
         let same = header.read(cx).content.as_ref() == Some(&content);
         let rows: AnyElement = if same {
             reuse_unchanged(header.clone(), window)
@@ -58,7 +74,7 @@ impl WorkHeader {
             header.update(cx, |header, _| header.content = Some(content));
             header.clone().into_any_element()
         };
-        div().flex_none().w_full().h(HEIGHT).child(rows)
+        div().flex_none().w_full().h(height).child(rows)
     }
 
     /// `render`를 부른 횟수.
@@ -77,17 +93,18 @@ impl Render for WorkHeader {
         let rows = self
             .content
             .clone()
-            .and_then(|HeaderContent { tabs, bar }| {
+            .and_then(|HeaderContent { tabs, diagram, bar }| {
                 // 단추가 하는 일은 모두 `MainView`의 것이다.
                 self.main
                     .update(cx, |_, cx| {
-                        [
-                            MainView::render_tab_bar(tabs, cx).into_any_element(),
-                            MainView::render_file_bar(bar, cx).into_any_element(),
-                        ]
+                        let tabs = MainView::render_tab_bar(tabs, diagram, cx).into_any_element();
+                        let bar = bar.map(|bar| MainView::render_file_bar(bar, cx));
+                        [Some(tabs), bar.map(IntoElement::into_any_element)]
                     })
                     .ok()
             });
-        v_flex().size_full().children(rows.into_iter().flatten())
+        v_flex()
+            .size_full()
+            .children(rows.into_iter().flatten().flatten())
     }
 }

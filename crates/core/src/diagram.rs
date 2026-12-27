@@ -27,6 +27,8 @@ pub use svg::SvgColors;
 pub const DIAGRAM_HEADER_HEIGHT: f32 = 28.;
 /// 열 한 줄의 높이.
 pub const DIAGRAM_ROW_HEIGHT: f32 = 20.;
+/// 마지막 줄과 상자 아래 사이의 틈. 열이 없는 상자에는 없다.
+const BOTTOM_GAP: f32 = 6.;
 /// 상자 안 글의 좌우 여백.
 pub const DIAGRAM_PADDING: f32 = 10.;
 /// 열 이름 앞의 키 표시가 차지하는 너비.
@@ -558,7 +560,9 @@ impl<'a> Source<'a> {
                 x: 0.,
                 y: 0.,
                 width,
-                height: DIAGRAM_HEADER_HEIGHT + DIAGRAM_ROW_HEIGHT * count(lines),
+                height: DIAGRAM_HEADER_HEIGHT
+                    + DIAGRAM_ROW_HEIGHT * count(lines)
+                    + if lines > 0 { BOTTOM_GAP } else { 0. },
             },
             rows,
             hidden,
