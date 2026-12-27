@@ -10,7 +10,9 @@
 use std::io;
 
 use dadb_core::tr;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
 
 /// 패킷 하나에 담는 내용의 최대 길이.
 const MAX_PAYLOAD: usize = 0xFF_FFFF;
@@ -74,6 +76,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Packets<S> {
     /// 명령을 시작한다. 순번을 0으로 돌린다.
     pub(crate) fn reset_seq(&mut self) {
         self.seq = 0;
+    }
+
+    /// 서버의 답이 오기를 기다린다. 읽지는 않는다.
+    pub(crate) async fn wait_answer(&mut self) -> io::Result<()> {
+        self.finish_write().await?;
+        if self.io.fill_buf().await?.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
     }
 
     /// 다음 패킷의 내용. 이어진 패킷은 이어 붙인다. 돌려준 내용은 다음 읽기 전까지 쓴다. 보내다 멈춘

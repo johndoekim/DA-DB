@@ -513,6 +513,12 @@ fn client_refusal_text(refusal: ClientCertRefusal) -> &'static str {
             "서버가 클라이언트 인증서를 거부했습니다. 자세한 이유는 서버 로그에 있습니다",
             "The server rejected the client certificate. See the server log for the reason"
         ),
+        ClientCertRefusal::Closed => tr!(
+            "서버가 클라이언트 인증서를 받은 뒤 연결을 끊었습니다. 서버가 신뢰하는 CA에서 발급한 인증서인지 \
+             확인하세요. 자세한 이유는 서버 로그에 있습니다",
+            "The server closed the connection after receiving the client certificate. Check that it \
+             was issued by a CA that the server trusts. See the server log for the reason"
+        ),
     }
 }
 
@@ -4530,6 +4536,7 @@ mod tests {
             (Refusal::Expired, "유효 기간이 끝나"),
             (Refusal::Revoked, "폐기되어"),
             (Refusal::Other, "서버 로그에 있습니다"),
+            (Refusal::Closed, "인증서를 받은 뒤 연결을 끊었습니다"),
         ] {
             let shown = text(TlsFailure::ClientCertRefused(refusal));
             assert!(shown.contains(told), "{shown}");

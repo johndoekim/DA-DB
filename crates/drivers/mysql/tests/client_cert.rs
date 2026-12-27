@@ -8,6 +8,8 @@ mod backup;
 mod ca;
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/cut_off.rs"]
+mod cut_off;
 
 use std::path::Path;
 use std::time::Duration;
@@ -18,12 +20,16 @@ use common::{
     CHUNK, DATABASE, MARIADB_LATEST, MYSQL_LATEST, NetConfig as _, PASSWORD, Running, Server, USER,
     all_rows, command, connect,
 };
+use cut_off::{Script, cut_off};
 use dadb_core::{
-    BackupContent, BackupFormat, BackupScope, ClientCert, ClientCertRefusal, ConnectError,
-    ConnectionConfig, Driver as _, Execution, NetworkTarget, Password, QueryError, TlsFailure,
-    TlsMode, ToolOutcome,
+    AccessMode, BackupContent, BackupFormat, BackupScope, ClientCert, ClientCertRefusal,
+    CommitMode, ConnectError, ConnectionConfig, ConnectionPurpose, Driver as _, Execution,
+    NetworkTarget, Password, QueryError, Target, TlsFailure, TlsMode, ToolOutcome,
 };
 use dadb_driver_mysql::MySqlDriver;
+use mysql_common::constants::{CapabilityFlags, StatusFlags};
+use mysql_common::packets::HandshakePacket;
+use mysql_common::proto::MySerialize as _;
 use testcontainers_modules::mariadb::Mariadb;
 use testcontainers_modules::mysql::Mysql;
 use testcontainers_modules::testcontainers::core::ExecCommand;
@@ -88,7 +94,73 @@ async fn connect_err(config: &ConnectionConfig) -> ConnectError {
     }
 }
 
-/// 인증서를 요구하는 사용자로 붙고 취소한다. 인증서가 없거나 다른 CA의 것이면 까닭을 안다.
+/// MySQL 9의 인사. TLS와 `caching_sha2_password`를 쓸 수 있다.
+fn greeting() -> Vec<u8> {
+    let packet = HandshakePacket::new(
+        10,
+        &b"9.7.0"[..],
+        7,
+        *b"12345678",
+        Some(&b"123456789012\0"[..]),
+        CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH
+            | CapabilityFlags::CLIENT_SSL,
+        45,
+        StatusFlags::empty(),
+        Some(&b"caching_sha2_password"[..]),
+    );
+    let mut body = Vec::new();
+    packet.serialize(&mut body);
+    let len = u8::try_from(body.len()).expect("인사는 짧다");
+    [&[len, 0, 0, 0], body.as_slice()].concat()
+}
+
+/// 인증서를 내민 뒤 서버가 답 없이 끊으면 인증서 문제일 수 있다고 알린다. 로그인에 답한 뒤에 끊긴 것은 인증서를 받은 것이다.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_without_an_answer_points_at_the_certificate() {
+    let ca = TestCa::new("테스트 CA");
+    let server = ca.issue(&["127.0.0.1"], Validity::Current);
+    let dir = tempfile::tempdir().expect("빈 폴더를 만들어야 한다");
+    // 비밀번호를 보내라는 `caching_sha2_password`의 답.
+    let asks_password = vec![2, 0, 0, 3, 0x01, 0x04];
+    for (answer, blamed) in [(Vec::new(), true), (asks_password, false)] {
+        let script = Script {
+            greeting: greeting(),
+            request: 36,
+            accept: Vec::new(),
+            answer,
+        };
+        let port = cut_off(script, &server.cert_pem, &server.key_pem, &ca.pem()).await;
+        let config = ConnectionConfig {
+            target: Target::Network(NetworkTarget {
+                tls: TlsMode::Require,
+                client_cert: Some(Box::new(ca.issue_client("app").write_client(dir.path()))),
+                ..inside("127.0.0.1", port, (USER, PASSWORD))
+            }),
+            access: AccessMode::ReadWrite,
+            commit: CommitMode::Auto,
+            purpose: ConnectionPurpose::Editor,
+        };
+
+        let err = connect_err(&config).await;
+
+        if blamed {
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::Tls(TlsFailure::ClientCertRefused(ClientCertRefusal::Closed))
+                ),
+                "{err:?}"
+            );
+        } else {
+            assert!(matches!(err, ConnectError::Unreachable(_)), "{err:?}");
+        }
+    }
+}
+
+/// 인증서를 요구하는 사용자로 붙고 취소한다. 인증서가 없거나 다른 CA의 것이면 까닭을 안다(경고보다 끊김이 먼저 닿으면 끊긴 것만
+/// 안다).
 async fn client_certificate(server: Server, tls_version: &str) {
     let ca = TestCa::new("테스트 CA");
     let cert = ca.issue(&["localhost", "127.0.0.1"], Validity::Current);
@@ -116,7 +188,7 @@ async fn client_certificate(server: Server, tls_version: &str) {
             matches!(
                 err,
                 ConnectError::Tls(TlsFailure::ClientCertRefused(
-                    ClientCertRefusal::UnknownIssuer
+                    ClientCertRefusal::UnknownIssuer | ClientCertRefusal::Closed
                 ))
             ),
             "{server:?} {tls_version} {round}: {err:?}"

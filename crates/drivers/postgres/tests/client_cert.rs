@@ -5,6 +5,8 @@
 mod backup;
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[path = "../../../core/tests/common/cut_off.rs"]
+mod cut_off;
 
 use std::path::Path;
 
@@ -13,6 +15,7 @@ use common::tls::{TestCa, TlsProtocol, Validity, ssl_in_use, start_client_cert_p
 use common::{
     NetConfig as _, all_rows, backend_pid, cancel_during, connect, first_chunk, observer,
 };
+use cut_off::{Script, cut_off};
 use dadb_core::{
     BackupContent, BackupFormat, BackupScope, ClientCert, ClientCertRefusal, ConnectError,
     ConnectionConfig, Driver as _, Password, QueryError, TlsFailure, TlsMode, ToolOutcome, Value,
@@ -63,7 +66,45 @@ async fn certificate_logs_in_and_cancels() {
     assert!(matches!(result, Err(QueryError::Cancelled)), "{result:?}");
 }
 
-/// 서버가 인증서를 받지 않으면 까닭을 안다. TLS 1.3은 핸드셰이크를 마친 뒤에, 1.2는 하는 도중에 경고를 보낸다.
+/// 인증서를 내민 뒤 서버가 답 없이 끊으면 인증서 문제일 수 있다고 알린다. 로그인에 답한 뒤에 끊긴 것은 인증서를 받은 것이다.
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_without_an_answer_points_at_the_certificate() {
+    let ca = TestCa::new("테스트 CA");
+    let server = ca.issue(&SERVER_NAMES, Validity::Current);
+    let dir = tempfile::tempdir().unwrap();
+    // `AuthenticationMD5Password`. 드라이버가 비밀번호를 보낸다.
+    let asks_password = b"R\0\0\0\x0C\0\0\0\x05salt".to_vec();
+    for (answer, blamed) in [(Vec::new(), true), (asks_password, false)] {
+        let script = Script {
+            greeting: Vec::new(),
+            request: 8,
+            accept: b"S".to_vec(),
+            answer,
+        };
+        let mut config = common::config_at("127.0.0.1".into(), 0);
+        let net = config.net();
+        net.port = cut_off(script, &server.cert_pem, &server.key_pem, &ca.pem()).await;
+        net.tls = TlsMode::Require;
+        net.client_cert = Some(Box::new(ca.issue_client("carol").write_client(dir.path())));
+
+        let err = connect_err(&config).await;
+
+        if blamed {
+            assert!(
+                matches!(
+                    err,
+                    ConnectError::Tls(TlsFailure::ClientCertRefused(ClientCertRefusal::Closed))
+                ),
+                "{err:?}"
+            );
+        } else {
+            assert!(matches!(err, ConnectError::Unreachable(_)), "{err:?}");
+        }
+    }
+}
+
+/// 서버가 인증서를 받지 않으면 까닭을 안다. TLS 1.3은 핸드셰이크를 마친 뒤에, 1.2는 하는 도중에 경고를 보낸다. 경고보다 끊김이
+/// 먼저 닿으면 끊긴 것만 안다.
 #[tokio::test(flavor = "multi_thread")]
 async fn refusals_have_reasons() {
     let ca = TestCa::new("테스트 CA");
@@ -90,7 +131,7 @@ async fn refusals_have_reasons() {
                 matches!(
                     err,
                     ConnectError::Tls(TlsFailure::ClientCertRefused(
-                        ClientCertRefusal::UnknownIssuer
+                        ClientCertRefusal::UnknownIssuer | ClientCertRefusal::Closed
                     ))
                 ),
                 "{protocol:?} {round}: {err:?}"

@@ -171,7 +171,7 @@ pub enum ClientKeyProblem {
     WrongCertificate,
 }
 
-/// 서버가 클라이언트 인증서를 받지 않은 까닭. 서버가 TLS 경고로 알린 것이다.
+/// 서버가 클라이언트 인증서를 받지 않은 까닭. [`ClientCertRefusal::Closed`] 말고는 서버가 TLS 경고로 알린 것이다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientCertRefusal {
     /// 인증서를 요구하는데 내밀지 않았다.
@@ -184,6 +184,9 @@ pub enum ClientCertRefusal {
     Revoked,
     /// 그 밖의 까닭으로 받지 않았다. 서버는 자세한 것을 서버 로그에만 남긴다.
     Other,
+    /// 인증서를 내민 뒤 서버의 첫 응답을 받기 전에 끊겼다. TLS 1.3 서버는 우리가 로그인을 보낸 뒤에 거절하므로, 거절한 까닭이
+    /// 끊김에 가려질 수 있다.
+    Closed,
 }
 
 /// 쿼리를 실행하거나 결과를 받을 때의 에러.

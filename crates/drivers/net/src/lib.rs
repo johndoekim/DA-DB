@@ -5,8 +5,10 @@
 
 mod client_cert;
 mod dial;
+mod offer;
 mod tcp;
 mod tls;
 
 pub use dial::{CancelRoute, NetStream, dial};
+pub use offer::CertificateOffer;
 pub use tls::{certificate_failure, client_config, load_ca_roots, other_failure};

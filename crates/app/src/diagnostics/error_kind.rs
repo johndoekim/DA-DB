@@ -137,6 +137,7 @@ impl ErrorKind {
                 ClientCertRefusal::Expired => "tls-client-cert-expired",
                 ClientCertRefusal::Revoked => "tls-client-cert-revoked",
                 ClientCertRefusal::Other => "tls-client-cert-refused",
+                ClientCertRefusal::Closed => "tls-client-cert-closed",
             },
             TlsFailure::Other { source, .. } => return Self::caused("tls", source),
         })

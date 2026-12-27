@@ -208,7 +208,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - CA 파일 경로의 규칙(절대 경로나 `~`)은 아래 "연결 목록 파일"의 경로 규칙이다.
 - PostgreSQL 드라이버는 `rustls`(`ring`)와 `tokio-postgres-rustls`를 쓰고, OS 검증은 `rustls-platform-verifier`가 한다. 공급자는 설정마다 넘기고 프로세스 기본값은 건드리지 않는다. 취소 요청도 연결과 같은 TLS 설정으로 보낸다.
 - 모드에서 `rustls` 설정을 만드는 일과 인증서 실패를 `TlsFailure`로 나누는 일은 `dadb-driver-net`(`tls.rs`)에 있고 두 드라이버가 함께 쓴다(#27). MySQL 드라이버는 `tokio-rustls`로 연결 중간에 TLS로 바꾼다(아래 "MySQL 드라이버의 연결과 실행").
-- **클라이언트 인증서**(#182): `NetworkTarget::client_cert`(`ClientCert`: 인증서 파일, 키 파일, 키 암호)이고, 받는 드라이버는 `NetworkDefaults::client_cert`가 `Supported`다. PostgreSQL과 MySQL·MariaDB가 받는다. SQL Server는 TDS 7.4에 인증서 로그인이 없어 받지 않는다.
+- **클라이언트 인증서**(#182): `NetworkTarget::client_cert`(`ClientCert`: 인증서 파일, 키 파일, 키 암호)이고, 받는 드라이버는 `NetworkDefaults::client_cert`가 `Supported`다. PostgreSQL과 MySQL·MariaDB가 받는다. SQL Server는 TDS 7.4에 인증서 로그인이 없어 받지 않는다. TLS 1.3 서버는 우리가 로그인을 보낸 뒤에 인증서를 거절해, 까닭을 담은 경고보다 끊김이 먼저 닿을 수 있다. 드라이버는 인증서를 내밀었는지를 적어 두고(`CertificateOffer`), 내민 뒤 첫 응답 전에 끊기면 서버에 닿지 못한 것이 아니라 인증서를 확인하라고 알린다.
   - 파일은 `dadb-driver-net`의 `client_cert.rs`가 읽는다. 인증서는 PEM과 DER, 키는 PKCS#8, PKCS#1, SEC1의 PEM과 DER이다. 암호는 PKCS#8의 PBES2만 푼다. 옛 PEM 암호화(`Proc-Type: 4,ENCRYPTED`)와 PKCS#12는 읽지 않고, 옛 암호화면 바꾸는 방법을 안내한다. 암호를 푸는 계산이 길어 `spawn_blocking`에서 한다.
   - 인증서와 키가 짝이 아니면 서버에 닿기 전에 알린다. 서버의 거절은 TLS 경고로 온다. `TlsFailure::ClientCertRefused`의 갈래로 나눠 발급 기관, 기한, 폐기, 그 밖을 달리 안내한다.
   - 인증서는 서버가 요구할 때만 간다. TLS 모드가 `끔`이면 쓰지 않고, 연결 창은 그 조합을 저장하지 않는다. 취소 요청의 연결에도 같은 인증서를 쓴다.
@@ -223,7 +223,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 | | `Rejected(ServerError)` | 서버가 거절함(인증 실패, DB 없음, 연결 수 초과) |
 | | `ReadOnlyNotApplied` | 읽기 전용을 요청했는데 DB에 걸지 못했거나 걸렸는지 확인하지 못함(#20) |
 | | `Auth(AuthFailure)` | 클라이언트 쪽에서 인증을 마치지 못함(#21). 갈래: `UnsupportedMethod { supported }`(서버가 요구한 방식을 드라이버가 지원하지 않음. 화면은 지원 방식을 안내한다), `Other`(서버가 보낸 인증 응답이 맞지 않음 등). 서버가 비밀번호를 거절한 것은 `Rejected`다 |
-| | `Tls(TlsFailure)` | TLS 연결이나 인증서 검증 실패. 갈래: `ServerRefused`(서버가 TLS를 받지 않음), `UnknownIssuer`, `NameMismatch { host, presented }`, `Expired`, `NotYetValid`, `Revoked`, `CaFile { path, reason }`, `ClientCertFile`·`ClientKeyFile`(클라이언트 인증서나 키를 쓰지 못함), `ClientCertRefused`(서버가 요구했거나 받지 않음), `Other`. 화면은 갈래마다 할 일을 안내한다 |
+| | `Tls(TlsFailure)` | TLS 연결이나 인증서 검증 실패. 갈래: `ServerRefused`(서버가 TLS를 받지 않음), `UnknownIssuer`, `NameMismatch { host, presented }`, `Expired`, `NotYetValid`, `Revoked`, `CaFile { path, reason }`, `ClientCertFile`·`ClientKeyFile`(클라이언트 인증서나 키를 쓰지 못함), `ClientCertRefused`(서버가 요구했거나 받지 않음. 경고 없이 끊긴 것은 `Closed`), `Other`. 화면은 갈래마다 할 일을 안내한다 |
 | | `UnsupportedTarget` | 드라이버가 받지 않는 모양의 연결 설정(네트워크 드라이버에 파일 대상 등)(#27). 화면은 연결을 새로 만들게 안내한다 |
 | `QueryError` | `Cancelled` | 사용자가 요청한 취소. `statement_timeout`처럼 서버가 스스로 멈춘 것은 `Server`다 |
 | | `Server(ServerError)` | 서버 에러. 문법 오류도 여기에 온다 |

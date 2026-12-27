@@ -101,14 +101,17 @@ impl Driver for PostgresDriver {
         };
         target.login.require_password()?;
         // CA 파일이나 클라이언트 인증서를 읽지 못하면 서버에 닿기 전에 알린다.
-        let tls = tls::connector(target).await.map_err(ConnectError::Tls)?;
+        let (tls, offer) = tls::connector(target).await.map_err(ConnectError::Tls)?;
         let pg_config = base_config(target, config.access, config.purpose.application_name());
         let progress = Arc::new(HandshakeProgress::new());
         // 소켓 층과 TLS 층의 관찰기가 같이 쓰는 트랜잭션 상태 기록.
         let log = Arc::new(ReadyLog::new());
         let heard = Arc::new(Heard::default());
         let mut tracked = TrackedConnect::new(tls.clone(), Arc::clone(&progress), Arc::clone(&log));
-        let failure = |err| connect_failure(err, &target.tls, progress.get(), &target.host);
+        let failure = |err| {
+            let offer = (!log.login_answered()).then_some(&offer);
+            connect_failure(err, &target.tls, progress.get(), &target.host, offer)
+        };
         // 모드가 `Disable`이 아니면 tokio-postgres가 먼저 `SSLRequest`를 보내고 한 바이트 답을 받는다.
         let ssl_request = !matches!(pg_config.get_ssl_mode(), SslMode::Disable);
         let connected = async {

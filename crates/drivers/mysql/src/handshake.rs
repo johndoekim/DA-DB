@@ -16,7 +16,7 @@ use dadb_core::{
     AuthFailure, ConnectError, NetworkTarget, ProductVersion, Route, TlsFailure, TlsMode,
     Transport, tr,
 };
-use dadb_driver_net::{CancelRoute, NetStream};
+use dadb_driver_net::{CancelRoute, CertificateOffer, NetStream};
 use mysql_common::constants::CapabilityFlags;
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::{
@@ -30,7 +30,7 @@ use tokio_rustls::TlsConnector;
 use crate::auth::{self, Method, method, method_name, scramble, xor_with_nonce};
 use crate::backup::server_version;
 use crate::capabilities::client_capabilities;
-use crate::error::{refused_certificate, server_error, tls_failure, unreachable};
+use crate::error::{no_answer, server_error, tls_failure, unreachable};
 use crate::packet::Packets;
 use crate::stream::Stream;
 
@@ -184,9 +184,14 @@ pub(crate) async fn handshake(
     };
     let use_tls = tls.is_some();
     let capabilities = client_capabilities(server, use_tls, !config.database.is_empty());
-    if let Some(tls) = tls {
-        packets = start_tls(packets, capabilities, config, Arc::clone(tls)).await?;
-    }
+    let offer = match tls {
+        Some(tls) => {
+            let (encrypted, offer) = start_tls(packets, capabilities, config, tls).await?;
+            packets = encrypted;
+            Some(offer)
+        }
+        None => None,
+    };
 
     let nonce = hello.nonce();
     // 서버 기본 방식을 지원하지 않으면 native로 응답한다. 사용자의 방식이 다르면 서버가 바꾸자고 한다.
@@ -211,12 +216,14 @@ pub(crate) async fn handshake(
     let mut bytes = Vec::new();
     response.serialize(&mut bytes);
     let answered = async {
-        packets.write(&bytes).await.map_err(unreachable)?;
-        authenticate(&mut packets, capabilities, first, nonce, password, use_tls).await
+        packets.write(&bytes).await?;
+        packets.wait_answer().await
     };
-    let auth = answered
-        .await
-        .map_err(|err| refused_certificate(err, &config.host))?;
+    answered.await.map_err(|err| match &offer {
+        Some(offer) => no_answer(err, &config.host, offer),
+        None => unreachable(err),
+    })?;
+    let auth = authenticate(&mut packets, capabilities, first, nonce, password, use_tls).await?;
     Ok(Established {
         packets,
         flavor: Flavor::of(hello.server_version_ref()),
@@ -233,13 +240,13 @@ pub(crate) async fn handshake(
     })
 }
 
-/// TLS 요청을 보내고 TLS로 바꾼다.
+/// TLS 요청을 보내고 TLS로 바꾼다. 클라이언트 인증서를 내밀었는지의 기록을 함께 준다.
 async fn start_tls(
     mut packets: Packets<Stream>,
     capabilities: CapabilityFlags,
     config: &NetworkTarget,
-    tls: Arc<ClientConfig>,
-) -> Result<Packets<Stream>, ConnectError> {
+    tls: &ClientConfig,
+) -> Result<(Packets<Stream>, CertificateOffer), ConnectError> {
     let tls_failed = |failure| ConnectError::Tls(failure);
     let mut request = Vec::new();
     SslRequest::new(capabilities, MAX_PACKET, UTF8MB4_GENERAL_CI).serialize(&mut request);
@@ -253,11 +260,13 @@ async fn start_tls(
     };
     let server_name = ServerName::try_from(config.host.clone())
         .map_err(|err| tls_failed(dadb_driver_net::other_failure(err, &config.tls)))?;
-    let stream = TlsConnector::from(tls)
+    let mut tls = tls.clone();
+    let offer = CertificateOffer::watch(&mut tls);
+    let stream = TlsConnector::from(Arc::new(tls))
         .connect(server_name, plain)
         .await
-        .map_err(|err| tls_failed(tls_failure(&err, &config.host, &config.tls)))?;
-    Ok(Packets::with_seq(Stream::Tls(Box::new(stream)), seq))
+        .map_err(|err| tls_failed(tls_failure(&err, &config.host, &config.tls, &offer)))?;
+    Ok((Packets::with_seq(Stream::Tls(Box::new(stream)), seq), offer))
 }
 
 /// 인증 응답을 보낸 뒤 서버와 주고받아 인증을 마친다.

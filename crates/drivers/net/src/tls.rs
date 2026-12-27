@@ -364,6 +364,7 @@ mod tests {
     };
 
     use super::{build_config, certificate_failure, client_config, load_ca_roots};
+    use crate::CertificateOffer;
 
     /// 클라이언트 인증서 없이 만든 설정.
     fn config(mode: &TlsMode) -> Result<rustls::ClientConfig, TlsFailure> {
@@ -576,6 +577,22 @@ mod tests {
             .unwrap()
     }
 
+    /// 클라이언트 인증서를 묻지 않는 서버.
+    fn indifferent_server(version: &'static SupportedProtocolVersion) -> ServerConfig {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec!["db.example.test".to_owned()]).unwrap();
+        let certificate = params.self_signed(&key).unwrap().der().clone();
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap()
+    }
+
     type Issuer = CertifiedIssuer<'static, KeyPair>;
 
     fn issuer(name: &str) -> Issuer {
@@ -659,6 +676,42 @@ mod tests {
                     Some(TlsFailure::ClientCertRefused(reason)) => assert_eq!(reason, expected),
                     other => panic!("{version:?}: {err:?}, {other:?}"),
                 }
+            }
+        }
+    }
+
+    /// 인증서를 내민 뒤에 끊긴 것만 서버가 받지 않은 것일 수 있다. 서버가 요구하지 않았거나 내밀 것이 없으면 그냥 끊긴 것이다.
+    #[tokio::test]
+    async fn closing_after_the_certificate_is_told_apart() {
+        use std::io::ErrorKind;
+
+        let ca = issuer("클라이언트 CA");
+        for version in [&TLS12, &TLS13] {
+            let demanding = Arc::new(demanding_server(&ca, version));
+            let indifferent = Arc::new(indifferent_server(version));
+            for (mut client, server, offered) in [
+                (identified(&ca).await, &demanding, true),
+                (identified(&ca).await, &indifferent, false),
+                (config(&TlsMode::Require).unwrap(), &demanding, false),
+            ] {
+                let offer = CertificateOffer::watch(&mut client);
+                assert!(offer.closed(ErrorKind::ConnectionReset).is_none());
+
+                let _refused = talk(&Arc::new(client), server);
+
+                for kind in [
+                    ErrorKind::ConnectionReset,
+                    ErrorKind::ConnectionAborted,
+                    ErrorKind::BrokenPipe,
+                    ErrorKind::UnexpectedEof,
+                ] {
+                    let told = matches!(
+                        offer.closed(kind),
+                        Some(TlsFailure::ClientCertRefused(ClientCertRefusal::Closed))
+                    );
+                    assert_eq!(told, offered, "{version:?} {kind}");
+                }
+                assert!(offer.closed(ErrorKind::TimedOut).is_none());
             }
         }
     }
