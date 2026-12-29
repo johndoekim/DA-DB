@@ -1347,14 +1347,15 @@ width = 500        # px. 없으면 처음 값(420)
 |---|---|
 | `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`, `ExportSettings`, `UpdateSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
 | app `settings.rs` | 앱 전역 값 `AppSettings`(설정과 파일 상태 `SettingsFile`), 읽기·저장 일을 `dadb-io`에 보내기(`load_settings`, `save_settings`) |
-| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `자동완성`, `SQL 템플릿`(#178, `settings_dialog/snippets.rs`), `단축키`(#188, `settings_dialog/shortcuts.rs`), `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `화면`(#189, `settings_dialog/display.rs`), `자동완성`, `SQL 템플릿`(#178, `settings_dialog/snippets.rs`), `단축키`(#188, `settings_dialog/shortcuts.rs`), `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
 | app `shortcuts.rs` | 바꿀 수 있는 명령의 표와 키 묶기(아래 "단축키") |
+| app `fonts.rs` | 에디터와 결과 표에 쓸 글꼴과 크기, 이 PC의 글꼴 목록(아래 "화면의 모양") |
 | app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
 
-**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(7)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`, `[tool_folders]`, `[shortcuts]`), 템플릿마다 `[[snippets]]`다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가, 형식 4까지는 `[tool_folders]`가, 형식 5까지는 `[[snippets]]`가, 형식 6까지는 `[shortcuts]`가 없고 그대로 읽는다.
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(8)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`, `[tool_folders]`, `[shortcuts]`, `[display]`), 템플릿마다 `[[snippets]]`다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가, 형식 4까지는 `[tool_folders]`가, 형식 5까지는 `[[snippets]]`가, 형식 6까지는 `[shortcuts]`가, 형식 7까지는 `[display]`가 없고 그대로 읽는다.
 
 ```toml
-version = 7
+version = 8
 
 [ui]
 language = "system"    # system, ko, en(#152). 바꾸면 다음에 켤 때 적용된다
@@ -1381,6 +1382,14 @@ postgres = 'C:\Program Files\PostgreSQL\16\bin'
 [shortcuts]            # 바꾼 단축키(#188). 바꾼 명령만 적는다. 빈 목록은 키를 지운 것이다
 "sql.run_all" = ["ctrl-shift-x"]
 
+[display]              # 화면의 모양(#189)
+theme = "system"       # system, light, dark
+date = "yyyy-mm-dd"    # yyyy-mm-dd, yyyy.mm.dd, yyyy/mm/dd, dd/mm/yyyy, mm/dd/yyyy
+digits = "none"        # none, comma(1,234,567), space
+editor_font = "D2Coding"  # 글꼴과 크기는 고른 것만 적는다. 크기는 8~32
+editor_size = 15
+results_size = 16
+
 [[snippets]]           # SQL 템플릿(#178). 기본 템플릿을 고치지 않았으면 적지 않는다. 고치면 목록 전체를 적는다
 name = "sf"
 about = "모든 열 조회"
@@ -1404,7 +1413,7 @@ body = "SELECT * FROM ${테이블};"
 - 자동완성은 부를 때마다 앱 전역 값을 읽는다. 값은 몇 바이트의 `Copy` 값이다.
 
 **단축키**(#188, `shortcuts.rs`, `shortcuts/keys.rs`)
-- 명령 35개를 표(`SPECS`) 하나에 적는다. 파일에 적는 이름, 화면 이름, 기본 키, 듣는 자리(창 전체, 에디터, 결과 표), GPUI 액션이다. 도움말과 안내 글의 키도 이 표에서 읽는다(`with_key`). 새 단축키는 여기에 한 줄을 더한다.
+- 명령 38개를 표(`SPECS`) 하나에 적는다. 파일에 적는 이름, 화면 이름, 기본 키, 듣는 자리(창 전체, 에디터, 결과 표), GPUI 액션이다. 도움말과 안내 글의 키도 이 표에서 읽는다(`with_key`). 새 단축키는 여기에 한 줄을 더한다.
 - 고정한 키는 화면마다 묶는다. 화살표, Enter, Esc, Tab, 복사와 붙여넣기, 결과 표의 첫 행과 마지막 행, 트리의 Alt+Enter다. 바꾸면 목록과 창을 다루지 못하게 되거나 다른 앱과 어긋난다.
 - 여기서 묶는 키에는 표시(`KeyBindingMetaIndex`)를 단다. 설정이 바뀌면 키맵에서 표시가 있는 것만 빼고 다시 넣는다. GPUI Kit의 키와 고정한 키는 그대로다.
 - 실행 키는 에디터에서 GPUI Kit의 제출 액션(`Enter { secondary: true }`)에 묶는다. 한글 조합을 확정한 뒤 실행하는 길이 하나로 남는다. `Ctrl+Enter`를 뺐으면 그 키를 `NoAction`으로 막는다.
@@ -1412,7 +1421,15 @@ body = "SELECT * FROM ${테이블};"
 - 같은 자리에서 듣는 두 명령은 한 키를 함께 쓸 수 없어 먼저 쓰던 명령에서 뺀다. 창 전체와 안쪽 자리(에디터, 결과 표)는 함께 쓸 수 있고 안쪽이 먼저다. `Ctrl+S`(파일 저장, 변경 저장)가 그렇다.
 - 모르는 명령 이름은 그대로 두고, 읽을 수 없는 키만 있으면 기본 키를 쓴다. 파일을 손으로 고치다 틀려도 명령을 못 쓰게 되지 않는다.
 
-**설정 화면**: 켜고 끄기(`Checkbox`)와 고르기(`Select`)가 많고, 글을 치는 칸은 `SQL 템플릿`과 `단축키`의 찾기 칸뿐이다. 대화상자를 여는 동안 다른 대화상자가 떠 있으면 열지 않는다. 묶음을 더하려면 `SettingsSection`에 한 줄과 오른쪽 내용 하나를 더한다.
+**화면의 모양**(#189, `fonts.rs`, core `value/style.rs`, `theme.rs`)
+- 날짜와 숫자의 형식(`DisplayFormat`)은 보이는 글을 만드는 `Value::display_with`에만 넘긴다. 결과 표와 값 패널의 `행` 탭이 쓴다. 복사, 편집, 내보내기, 만든 SQL은 형식을 모르는 길(`write_plain`, 편집 글)을 그대로 쓴다. 바꾼 형식의 글은 DB가 읽지 못하거나 다른 날로 읽을 수 있어서다. 저장 충돌 창도 값을 글자마다 견주는 곳이라 바꾸지 않는다.
+- 문자열과 JSON, 배열과 복합 값 안의 날짜와 숫자는 바꾸지 않는다. 소수점, 초 아래 자리, 시간대 오프셋은 어느 형식에서도 숨기거나 바꾸지 않는다.
+- 결과 표의 글자 크기를 바꾸면 줄 높이, 열 너비, 셀에 만들 글자 수, 빨리 넘길 때 그리는 막대가 함께 바뀐다(`TextScale`). 열 너비에서 여백과 정렬 표시의 자리(32px)는 글자 크기와 상관없이 같다. 보이는 탭의 표만 맞추고, 가려진 탭은 보일 때 맞춘다.
+- 고른 글꼴은 이 PC에 있을 때만 쓴다. Windows의 GPUI는 글꼴을 찾지 못하면 시스템 글꼴 목록을 새로 읽어 약 120 ms 걸린다(#129). 그래서 목록은 글꼴을 골라 둔 때나 설정의 `화면`을 연 때만 백그라운드에서 한 번 읽고, 다 읽기 전에는 기본 글꼴로 그린다.
+- 테마는 확인용 환경변수, 설정, OS의 밝게·어둡게 순서로 정한다. 첫 화면부터 맞게 그리려고 언어와 함께 시작 스레드가 읽는다.
+- 글자 크기 단축키는 포커스가 있는 쪽(에디터, 결과 표)만 바꾸고 바로 설정 파일에 남긴다. 설정 파일을 다 읽기 전에는 바꾸지 않는다.
+
+**설정 화면**: 켜고 끄기(`Checkbox`)와 고르기(`Select`)가 많고, 글을 치는 칸은 `SQL 템플릿`과 `단축키`의 찾기 칸, 글꼴을 고르는 상자의 찾기 칸뿐이다. 대화상자를 여는 동안 다른 대화상자가 떠 있으면 열지 않는다. 묶음을 더하려면 `SettingsSection`에 한 줄과 오른쪽 내용 하나를 더한다.
 
 ## 저장한 작업
 
