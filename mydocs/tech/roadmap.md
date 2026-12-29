@@ -181,7 +181,7 @@ last_verified: 2026-12-24
 - [#186](https://github.com/johndoekim/DA-DB/issues/186) DuckDB 드라이버(끝. 파일만. 메모리 DB와 MotherDuck은 넣지 않음)
 - [#187](https://github.com/johndoekim/DA-DB/issues/187) 지원 DB 더 고르기(끝. CockroachDB·TiDB·YugabyteDB를 고쳐 쓰는 #231과 BigQuery #232를 등록했다. 시작은 작업지시자가 정한다. [다음에 지원할 DB](next_databases.md))
 - [#188](https://github.com/johndoekim/DA-DB/issues/188) 단축키 바꾸기(끝. 이어서 누르는 두 단계 키와 DBeaver 키 묶음은 넣지 않음)
-- [#189](https://github.com/johndoekim/DA-DB/issues/189) 글자 크기, 날짜·숫자 형식, 테마 고르기
+- [#189](https://github.com/johndoekim/DA-DB/issues/189) 글자 크기, 날짜·숫자 형식, 테마 고르기(끝. 메뉴와 단추의 글자 크기는 Windows 화면 배율에 맡긴다)
 - [#190](https://github.com/johndoekim/DA-DB/issues/190) macOS와 Linux 배포본
 - [#224](https://github.com/johndoekim/DA-DB/issues/224) 의존성 검사와 시험 제한 시간 고치기(끝. 목록에 없던 것이고 #183의 CI를 보다가 찾았다)
 - [#228](https://github.com/johndoekim/DA-DB/issues/228) 다른 스레드의 일을 기다리지 않는 창 시험 고치기(끝. 목록에 없던 것이고 #185를 머지한 뒤의 CI에서 찾았다)

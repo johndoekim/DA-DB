@@ -10,6 +10,7 @@ mod interval;
 mod nested;
 mod network;
 mod order;
+mod style;
 mod view;
 mod zone;
 
@@ -18,6 +19,7 @@ pub use nested::{Array, ArrayDim, Range, RangeBound};
 pub use network::{Inet, InetKind};
 pub use order::compare_values;
 pub(crate) use order::{compare_decimal_text, compare_float, is_finite_decimal, order_text};
+pub use style::{DateStyle, DigitGrouping, DisplayFormat};
 pub use view::{
     ShownValue, VIEW_LIMITS, ValueSize, ValueView, ViewFormat, ViewLimits, cut_long_line, hex_dump,
     pretty_json, pretty_xml,

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, ExportSettings, FolderId, Keychain,
-    LoadedLayout, PanelFold, PasswordStorage, SavedTask, SecretKind, Secrets, Settings, UiLayout,
-    WindowLayout, connection_label,
+    LoadedLayout, PanelFold, PasswordStorage, SavedTask, SecretKind, Secrets, Settings,
+    ThemeSetting, UiLayout, WindowLayout, connection_label,
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
@@ -59,6 +59,7 @@ use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported,
 use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
 use crate::dialog_style::{footer_gap, main_action, open_dialog};
 use crate::driver_choice::DriverChoice;
+use crate::fonts::{self, Zoom, Zoomed};
 use crate::history_recorder::{HistoryRecorder, RunInfo};
 use crate::history_view::{HistoryEvent, HistoryView, MASKED_SQL_NOTE, has_masked_value};
 use crate::history_writer::HistoryWriter;
@@ -428,6 +429,8 @@ pub struct Storage {
     pub dbeaver: DbeaverDir,
     /// 시작할 때 읽은 화면 배치(#85). 앱은 설정 폴더를 찾는 시작 스레드에서 읽는다.
     pub layout: LoadedLayout,
+    /// 시작할 때 읽은 테마 설정(#189). 첫 프레임부터 맞는 테마로 그리려고 설정 파일의 나머지보다 먼저 읽는다.
+    pub theme: ThemeSetting,
 }
 
 /// 창 하나의 루트 뷰. 왼쪽에 연결 패널, 오른쪽에 위아래로 SQL 에디터와 결과 표다.
@@ -470,6 +473,8 @@ pub struct MainView {
     startup_probe: Option<PathBuf>,
     /// 고정한 테마. 있으면 OS의 밝게·어둡게가 바뀌어도 따르지 않는다.
     fixed_theme: Option<ThemeMode>,
+    /// 설정에서 고른 테마(#189).
+    theme_setting: ThemeSetting,
     /// 실행의 시작과 끝을 로그에 남기려고 세는 쪽(#115).
     run_log: RunLog,
     /// 실행 기록 상태 기계(#64). 연결마다 지금 실행의 문장별 결과를 모은다.
@@ -525,21 +530,18 @@ impl MainView {
         drivers: Vec<Arc<dyn Driver>>,
         storage: Storage,
     ) -> Self {
-        let appearance = Self::start_theme(probes.theme, window, cx);
+        let themes = Self::start_theme(probes.theme, storage.theme, window, cx);
         // 연결 목록과 에디터 작업 공간이 파일 일을 한 스레드에서 받은 순서대로 한다.
         let io = IoWorker::start().ok();
-        let history_writer = io
+        let config_files = io.clone().zip(storage.config_dir.clone());
+        let history_writer = config_files
             .clone()
-            .zip(storage.config_dir.clone())
             .map(|(io, dir)| HistoryWriter::new(io, dir));
-        let settings_store = io
+        let settings_store = config_files
             .clone()
-            .zip(storage.config_dir.clone())
             .map(|(io, dir)| SettingsStore::new(dir, io));
-        let crash_records = io.clone().zip(storage.config_dir.clone());
-        let layout_store = io
+        let layout_store = config_files
             .clone()
-            .zip(storage.config_dir.clone())
             .and_then(|(io, dir)| LayoutStore::open(dir, io, &storage.layout));
         let store = cx.new(|cx| {
             ConnectionStore::new(storage.config_dir.clone(), storage.keychain, io.clone(), cx)
@@ -556,7 +558,7 @@ impl MainView {
         let workspace = cx.new(|cx| SqlWorkspace::new(storage.config_dir, io, files, window, cx));
         // 설정은 되살리기 뒤에 읽는다. 기본값이 설정이 생기기 전의 동작이라 그사이의 차이는 보이지 않는다(#84).
         load_settings(settings_store.as_ref(), cx).detach();
-        Self::show_start_notes(crash_records, window, cx);
+        Self::show_start_notes(config_files, window, cx);
         let (title, watchers) = Self::watch_window(&workspace, &store, window, cx);
         // 측정은 처음 탭의 결과 패널에서 한다. 측정 스크립트는 빈 설정 폴더로 띄워 되살릴 탭이 없다.
         let results = workspace.read(cx).active_results().clone();
@@ -598,6 +600,7 @@ impl MainView {
             probe_query,
             startup_probe: probes.startup,
             fixed_theme: probes.theme,
+            theme_setting: storage.theme,
             run_log: RunLog::default(),
             history: HistoryRecorder::default(),
             history_writer,
@@ -620,8 +623,9 @@ impl MainView {
             layout_saving: None,
             window_place: saved_place(window.window_bounds()),
             window_timer: None,
-            _subscriptions: [panel_events, run, quit, appearance, moved]
+            _subscriptions: [panel_events, run, quit, moved]
                 .into_iter()
+                .chain(themes)
                 .chain(watchers)
                 .chain(layout_watchers)
                 .collect(),
@@ -911,20 +915,35 @@ impl MainView {
         }
     }
 
-    /// 첫 프레임을 그리기 전에 테마를 정하고, OS의 밝게·어둡게가 바뀌면 따르도록 구독한다. 창의 모양은
+    /// 첫 프레임을 그리기 전에 테마를 정하고, OS의 밝게·어둡게와 설정이 바뀌면 따르도록 구독한다. 창의 모양은
     /// GPUI가 창을 만들 때 OS에서 읽어 둔 값이라 OS를 다시 읽지 않는다.
     fn start_theme(
         fixed: Option<ThemeMode>,
+        setting: ThemeSetting,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Subscription {
-        apply_theme(theme_mode(fixed, window.appearance()), window, cx);
-        cx.observe_window_appearance(window, |view, window, cx| {
-            view.follow_appearance(window.appearance(), window, cx);
-        })
+    ) -> [Subscription; 2] {
+        apply_theme(theme_mode(fixed, setting, window.appearance()), window, cx);
+        [
+            cx.observe_window_appearance(window, |view, window, cx| {
+                view.follow_appearance(window.appearance(), window, cx);
+            }),
+            cx.observe_global_in::<AppSettings>(window, |view, window, cx| {
+                let current = AppSettings::get(cx);
+                // 읽기 전의 값은 기본값이라, 시작할 때 읽은 테마를 되돌리지 않게 넘긴다.
+                if current.file == SettingsFile::Unread {
+                    return;
+                }
+                if view.theme_setting != current.settings.display.theme {
+                    view.theme_setting = current.settings.display.theme;
+                    view.follow_appearance(window.appearance(), window, cx);
+                }
+                fonts::check_chosen(cx);
+            }),
+        ]
     }
 
-    /// OS의 밝게·어둡게가 바뀌면 테마를 따라 바꾼다. 테마를 고정했으면 그대로 둔다. 앱의 색은 그릴 때마다
+    /// OS의 밝게·어둡게나 설정이 바뀌면 테마를 따라 바꾼다. 테마를 고정했으면 그대로 둔다. 앱의 색은 그릴 때마다
     /// 테마에서 읽으므로 따로 알릴 것이 없다.
     fn follow_appearance(
         &mut self,
@@ -932,7 +951,8 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        apply_theme(theme_mode(self.fixed_theme, appearance), window, cx);
+        let mode = theme_mode(self.fixed_theme, self.theme_setting, appearance);
+        apply_theme(mode, window, cx);
     }
 
     /// 트리에서 고른 이름을 에디터 커서 자리에 넣고 에디터로 포커스를 옮긴다. 실행하지 않는다.
@@ -3217,6 +3237,43 @@ impl MainView {
         save_settings(self.settings_store.as_ref(), settings, cx).detach();
     }
 
+    /// 글자 크기를 바꾸고 설정에 남긴다(#189). 설정 파일을 아직 읽지 않았으면 하지 않는다([`Self::keep_export`]와 같은
+    /// 까닭).
+    fn zoom(&mut self, target: Zoomed, zoom: Zoom, cx: &mut Context<Self>) {
+        let AppSettings {
+            mut settings, file, ..
+        } = AppSettings::get(cx);
+        let font = fonts::font_of_mut(&mut settings.display, target);
+        let size = fonts::zoomed(font.size, target, zoom);
+        if font.size == size || file == SettingsFile::Unread {
+            return;
+        }
+        font.size = size;
+        save_settings(self.settings_store.as_ref(), settings, cx).detach();
+    }
+
+    /// 글자 크기 단축키를 받는다. 에디터와 결과 표가 저마다의 액션을 보낸다.
+    fn with_zoom_actions(root: Div, cx: &mut Context<Self>) -> Div {
+        use Zoom::{Larger, Reset, Smaller};
+        use Zoomed::{Editor, Results};
+        use fonts::{
+            EnlargeEditor, EnlargeResults, ResetEditorSize, ResetResultsSize, ShrinkEditor,
+            ShrinkResults,
+        };
+        root.on_action(cx.listener(|view, _: &EnlargeEditor, _, cx| view.zoom(Editor, Larger, cx)))
+            .on_action(cx.listener(|view, _: &ShrinkEditor, _, cx| view.zoom(Editor, Smaller, cx)))
+            .on_action(cx.listener(|view, _: &ResetEditorSize, _, cx| view.zoom(Editor, Reset, cx)))
+            .on_action(
+                cx.listener(|view, _: &EnlargeResults, _, cx| view.zoom(Results, Larger, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &ShrinkResults, _, cx| view.zoom(Results, Smaller, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &ResetResultsSize, _, cx| view.zoom(Results, Reset, cx)),
+            )
+    }
+
     /// 설정 창의 [저장]. 설정은 바로 모든 에디터에 쓰고, 파일은 `dadb-io`에서 쓴다. 끝나면 창을 닫는다. 쓰지 못했으면
     /// 창에 알리고 열어 둔다(다시 저장할 수 있다). 창을 연 뒤 파일이 쓰면 안 되는 파일이 되었으면(더 새 앱이 씀) 그
     /// 안내를 보이고 열어 둔다.
@@ -4204,6 +4261,7 @@ impl Render for MainView {
             .on_action(cx.listener(Self::find_on_server))
             .on_action(cx.listener(Self::open_settings))
             .when(editing, |root| Self::with_editor_actions(root, cx))
+            .when(editing, |root| Self::with_zoom_actions(root, cx))
             .on_drop(cx.listener(Self::drop_files))
             .child(split)
     }
@@ -5160,6 +5218,7 @@ mod tests {
     mod definition;
     mod diagram;
     mod dialogs;
+    mod display;
     mod duplicate;
     mod edit;
     mod edit_conflict;
@@ -5320,6 +5379,10 @@ mod tests {
             home: Some(fixture.home()),
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
             layout: dadb_config::read_layout(fixture.dir.path()),
+            theme: dadb_config::read_settings(fixture.dir.path())
+                .settings
+                .display
+                .theme,
         };
         let (handle, view) = open_window(cx, |window, cx| {
             cx.new(|cx| MainView::new(window, cx, probes, vec![Arc::new(driver)], storage))
@@ -5355,6 +5418,10 @@ mod tests {
             home: Some(fixture.home()),
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
             layout: dadb_config::read_layout(fixture.dir.path()),
+            theme: dadb_config::read_settings(fixture.dir.path())
+                .settings
+                .display
+                .theme,
         };
         let opened = open_window(cx, |window, cx| {
             cx.new(|cx| MainView::new(window, cx, probes, drivers, storage))
@@ -10982,20 +11049,24 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// 행 `id`를 오른쪽 클릭하고 메뉴에서 이름이 `label`인 항목을 누른다.
+    /// 행 `id`를 오른쪽 클릭하고 메뉴에서 이름이 `label`인 항목을 누른다. 이름을 읽은 그 메뉴에서 누른다. 닫고 다시 열면 그사이
+    /// 연결 뒤의 조회가 끝나 항목이 늘고, 다른 항목을 누르게 된다.
     fn menu_named(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         id: impl Into<ElementId>,
         label: &str,
     ) {
-        let id = id.into();
-        let labels = tree_gaps::menu_texts(cx, handle, id.clone());
+        let labels = tree_gaps::open_menu(cx, handle, id);
         let item = labels
             .iter()
             .position(|item| item == label)
             .unwrap_or_else(|| panic!("메뉴에 {label}이 없다: {labels:?}"));
-        menu_item(cx, handle, id, item);
+        cx.update_window(handle, |_, window, cx| {
+            window.within("popup-menu").click(item, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 
     fn calls(state: &FakeState, call: &str) -> usize {
@@ -11914,6 +11985,10 @@ mod tests {
             home: Some(fixture.home()),
             dbeaver: DbeaverDir::Given(fixture.dbeaver()),
             layout: dadb_config::read_layout(fixture.dir.path()),
+            theme: dadb_config::read_settings(fixture.dir.path())
+                .settings
+                .display
+                .theme,
         };
         let driver: Arc<dyn Driver> = Arc::new(FakeDriver::default());
         let mut built = None;

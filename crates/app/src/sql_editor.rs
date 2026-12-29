@@ -22,6 +22,7 @@ use crate::catalog_model::CatalogModel;
 use crate::completion::SqlCompletion;
 use crate::completion_items::{Trigger, highlight_typed};
 use crate::definition::DefinitionLinks;
+use crate::fonts;
 use crate::note::note;
 use crate::settings::AppSettings;
 use crate::snippet_fill::{Direction, SnippetFill};
@@ -215,7 +216,11 @@ impl SqlEditor {
             fill: None,
             catalog_watch: None,
             lock: Lock::Open,
-            _subscriptions: vec![run, composing],
+            _subscriptions: vec![
+                run,
+                composing,
+                cx.observe_global::<AppSettings>(|_, cx| cx.notify()),
+            ],
             #[cfg(test)]
             renders: 0,
         }
@@ -636,6 +641,7 @@ impl Render for SqlEditor {
         {
             self.renders += 1;
         }
+        let (family, size) = fonts::editor(cx);
         div()
             .key_context("SqlEditor")
             .size_full()
@@ -655,6 +661,8 @@ impl Render for SqlEditor {
             }))
             .child(
                 Editor::new(&self.state)
+                    .font_family(family)
+                    .text_size(size)
                     .aria_label(tr!("SQL 에디터", "SQL editor"))
                     .disabled(self.is_locked())
                     .context_menu({

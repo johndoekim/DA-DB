@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dadb_config::{
-    CompletionSettings, ExportSettings, LoadedSettings, Settings, SettingsProblem, read_settings,
-    write_settings,
+    CompletionSettings, DisplaySettings, ExportSettings, LoadedSettings, Settings, SettingsProblem,
+    read_settings, write_settings,
 };
-use dadb_core::{Snippet, builtin_snippets, tr};
+use dadb_core::{DisplayFormat, Snippet, builtin_snippets, tr};
 use gpui_kit::{App, Global, Task};
 
 use crate::diagnostics::{self, SavedFile};
@@ -74,6 +74,18 @@ impl AppSettings {
             .map_or_else(Default::default, |current| {
                 current.settings.shortcuts.clone()
             })
+    }
+
+    /// 테마, 글자, 날짜와 숫자의 형식(#189).
+    pub fn display(cx: &App) -> DisplaySettings {
+        cx.try_global::<Self>()
+            .map_or_else(Default::default, |current| current.settings.display.clone())
+    }
+
+    /// 날짜와 숫자를 보일 형식(#189). 셀을 그릴 때 부르므로 글꼴 이름을 복사하지 않게 따로 둔다.
+    pub fn display_format(cx: &App) -> DisplayFormat {
+        cx.try_global::<Self>()
+            .map_or_else(Default::default, |current| current.settings.display.format)
     }
 
     /// 내보내기 창의 처음 값.

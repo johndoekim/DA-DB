@@ -38,6 +38,7 @@ mod fake_result;
 #[cfg(test)]
 mod fake_tunnel;
 mod folder_dialog;
+mod fonts;
 mod history_recorder;
 mod history_view;
 mod history_writer;
@@ -113,8 +114,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use dadb_config::{
-    Keychain, LanguageSetting, LoadedLayout, SettingsProblem, WindowLayout, read_layout,
-    read_settings,
+    Keychain, LanguageSetting, LoadedLayout, SettingsProblem, ThemeSetting, WindowLayout,
+    read_layout, read_settings,
 };
 use dadb_core::{tr, tr_format};
 use gpui_kit::{App, AppContext as _, AsyncApp, TitlebarOptions, WindowOptions};
@@ -213,14 +214,17 @@ struct StartupConfig {
 struct FirstScreen {
     layout: LoadedLayout,
     language: LanguageSetting,
+    theme: ThemeSetting,
 }
 
 impl FirstScreen {
-    /// `dir`의 화면 배치와 언어 설정을 읽는다. 설정 파일의 나머지는 창이 뜬 뒤에 읽는다(`settings::load_settings`).
+    /// `dir`의 화면 배치와 언어, 테마 설정을 읽는다. 설정 파일의 나머지는 창이 뜬 뒤에 읽는다(`settings::load_settings`).
     fn read(dir: &Path) -> Self {
+        let settings = read_settings(dir).settings;
         Self {
             layout: read_layout(dir),
-            language: read_settings(dir).settings.language,
+            language: settings.language,
+            theme: settings.display.theme,
         }
     }
 }
@@ -298,6 +302,7 @@ fn wait_first_screen(has_dir: bool, first: &Receiver<FirstScreen>, limit: Durati
             problem: Some(SettingsProblem::Unreadable),
         },
         language: LanguageSetting::System,
+        theme: ThemeSetting::System,
     })
 }
 
@@ -377,7 +382,11 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         dadb_drivers::drivers().into_iter().map(Arc::from).collect();
     let StartupConfig {
         dir: config_dir,
-        first: FirstScreen { layout, language },
+        first: FirstScreen {
+            layout,
+            language,
+            theme,
+        },
     } = config_dir.finish();
     choose_language(language);
     anyhow::ensure!(
@@ -395,6 +404,7 @@ fn open_main_window(config_dir: ConfigDirLookup, cx: &mut App) -> anyhow::Result
         home: std::env::home_dir(),
         dbeaver: dbeaver_dir(),
         layout,
+        theme,
     };
     // 창은 이벤트 루프의 다음 차례에 열린다. 작업을 버리면 창이 열리지 않으므로 끝까지 기다린다(#129).
     let opening = gpui_kit::open_window(options, cx, |window, cx| {
@@ -567,7 +577,7 @@ fn show_error_box(title: &str, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use dadb_config::{LAYOUT_FILE, LanguageSetting, PanelFold, SETTINGS_FILE};
+    use dadb_config::{LAYOUT_FILE, LanguageSetting, PanelFold, SETTINGS_FILE, ThemeSetting};
 
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -599,12 +609,13 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join(SETTINGS_FILE),
-            "version = 4\n[ui]\nlanguage = \"en\"\n",
+            "version = 8\n[ui]\nlanguage = \"en\"\n[display]\ntheme = \"dark\"\n",
         )
         .unwrap();
         let config = startup_config(Some(dir.path().to_owned()));
         let layout = config.first.layout;
         assert_eq!(config.first.language, LanguageSetting::English);
+        assert_eq!(config.first.theme, ThemeSetting::Dark);
         assert_eq!(config.dir.as_deref(), Some(dir.path()));
         assert_eq!(layout.problem, None);
         assert_eq!(layout.layout.connection_panel.width, Some(410));

@@ -37,7 +37,7 @@ PostgreSQL, MySQL, MariaDB, SQLite, SQL Server, ClickHouse, DuckDB를 한 곳에
 | SQLite | 앱에 들어 있는 엔진으로 파일을 엽니다. 따로 설치할 것이 없습니다 |
 | DuckDB | 함께 설치되는 엔진 2.0.1로 파일을 엽니다. 따로 설치할 것이 없습니다 |
 
-화면은 한국어와 영어로 나옵니다. 처음에는 Windows 표시 언어를 따르고(한국어가 아니면 영어), 설정(`Ctrl+,`)의 `일반`에서 바꿀 수 있습니다.
+화면은 한국어와 영어로 나옵니다. 처음에는 Windows 표시 언어를 따르고(한국어가 아니면 영어), 설정(`Ctrl+,`)의 `일반`에서 바꿀 수 있습니다. 테마(밝게, 어둡게), SQL 에디터와 결과 표의 글꼴과 크기, 날짜와 숫자의 형식은 `화면`에서 고릅니다.
 
 표에 없는 버전도 연결될 수 있지만 확인하지 않았습니다.
 
@@ -83,7 +83,7 @@ SQL Server는 `인증`에서 `Windows 계정`을 고르면 지금 Windows에 로
 
 DBeaver를 쓰고 있다면 패널의 `⋯` → `DBeaver에서 가져오기…`로 연결을 옮길 수 있습니다.
 
-자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 커서가 있는 테이블의 정의 열기 `F4`나 `Ctrl`+클릭, 실행 계획 `Ctrl+Shift+E`, 서버에서 이름이나 값 찾기 `Ctrl+P`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 결과에서 연결된 행 열기 `F4`, 열 숨기기 `Alt+Shift+H`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 설정 `Ctrl+,`
+자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 커서가 있는 테이블의 정의 열기 `F4`나 `Ctrl`+클릭, 실행 계획 `Ctrl+Shift+E`, 서버에서 이름이나 값 찾기 `Ctrl+P`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 결과에서 연결된 행 열기 `F4`, 열 숨기기 `Alt+Shift+H`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 글자 크게·작게·기본 크기 `Ctrl+=`·`Ctrl+-`·`Ctrl+0`, 설정 `Ctrl+,`
 
 키는 설정의 `단축키`에서 바꿀 수 있습니다. 전체 목록도 거기에 있습니다.
 

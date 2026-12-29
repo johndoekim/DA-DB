@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use dadb_config::ExportSettings;
 use dadb_core::{
-    ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
-    SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, is_read_only_sql,
-    source_relation, tr, write_field, write_name,
+    ColumnInfo, ColumnKind, DisplayFormat, FilterError, FilterOp, ResultChunk, ResultRows,
+    RowFilter, SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order,
+    is_read_only_sql, source_relation, tr, write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -27,7 +27,7 @@ use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState,
 };
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, DismissEvent, Div, Entity,
@@ -49,6 +49,7 @@ use crate::export::{
 use crate::export_dialog::{
     ExportChoice, ExportForm, ExportScope, RerunChoice, open_export_dialog,
 };
+use crate::fonts::{self, RESULTS_SIZE};
 use crate::live::{
     RerunExport, RerunExportRequested, RunOrigin, SaveExportRequested, ServerRun,
     ServerRunRequested,
@@ -187,9 +188,13 @@ gpui_kit::actions!(
 
 /// 셀에 보여 줄 최대 글자 수. 넘으면 자르고 `…`를 붙인다.
 pub const CELL_TEXT_MAX_CHARS: usize = 200;
-/// 셀 글자 하나에 잡는 너비(px). 라틴 글자 평균보다 조금 좁게 잡아 열에 보이는 것보다 조금 더 만든다.
+/// 기본 크기에서 셀 글자 하나에 잡는 너비(px). 라틴 글자 평균보다 조금 좁게 잡아 열에 보이는 것보다 조금 더 만든다.
 const CHAR_WIDTH_PX: f32 = 6.0;
-/// 빨리 넘기는 동안 글자 대신 그리는 막대의 윗자리와 높이. 셀 글줄의 가운데에 온다.
+/// 기본 크기에서 행의 높이. GPUI Kit `DataTable`의 보통 크기와 같다.
+const ROW_HEIGHT_PX: f32 = 32.0;
+/// 열에서 글자 크기와 상관없이 같은 자리: 셀의 양쪽 여백과 열 머리의 정렬 표시.
+const COLUMN_FIXED: Pixels = px(32.);
+/// 기본 크기에서, 빨리 넘기는 동안 글자 대신 그리는 막대의 윗자리와 높이. 셀 글줄의 가운데에 온다.
 const SKIM_BAR_TOP: Pixels = px(6.);
 const SKIM_BAR_HEIGHT: Pixels = px(10.);
 /// 아주 좁은 열에도 만드는 최소 글자 수.
@@ -201,13 +206,42 @@ pub const TABLE_FONT: Option<&str> = Some("Malgun Gothic");
 #[cfg(not(target_os = "windows"))]
 pub const TABLE_FONT: Option<&str> = None;
 
+/// 결과 표의 글자 크기를 기본 크기로 나눈 값(#189). 행 높이, 열 너비, 셀에 만들 글자 수가 이만큼 커지고 작아진다.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextScale(f32);
+
+impl TextScale {
+    const DEFAULT: Self = Self(1.0);
+
+    fn of(size: Pixels) -> Self {
+        Self(f32::from(size) / f32::from(RESULTS_SIZE))
+    }
+
+    /// 표의 크기. 기본이면 컴포넌트의 보통 크기를 그대로 쓴다.
+    fn table_size(self) -> Size {
+        if self == Self::DEFAULT {
+            Size::Medium
+        } else {
+            Size::Size(px((ROW_HEIGHT_PX * self.0).round()))
+        }
+    }
+
+    /// `from`에서 너비가 `width`이던 열의 너비. 글자가 놓이는 자리만 커지고 작아진다.
+    fn column_width(self, width: Pixels, from: Self) -> Pixels {
+        let fixed = width.min(COLUMN_FIXED);
+        fixed + (width - fixed) * (self.0 / from.0)
+    }
+}
+
 /// 열 너비에 보일 만큼의 글자 수. 보이지 않는 글자까지 문자열과 글자 모양을 만들지 않으려고 쓴다.
-fn chars_for_width(width: Pixels) -> usize {
-    let chars = (f32::from(width) / CHAR_WIDTH_PX).ceil().max(0.0);
+fn chars_for_width(width: Pixels, scale: TextScale) -> usize {
+    let chars = (f32::from(width) / (CHAR_WIDTH_PX * scale.0))
+        .ceil()
+        .max(0.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "0 이상으로 자른 열 너비 ÷ 6이라 usize에 들어간다"
+        reason = "0 이상으로 자른 열 너비 ÷ 글자 너비라 usize에 들어간다"
     )]
     let chars = chars as usize;
     chars.clamp(MIN_CELL_CHARS, CELL_TEXT_MAX_CHARS)
@@ -243,6 +277,10 @@ pub struct ResultTableDelegate {
     view_task: Option<Task<()>>,
     /// 보이는 열마다 셀에 만들 최대 글자 수. 열 너비에서 정한다.
     char_limits: Vec<usize>,
+    /// 글자 크기(#189).
+    scale: TextScale,
+    /// 날짜와 숫자를 보일 형식(#189). 복사와 편집에는 쓰지 않는다.
+    format: DisplayFormat,
     /// 셀 값을 문자열로 바꾼 횟수. 보이는 셀만 바꾸는지 테스트와 측정이 확인한다.
     converted_cells: u64,
     /// 읽을 수 없을 만큼 빨리 넘기는지(#30). 그동안 셀 글자 대신 자리만 그린다.
@@ -297,6 +335,8 @@ impl ResultTableDelegate {
             work: ViewWork::Idle,
             view_task: None,
             char_limits: Vec::new(),
+            scale: TextScale::DEFAULT,
+            format: DisplayFormat::default(),
             converted_cells: 0,
             skim: SkimDetector::default(),
             skim_settle: None,
@@ -336,7 +376,7 @@ impl ResultTableDelegate {
         self.widths = rows
             .columns()
             .iter()
-            .map(|info| px(column_width(info.kind)))
+            .map(|info| self.first_width(info.kind))
             .collect();
         self.layout = ColumnLayout::new(rows.columns().len());
         self.fit_limits();
@@ -360,8 +400,28 @@ impl ResultTableDelegate {
             .layout
             .shown()
             .iter()
-            .filter_map(|&col| self.widths.get(col).copied().map(chars_for_width))
+            .filter_map(|&col| self.widths.get(col))
+            .map(|&width| chars_for_width(width, self.scale))
             .collect();
+    }
+
+    /// 열의 처음 너비.
+    fn first_width(&self, kind: ColumnKind) -> Pixels {
+        self.scale
+            .column_width(px(column_width(kind)), TextScale::DEFAULT)
+    }
+
+    /// 글자 크기를 바꾼다. 열도 넓히거나 좁혀 보이던 만큼 보이게 한다. 같은 크기면 `false`다.
+    fn set_scale(&mut self, scale: TextScale) -> bool {
+        if self.scale == scale {
+            return false;
+        }
+        for width in &mut self.widths {
+            *width = scale.column_width(*width, self.scale);
+        }
+        self.scale = scale;
+        self.fit_limits();
+        true
     }
 
     /// 고정 탭(#82): `source`의 받은 행을 나눠 갖고(묶음 `Arc`, 값을 복사하지 않는다) 열의 순서·너비·숨김과 정렬·거르기를
@@ -405,7 +465,10 @@ impl ResultTableDelegate {
                 *kept = width;
             }
         }
-        let limits: Vec<usize> = widths.iter().map(|&width| chars_for_width(width)).collect();
+        let limits: Vec<usize> = widths
+            .iter()
+            .map(|&width| chars_for_width(width, self.scale))
+            .collect();
         if limits == self.char_limits {
             return false;
         }
@@ -805,7 +868,7 @@ impl ResultTableDelegate {
         let value = self.shown_at(row_ix, col_ix);
         let is_null = matches!(value, Some(Value::Null));
         let text = value.map_or_else(String::new, |value| {
-            value.display_text(max_chars, &self.zone)
+            value.display_with(max_chars, &self.zone, self.format)
         });
         self.converted_cells += 1;
         // 셀 컨테이너(GPUI Kit)가 이미 넘침을 자르고 줄을 바꾸지 않는다. NULL만 색을 바꾸려고 감싼다.
@@ -827,14 +890,15 @@ impl ResultTableDelegate {
             _ => TextAlign::Left,
         };
         let color = cx.theme().skeleton;
+        let scale = self.scale;
         canvas(
             |_, _, _| (),
             move |cell, (), window, _| {
-                window.paint_quad(fill(skim_bar(cell, align), color).corner_radii(px(3.)));
+                window.paint_quad(fill(skim_bar(cell, align, scale), color).corner_radii(px(3.)));
             },
         )
         .w_full()
-        .h(SKIM_BAR_TOP + SKIM_BAR_HEIGHT)
+        .h((SKIM_BAR_TOP + SKIM_BAR_HEIGHT) * scale.0)
         .into_any_element()
     }
 
@@ -861,7 +925,7 @@ impl ResultTableDelegate {
     #[cfg(test)]
     pub fn display_cell(&self, row: usize, col: usize) -> Option<String> {
         self.shown_at(row, col)
-            .map(|value| value.display_text(self.char_limit(col), &self.zone))
+            .map(|value| value.display_with(self.char_limit(col), &self.zone, self.format))
     }
 }
 
@@ -1018,15 +1082,15 @@ fn is_numeric(kind: ColumnKind) -> bool {
 }
 
 /// 셀 자리 `cell`에서 막대가 놓일 자리. `align`은 그 열의 글자가 붙는 쪽이다.
-fn skim_bar(cell: Bounds<Pixels>, align: TextAlign) -> Bounds<Pixels> {
+fn skim_bar(cell: Bounds<Pixels>, align: TextAlign, scale: TextScale) -> Bounds<Pixels> {
     let width = cell.size.width * 0.6;
     let left = match align {
         TextAlign::Right => cell.right() - width,
         TextAlign::Left | TextAlign::Center => cell.left(),
     };
     Bounds::new(
-        point(left, cell.top() + SKIM_BAR_TOP),
-        size(width, SKIM_BAR_HEIGHT),
+        point(left, cell.top() + SKIM_BAR_TOP * scale.0),
+        size(width, SKIM_BAR_HEIGHT * scale.0),
     )
 }
 
@@ -1078,7 +1142,7 @@ impl TableDelegate for ResultTableDelegate {
         };
         let width = self.widths.get(col).copied();
         Column::new(format!("col-{col}"), info.name.to_string())
-            .width(width.unwrap_or_else(|| px(column_width(info.kind))))
+            .width(width.unwrap_or_else(|| self.first_width(info.kind)))
             .when(is_numeric(info.kind), Column::text_right)
             .sortable()
             .sort(sort)
@@ -1234,7 +1298,7 @@ impl TableDelegate for ResultTableDelegate {
         }
         self.shown_at(row_ix, col_ix).map(|value| {
             value
-                .display_text(self.char_limit(col_ix), &self.zone)
+                .display_with(self.char_limit(col_ix), &self.zone, self.format)
                 .into()
         })
     }
@@ -1912,6 +1976,7 @@ impl ResultPanel {
             }
             cx.notify();
         });
+        let settings_changed = cx.observe_global::<AppSettings>(|_, cx| cx.notify());
         // 마지막 문장의 결과 표가 받는 묶음을 앱 전체의 결과 메모리 셈에 더한다(22-10).
         let budget = ResultBudget::global(cx);
         live.update(cx, |table, _| {
@@ -1957,7 +2022,7 @@ impl ResultPanel {
             stats: SelectionStats::default(),
             total: Total::default(),
             live_subscriptions,
-            _subscriptions: vec![value_panel_changed],
+            _subscriptions: vec![value_panel_changed, settings_changed],
         }
     }
 
@@ -3535,6 +3600,26 @@ impl ResultPanel {
         }
     }
 
+    /// 보이는 표의 글자 크기와 형식을 설정에 맞춘다(#189). 가려진 탭의 표는 보일 때 맞춘다.
+    fn sync_look(&self, cx: &mut Context<Self>) {
+        let (scale, format) = (
+            TextScale::of(fonts::results_size(cx)),
+            AppSettings::display_format(cx),
+        );
+        let now = self.shown_table().read(cx).delegate();
+        if now.scale == scale && now.format == format {
+            return;
+        }
+        self.shown_table().update(cx, |table, cx| {
+            let delegate = table.delegate_mut();
+            delegate.format = format;
+            if delegate.set_scale(scale) {
+                table.refresh(cx);
+            }
+            cx.notify();
+        });
+    }
+
     /// 보이는 탭의 표. 실행 계획이나 메시지를 보이는 중이면 가려진 마지막 문장의 표다.
     pub fn shown_table(&self) -> &Entity<TableState<ResultTableDelegate>> {
         self.shown_closed().map_or(&self.live, |tab| &tab.table)
@@ -4128,11 +4213,13 @@ impl ResultPanel {
     ) -> Div {
         let table = DataTable::new(self.shown_table())
             .stripe(true)
+            .with_size(self.shown_table().read(cx).delegate().scale.table_size())
             .accessibility_label(tr!("쿼리 결과", "Query results"));
         let area = div()
             .flex_1()
             .min_h_0()
-            .when_some(TABLE_FONT, gpui_kit::Styled::font_family);
+            .text_size(fonts::results_size(cx))
+            .when_some(fonts::results_family(cx), gpui_kit::Styled::font_family);
         match value_panel {
             None => area.child(table),
             Some(panel) => area.child(
@@ -4397,6 +4484,7 @@ impl ResultPanel {
 impl Render for ResultPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_stats(cx);
+        self.sync_look(cx);
         let hidden = self.table_hidden(cx);
         let showing_messages = self.showing_messages(cx);
         let (body, filter_row) = if showing_messages {
@@ -4480,7 +4568,7 @@ mod tests {
     use gpui_kit::component::table::{ColumnSort, TableSelection};
     use gpui_kit::{Bounds, TestAppContext, TextAlign, point, px, size};
 
-    use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width, skim_bar};
+    use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, TextScale, chars_for_width, skim_bar};
     use crate::fake_result::{fake_chunk, fake_columns};
     use crate::query_state::{Copied, QueryState};
 
@@ -4496,15 +4584,30 @@ mod tests {
 
     #[test]
     fn chars_for_width_covers_visible_text() {
-        assert_eq!(chars_for_width(px(200.)), 34);
-        assert_eq!(chars_for_width(px(10.)), 8);
-        assert_eq!(chars_for_width(px(5_000.)), CELL_TEXT_MAX_CHARS);
+        let chars = |width| chars_for_width(px(width), TextScale::DEFAULT);
+        assert_eq!(chars(200.), 34);
+        assert_eq!(chars(10.), 8);
+        assert_eq!(chars(5_000.), CELL_TEXT_MAX_CHARS);
+        // 글자가 작아지면 같은 너비에 더 들어간다.
+        assert_eq!(chars_for_width(px(200.), TextScale::of(px(7.))), 67);
+        assert_eq!(chars_for_width(px(200.), TextScale::of(px(28.))), 17);
+    }
+
+    /// 글자가 작아져도 열 머리의 정렬 표시와 여백은 그대로 들어간다. 크기를 되돌리면 너비도 돌아온다.
+    #[test]
+    fn columns_keep_room_for_the_sort_mark() {
+        let half = TextScale::of(px(7.));
+        let narrow = half.column_width(px(100.), TextScale::DEFAULT);
+        assert_eq!(narrow, px(66.));
+        assert_eq!(TextScale::DEFAULT.column_width(narrow, half), px(100.));
+        // 여백보다 좁게 줄여 둔 열은 그대로 둔다.
+        assert_eq!(half.column_width(px(20.), TextScale::DEFAULT), px(20.));
     }
 
     #[test]
     fn skim_bar_sits_where_the_text_does() {
         let cell = Bounds::new(point(px(100.), px(40.)), size(px(200.), px(16.)));
-        let drawn = |align| skim_bar(cell, align).map(|length| length.round());
+        let drawn = |align| skim_bar(cell, align, TextScale::DEFAULT).map(|length| length.round());
         let bar = |left| Bounds::new(point(px(left), px(46.)), size(px(120.), px(10.)));
 
         assert_eq!(drawn(TextAlign::Left), bar(100.));

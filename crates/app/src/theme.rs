@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use dadb_config::ThemeSetting;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, HighlightStyle, Hsla, WindowAppearance};
 use serde::Serialize;
@@ -25,9 +26,18 @@ pub fn parse_probe_theme(text: Option<&str>) -> Option<ThemeMode> {
     }
 }
 
-/// 쓸 테마. 고정한 테마가 있으면 그것, 없으면 창의 모양(OS 설정)을 따른다.
-pub fn theme_mode(fixed: Option<ThemeMode>, appearance: WindowAppearance) -> ThemeMode {
-    fixed.unwrap_or_else(|| appearance.into())
+/// 쓸 테마. 확인용으로 고정한 테마, 설정에서 고른 테마(#189), 창의 모양(OS 설정) 순서로 본다.
+pub fn theme_mode(
+    fixed: Option<ThemeMode>,
+    setting: ThemeSetting,
+    appearance: WindowAppearance,
+) -> ThemeMode {
+    let chosen = match setting {
+        ThemeSetting::System => None,
+        ThemeSetting::Light => Some(ThemeMode::Light),
+        ThemeSetting::Dark => Some(ThemeMode::Dark),
+    };
+    fixed.or(chosen).unwrap_or_else(|| appearance.into())
 }
 
 /// 두 색의 대비(WCAG 2, 1~21). 알파는 보지 않는다.
@@ -218,6 +228,7 @@ fn recolored<S: Copy + Serialize + DeserializeOwned>(style: S, color: Hsla) -> S
 
 #[cfg(test)]
 mod tests {
+    use dadb_config::ThemeSetting;
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::{Hsla, TestAppContext, WindowAppearance, black, hsla, rgb, white};
 
@@ -371,11 +382,19 @@ mod tests {
     #[test]
     fn fixed_theme_wins_over_appearance() {
         assert_eq!(
-            theme_mode(Some(ThemeMode::Light), WindowAppearance::Dark),
+            theme_mode(
+                Some(ThemeMode::Light),
+                ThemeSetting::Dark,
+                WindowAppearance::Dark
+            ),
             ThemeMode::Light
         );
         assert_eq!(
-            theme_mode(Some(ThemeMode::Dark), WindowAppearance::Light),
+            theme_mode(
+                Some(ThemeMode::Dark),
+                ThemeSetting::System,
+                WindowAppearance::Light
+            ),
             ThemeMode::Dark
         );
     }
@@ -388,7 +407,17 @@ mod tests {
             (WindowAppearance::Light, ThemeMode::Light),
             (WindowAppearance::VibrantLight, ThemeMode::Light),
         ] {
-            assert_eq!(theme_mode(None, appearance), mode, "{appearance:?}");
+            assert_eq!(
+                theme_mode(None, ThemeSetting::System, appearance),
+                mode,
+                "{appearance:?}"
+            );
+            for (setting, chosen) in [
+                (ThemeSetting::Light, ThemeMode::Light),
+                (ThemeSetting::Dark, ThemeMode::Dark),
+            ] {
+                assert_eq!(theme_mode(None, setting, appearance), chosen);
+            }
         }
     }
 }
