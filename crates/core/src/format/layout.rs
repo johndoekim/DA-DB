@@ -254,8 +254,8 @@ impl Layout<'_> {
     /// `range`에서 같은 깊이의 낱말들.
     fn elements(&self, range: Range<usize>) -> impl Iterator<Item = usize> {
         let inside = move |index: &usize| *index < range.end;
-        std::iter::successors(Some(range.start).filter(&inside), move |index| {
-            Some(self.next(*index)).filter(&inside)
+        std::iter::successors(Some(range.start).filter(inside), move |index| {
+            Some(self.next(*index)).filter(inside)
         })
     }
 

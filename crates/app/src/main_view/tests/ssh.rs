@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 use dadb_config::{
     ConnectionId, ConnectionProfile, ConnectionTag, KNOWN_HOSTS_FILE, NetworkProfile,
-    PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, TypedPassword,
-    TypedSecrets, secret_changes,
+    PasswordStorage, ProfileTarget, SecretKind, SshAuthProfile, SshProfile, SshServerProfile,
+    TypedPassword, TypedSecrets, secret_changes,
 };
 use dadb_core::{
     AccessMode, LoginMethod, SshAuth, SshFailure, TlsMode, TransactionStatus, Transport,
@@ -80,13 +80,13 @@ fn save_ssh_profile(
             password,
             tls: TlsMode::Prefer,
             client_cert: None,
-            ssh: Some(SshProfile {
+            ssh: Some(Box::new(SshProfile::direct(SshServerProfile {
                 host: "bastion.example.com".into(),
                 port: 2222,
                 user: "dev".into(),
                 auth,
                 secret,
-            }),
+            }))),
         }),
         access: AccessMode::ReadWrite,
         tag: ConnectionTag::Untagged,
@@ -98,6 +98,7 @@ fn save_ssh_profile(
         ssh_password: SSH_SECRET,
         ssh_passphrase: SSH_SECRET,
         client_key_passphrase: "",
+        jumps: &[],
     };
     let secrets = secret_changes(None, &profile, &typed);
     store.update(cx, |store, cx| store.upsert(profile, secrets, cx));
@@ -159,11 +160,11 @@ fn ssh_connection_reads_both_secrets_from_keychain(cx: &mut TestAppContext) {
         let configs = setup.opener().configs.lock().unwrap();
         assert_eq!(configs.len(), 1);
         assert_eq!(
-            (configs[0].host.as_str(), configs[0].port),
+            (configs[0].server.host.as_str(), configs[0].server.port),
             ("bastion.example.com", 2222)
         );
         assert!(
-            matches!(&configs[0].auth, SshAuth::Password(secret) if secret.expose() == SSH_SECRET)
+            matches!(&configs[0].server.auth, SshAuth::Password(secret) if secret.expose() == SSH_SECRET)
         );
     }
     assert_eq!(
@@ -229,7 +230,7 @@ fn missing_secrets_are_asked_together(cx: &mut TestAppContext) {
 
     let configs = setup.opener().configs.lock().unwrap();
     assert!(matches!(
-        &configs[0].auth,
+        &configs[0].server.auth,
         SshAuth::KeyFile { path, passphrase }
             if *path == setup.fx.home().join(".ssh/id_ed25519") && passphrase.expose() == "typed-key"
     ));
@@ -256,7 +257,7 @@ fn only_ssh_secret_is_asked(cx: &mut TestAppContext) {
     wait_connected(cx, &setup.view);
     let configs = setup.opener().configs.lock().unwrap();
     assert!(
-        matches!(&configs[0].auth, SshAuth::Password(secret) if secret.expose() == "typed-ssh")
+        matches!(&configs[0].server.auth, SshAuth::Password(secret) if secret.expose() == "typed-ssh")
     );
 }
 
@@ -293,7 +294,9 @@ fn unknown_host_key_asks_then_reconnects(cx: &mut TestAppContext) {
     // 비밀값을 다시 묻지 않고 같은 값으로 연결한다.
     let configs = setup.opener().configs.lock().unwrap();
     assert_eq!(configs.len(), 2);
-    assert!(matches!(&configs[1].auth, SshAuth::Password(secret) if secret.expose() == SSH_SECRET));
+    assert!(
+        matches!(&configs[1].server.auth, SshAuth::Password(secret) if secret.expose() == SSH_SECRET)
+    );
 }
 
 /// 연결하는 사이 다른 대화상자가 떴으면 그 위에 호스트 키 창을 띄우지 않고 연결을 실패로 둔다(29-5).

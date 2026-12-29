@@ -6,8 +6,8 @@ use std::error::Error;
 use std::{fmt, io};
 
 use dadb_core::{
-    AuthFailure, BoxError, ClientCertRefusal, ClientKeyProblem, ConnectError, KeyFileProblem,
-    QueryError, ServerError, SshFailure, TlsFailure,
+    AgentProblem, AuthFailure, BoxError, ClientCertRefusal, ClientKeyProblem, ConnectError,
+    KeyFileProblem, QueryError, ServerError, SshFailure, TlsFailure,
 };
 
 use crate::csv_file::FileError;
@@ -157,6 +157,15 @@ impl ErrorKind {
                 KeyFileProblem::PassphraseNeeded => "ssh-key-passphrase-needed",
                 KeyFileProblem::WrongPassphrase => "ssh-key-passphrase-wrong",
             },
+            SshFailure::Agent(problem) => match problem {
+                AgentProblem::NotRunning => "ssh-agent-not-running",
+                AgentProblem::NoKeys => "ssh-agent-no-keys",
+                AgentProblem::TooManyKeys { .. } => "ssh-agent-too-many-keys",
+                AgentProblem::NoAnswer => "ssh-agent-no-answer",
+                AgentProblem::Failed(_) => "ssh-agent",
+            },
+            // 서버의 주소는 적지 않으므로 어느 서버에서 났는지는 구분하지 않는다.
+            SshFailure::AtJump { failure, .. } => return Self::of_ssh(failure),
             SshFailure::ForwardingRefused => "ssh-forwarding-refused",
             SshFailure::TargetUnreachable { .. } => "ssh-target-unreachable",
             SshFailure::Lost(_) => "ssh-lost",
@@ -248,8 +257,8 @@ mod tests {
     use std::io;
 
     use dadb_core::{
-        AuthFailure, ClientKeyProblem, ConnectError, HostKey, KeyFileProblem, QueryError,
-        ServerClosed, ServerError, SshFailure, TlsFailure, TlsMode,
+        AgentProblem, AuthFailure, ClientKeyProblem, ConnectError, HostKey, KeyFileProblem,
+        QueryError, ServerClosed, ServerError, SshFailure, TlsFailure, TlsMode,
     };
 
     use super::ErrorKind;
@@ -365,6 +374,18 @@ mod tests {
                     port: 5432,
                 }),
                 "error=ssh-target-unreachable",
+            ),
+            (
+                ConnectError::Ssh(SshFailure::Agent(AgentProblem::Failed(SECRET.into()))),
+                "error=ssh-agent",
+            ),
+            (
+                ConnectError::Ssh(SshFailure::AtJump {
+                    host: SECRET.into(),
+                    port: 22,
+                    failure: Box::new(SshFailure::Unreachable(Box::new(refused()))),
+                }),
+                "error=ssh-unreachable io=ConnectionRefused",
             ),
             (
                 ConnectError::Ssh(SshFailure::Lost(SECRET.into())),

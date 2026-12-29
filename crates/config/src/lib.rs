@@ -59,7 +59,7 @@ pub use path::{
 };
 pub use profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, FieldError, FieldSection, NetworkProfile,
-    PasswordStorage, ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind,
+    PasswordStorage, ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedJump,
     TypedPassword, TypedSecrets, build_profile, connection_label, secret_change, secret_changes,
 };
 pub use recent::{
@@ -70,7 +70,10 @@ pub use settings::{
     CompletionSettings, ExportSettings, LanguageSetting, LoadedSettings, SETTINGS_FILE,
     SETTINGS_VERSION, Settings, SettingsProblem, UpdateSettings, read_settings, write_settings,
 };
-pub use ssh::{SSH_DEFAULT_PORT, SshAuthKind, SshAuthProfile, SshInput, SshProfile};
+pub use ssh::{
+    JumpProfile, JumpServers, JumpSlot, MAX_JUMPS, SSH_DEFAULT_PORT, Shift, SshAuthKind,
+    SshAuthProfile, SshInput, SshProfile, SshServerInput, SshServerProfile, check_ssh_server,
+};
 pub use tasks::{
     BackupTask, ExportTask, FileNaming, ImportTask, LoadedTasks, OutputFile, SavedField,
     SavedOption, SavedTask, ScriptTask, TASKS_FILE, TASKS_VERSION, TaskChange, TaskId, TaskJob,

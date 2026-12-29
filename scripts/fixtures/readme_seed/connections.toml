@@ -3,7 +3,7 @@
 # README의 그림은 path를 C:\Users\Public\shop.db로 바꾼 사본으로 찍었다. 그대로 찍으면 저장소의 경로가 화면에 보인다.
 # {{CONFIG_DIR}}은 capture_app.ps1이 앱의 임시 설정 폴더(백슬래시가 든 경로)로 바꾸므로 작은따옴표 문자열 안에만 쓴다.
 # shop.db는 shop.sql로 만든다: python -c "import sqlite3; sqlite3.connect('shop.db').executescript(open('shop.sql', encoding='utf-8').read())"
-version = 9
+version = 10
 
 [[folders]]
 id = "3000"

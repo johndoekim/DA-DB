@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dadb_core::{
     BackupFormat, BackupOption, BackupScope, LoginMethod, NetworkTarget, Password, Route, SshAuth,
-    SshConfig, SshFailure, TlsMode, ToolJob, ToolTask, Transport, Tunnel, TunnelStream,
+    SshConfig, SshFailure, SshServer, TlsMode, ToolJob, ToolTask, Transport, Tunnel, TunnelStream,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -245,10 +245,13 @@ async fn missing_files_and_tools_are_told_apart() {
 
 fn ssh() -> SshConfig {
     SshConfig {
-        host: "bastion.example.com".into(),
-        port: 22,
-        user: "jump".into(),
-        auth: SshAuth::Password(Password::new("ssh-pw")),
+        jumps: Vec::new(),
+        server: SshServer {
+            host: "bastion.example.com".into(),
+            port: 22,
+            user: "jump".into(),
+            auth: SshAuth::Password(Password::new("ssh-pw")),
+        },
     }
 }
 

@@ -7,8 +7,10 @@
 
 mod client_cert;
 mod connection_test;
+mod jumps;
 mod login;
 mod ssh;
+mod ssh_server;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -16,8 +18,8 @@ use std::sync::Arc;
 
 use dadb_config::{
     ClientCertInput, ConnectionId, ConnectionProfile, ConnectionTag, FieldError, FieldSection,
-    NetworkProfile, PasswordStorage, ProfileInput, ProfileTarget, SecretChanges, SecretKind,
-    Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile, secret_changes,
+    JumpSlot, NetworkProfile, PasswordStorage, ProfileInput, ProfileTarget, SecretChanges,
+    SecretKind, Secrets, TlsKind, TypedPassword, TypedSecrets, build_profile, secret_changes,
 };
 use dadb_core::{
     AccessMode, ClientCertSupport, CommitMode, CreateFileError, Driver, HostForm, LoginMethod,
@@ -35,7 +37,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Pixels, Render, SharedString, Styled as _, Subscription,
     Task, TestSupportExt as _, Window, div, px,
 };
@@ -64,8 +66,12 @@ fn form_label_width() -> Pixels {
 }
 
 /// 비밀값 묻기의 이름표 칸의 폭. 가장 긴 이름표("인증서 키 암호", "Client key passphrase")가 들어간다.
-fn prompt_label_width() -> Pixels {
-    width_by_language(108., 148.)
+fn prompt_label_width(with_jumps: bool) -> Pixels {
+    if with_jumps {
+        width_by_language(128., 160.)
+    } else {
+        width_by_language(108., 148.)
+    }
 }
 
 /// 이름표 칸과 간격만큼 들여 쓴 자리(입력란의 왼쪽 끝).
@@ -598,8 +604,8 @@ impl ConnectionForm {
 
     #[cfg(test)]
     fn field_state(&self, field: FormField, cx: &App) -> Entity<InputState> {
-        if let Some(state) = self.ssh.read(cx).field_state(field) {
-            return state.clone();
+        if let Some(state) = self.ssh.read(cx).field_state(field, cx) {
+            return state;
         }
         if let Some(state) = self.client_cert.read(cx).field_state(field) {
             return state.clone();
@@ -655,11 +661,13 @@ impl ConnectionForm {
     fn secret_changes(&self, profile: &ConnectionProfile, cx: &App) -> SecretChanges {
         let password = self.typed_password(cx);
         let ssh = self.ssh.read(cx);
+        let jumps = ssh.typed_jumps();
         let typed = TypedSecrets {
             password: self.typed_password_change(&password),
             ssh_password: &ssh.typed_password(cx),
             ssh_passphrase: &ssh.typed_passphrase(cx),
             client_key_passphrase: &self.client_cert.read(cx).typed_passphrase(cx),
+            jumps: &jumps,
         };
         secret_changes(self.original.as_ref(), profile, &typed)
     }
@@ -1035,7 +1043,7 @@ fn field(
 }
 
 /// 입력란 아래에 입력란 너비로 줄을 바꿔 보이는 안내.
-fn help(id: &'static str, text: &'static str, color: Hsla) -> impl IntoElement {
+fn help(id: &'static str, text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
     div()
         .pl(indent())
         .child(Label::new(text).id(id).text_xs().text_color(color))
@@ -1045,7 +1053,7 @@ fn help(id: &'static str, text: &'static str, color: Hsla) -> impl IntoElement {
 fn wide_field(
     label_width: Pixels,
     label: &'static str,
-    id: &'static str,
+    id: impl Into<ElementId>,
     state: &Entity<InputState>,
     disabled: bool,
 ) -> impl IntoElement {
@@ -1569,8 +1577,21 @@ pub type OnSecrets = Rc<dyn Fn(Secrets, &mut Window, &mut App)>;
 /// 묻는 비밀값 하나.
 pub struct MissingSecret {
     pub kind: SecretKind,
+    /// 점프 서버의 것이면 그 서버의 주소.
+    place: Option<SharedString>,
     /// 묻는 이유(키체인 읽기 실패). 비밀값을 담지 않는다.
-    pub reason: Option<String>,
+    reason: Option<String>,
+}
+
+impl MissingSecret {
+    /// `profile`이 쓰는 `kind`를 묻는다.
+    pub fn new(kind: SecretKind, profile: &ConnectionProfile, reason: Option<String>) -> Self {
+        Self {
+            kind,
+            place: profile.secret_place(kind).map(SharedString::from),
+            reason,
+        }
+    }
 }
 
 /// 연결할 때 비밀값(DB 비밀번호, SSH 비밀번호나 키 암호, 인증서의 키 암호)을 묻는 폼. 필요한 칸만 보인다. 여기서 친 값은 저장하지
@@ -1646,22 +1667,48 @@ fn secret_field_label(kind: SecretKind) -> &'static str {
         SecretKind::SshPassword => tr!("SSH 비밀번호", "SSH password"),
         SecretKind::SshPassphrase => tr!("SSH 키 암호", "SSH key passphrase"),
         SecretKind::ClientKeyPassphrase => tr!("인증서 키 암호", "Client key passphrase"),
+        SecretKind::JumpPassword(_) => tr!("점프 서버 비밀번호", "Jump server password"),
+        SecretKind::JumpPassphrase(_) => tr!("점프 서버 키 암호", "Jump key passphrase"),
     }
 }
 
 /// 묻는 칸의 요소 id.
-fn secret_field_id(kind: SecretKind) -> &'static str {
+fn secret_field_id(kind: SecretKind) -> ElementId {
     match kind {
-        SecretKind::Password => "conn-prompt-password",
-        SecretKind::SshPassword => "conn-prompt-ssh-password",
-        SecretKind::SshPassphrase => "conn-prompt-ssh-passphrase",
-        SecretKind::ClientKeyPassphrase => "conn-prompt-cert-passphrase",
+        SecretKind::Password => "conn-prompt-password".into(),
+        SecretKind::SshPassword => "conn-prompt-ssh-password".into(),
+        SecretKind::SshPassphrase => "conn-prompt-ssh-passphrase".into(),
+        SecretKind::ClientKeyPassphrase => "conn-prompt-cert-passphrase".into(),
+        SecretKind::JumpPassword(slot) => jump_id("conn-prompt-jump-password", slot),
+        SecretKind::JumpPassphrase(slot) => jump_id("conn-prompt-jump-passphrase", slot),
     }
+}
+
+/// 점프 서버마다 하나씩 있는 요소의 id.
+fn jump_id(name: &'static str, slot: JumpSlot) -> ElementId {
+    (name, usize::from(slot.number())).into()
+}
+
+/// 비밀값 칸 아래에 어느 점프 서버의 것인지 보이는 글.
+fn secret_place(
+    label_width: Pixels,
+    slot: JumpSlot,
+    place: SharedString,
+    color: Hsla,
+) -> impl IntoElement {
+    div().pl(label_width + px(8.)).child(
+        Label::new(place)
+            .id(jump_id("conn-secret-place", slot))
+            .text_xs()
+            .text_color(color),
+    )
 }
 
 impl Render for SecretPrompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
+        let (danger, muted) = (cx.theme().danger, cx.theme().muted_foreground);
+        let with_jumps = (self.fields.iter()).any(|(missing, _)| missing.place.is_some());
+        let label_width = prompt_label_width(with_jumps);
         let reasons: Vec<&str> = self
             .fields
             .iter()
@@ -1675,13 +1722,19 @@ impl Render for SecretPrompt {
                     .map(|note| Label::new(note).id("conn-prompt-note")),
             )
             .children(self.fields.iter().map(|(missing, state)| {
-                wide_field(
-                    prompt_label_width(),
-                    secret_field_label(missing.kind),
-                    secret_field_id(missing.kind),
-                    state,
-                    false,
-                )
+                let place = missing.kind.jump().zip(missing.place.clone());
+                v_flex()
+                    .gap_1()
+                    .child(wide_field(
+                        label_width,
+                        secret_field_label(missing.kind),
+                        secret_field_id(missing.kind),
+                        state,
+                        false,
+                    ))
+                    .children(
+                        place.map(|(slot, place)| secret_place(label_width, slot, place, muted)),
+                    )
             }))
             .when_some(reason, |prompt, reason| {
                 prompt.child(

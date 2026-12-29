@@ -87,7 +87,7 @@ pub fn row_target_text(matched: DriverMatch<'_>, profile: &ConnectionProfile) ->
 mod tests {
     use dadb_config::{
         ConnectionId, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
-        SshAuthProfile, SshProfile,
+        SshAuthProfile, SshProfile, SshServerProfile,
     };
     use dadb_core::{HostForm, LoginMethod, NetworkDefaults, TlsMode};
 
@@ -186,13 +186,13 @@ mod tests {
         );
         let mut tunneled = network_profile("net", AccessMode::ReadOnly);
         if let ProfileTarget::Network(network) = &mut tunneled.target {
-            network.ssh = Some(SshProfile {
+            network.ssh = Some(Box::new(SshProfile::direct(SshServerProfile {
                 host: "bastion".into(),
                 port: 22,
                 user: "dev".into(),
                 auth: SshAuthProfile::Password,
                 secret: PasswordStorage::Ask,
-            });
+            })));
         }
         assert_eq!(
             text(&tunneled),

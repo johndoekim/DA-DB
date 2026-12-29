@@ -584,11 +584,15 @@ fn ssh_password_and_key_are_mapped() {
 
     let pw = profile(&plan, "pw").ssh().unwrap();
     assert_eq!(
-        (pw.host.as_str(), pw.port, pw.user.as_str()),
+        (
+            pw.server.host.as_str(),
+            pw.server.port,
+            pw.server.user.as_str()
+        ),
         ("bastion", 2222, "jump")
     );
-    assert_eq!(pw.auth, SshAuthProfile::Password);
-    assert_eq!(pw.secret, PasswordStorage::Keychain);
+    assert_eq!(pw.server.auth, SshAuthProfile::Password);
+    assert_eq!(pw.server.secret, PasswordStorage::Keychain);
     let secrets = &item(&plan, "pw").secrets;
     assert_eq!(
         secrets.get(SecretKind::SshPassword).map(Password::expose),
@@ -602,7 +606,7 @@ fn ssh_password_and_key_are_mapped() {
 
     let key = profile(&plan, "key").ssh().unwrap();
     assert_eq!(
-        key.auth,
+        key.server.auth,
         SshAuthProfile::KeyFile {
             path: PathBuf::from("~/.ssh/id_ed25519")
         }
@@ -621,7 +625,7 @@ fn ssh_password_and_key_are_mapped() {
         Some("")
     );
     assert_eq!(
-        bare.profile.as_ref().unwrap().ssh().unwrap().secret,
+        bare.profile.as_ref().unwrap().ssh().unwrap().server.secret,
         PasswordStorage::Keychain
     );
     assert!(
@@ -635,7 +639,6 @@ fn ssh_password_and_key_are_mapped() {
 fn unsupported_tunnels_are_blocked() {
     let plan = plan(
         &source(&[
-            ("agent", &pg("agent", &ssh(r#", "authType": "AGENT""#))),
             (
                 "inline",
                 &pg(
@@ -667,12 +670,11 @@ fn unsupported_tunnels_are_blocked() {
         None,
     );
 
-    assert_eq!(
-        blocked(&plan, "agent"),
-        "SSH 에이전트 인증은 옮기지 못합니다"
-    );
     assert!(blocked(&plan, "inline").contains("DBeaver 안에 저장"));
-    assert_eq!(blocked(&plan, "jump"), "SSH 점프 서버는 옮기지 못합니다");
+    assert_eq!(
+        blocked(&plan, "jump"),
+        "SSH 점프 서버 1의 설정이 없어 옮기지 못합니다"
+    );
     assert!(blocked(&plan, "remote").contains("원격 주소"));
     assert_eq!(
         blocked(&plan, "proxy"),
@@ -683,50 +685,140 @@ fn unsupported_tunnels_are_blocked() {
     assert_eq!(blocked(&plan, "none"), "SSH 사용자를 입력하세요");
 }
 
-/// 점프 서버 수가 없으면 DBeaver 앱은 켜진 점프 서버를 그대로 읽는다(`SSHUtils`). 수가 없어도 켜진 점프 서버가
-/// 있으면 막는다.
+/// 에이전트에는 비밀값이 없다. 저장된 것이 남아 있어도 옮기지 않는다.
 #[test]
-fn jump_servers_without_count_are_blocked() {
+fn ssh_agent_is_mapped() {
+    let plan = plan(
+        &source(&[(
+            "a",
+            &pg("agent", &ssh(r#", "authType": "AGENT", "user": "dev""#)),
+        )]),
+        Some(r#"{"a": {"network/ssh_tunnel": {"password": "old"}}}"#),
+    );
+
+    let ssh = profile(&plan, "agent").ssh().unwrap();
+    assert_eq!(ssh.server.auth, SshAuthProfile::Agent);
+    assert_eq!(ssh.server.user, "dev");
+    let secrets = &item(&plan, "agent").secrets;
+    assert!(secrets.get(SecretKind::SshPassword).is_none());
+    assert!(secrets.get(SecretKind::SshPassphrase).is_none());
+}
+
+/// 점프 서버를 순서대로 옮긴다. 비밀값은 서버마다 제 번호에 넣는다. 수보다 뒤에 남은 옛 점프 서버는 DBeaver 앱처럼 읽지
+/// 않는다.
+#[test]
+fn jump_servers_are_mapped() {
+    let plan = plan(
+        &source(&[(
+            "a",
+            &pg(
+                "jumps",
+                &ssh(r#", "user": "u", "jumpServer.count": 3.0,
+                    "jumpServer0.enabled": true, "jumpServer0.host": "gate", "jumpServer0.port": 2200.0,
+                    "jumpServer0.name": "g", "jumpServer0.authType": "PASSWORD",
+                    "jumpServer1.enabled": "true", "jumpServer1.host": "middle",
+                    "jumpServer1.name": "m", "jumpServer1.authType": "PUBLIC_KEY",
+                    "jumpServer1.keyPath": "~/.ssh/middle",
+                    "jumpServer2.enabled": true, "jumpServer2.host": "last",
+                    "jumpServer2.name": "l", "jumpServer2.authType": "AGENT",
+                    "jumpServer3.enabled": true, "jumpServer3.host": "stale""#),
+            ),
+        )]),
+        Some(
+            r#"{"a": {"network/ssh_tunnel": {"password": "ssh-pw", "jumpServer0.password": "gate-pw",
+                "jumpServer1.password": "phrase"}}}"#,
+        ),
+    );
+
+    let ssh = profile(&plan, "jumps").ssh().unwrap();
+    let jumps: Vec<_> = (ssh.jumps.iter())
+        .map(|jump| (jump.server.address(), jump.server.user.as_str()))
+        .collect();
+    assert_eq!(
+        jumps,
+        [
+            ("gate:2200".to_owned(), "g"),
+            ("middle:22".to_owned(), "m"),
+            ("last:22".to_owned(), "l")
+        ]
+    );
+    let secrets = &item(&plan, "jumps").secrets;
+    let stored: Vec<_> = SecretKind::ALL
+        .into_iter()
+        .filter_map(|kind| Some((kind, secrets.get(kind)?.expose())))
+        .collect();
+    let slots: Vec<_> = ssh.jumps.iter().map(|jump| jump.slot).collect();
+    assert_eq!(
+        stored,
+        [
+            (SecretKind::SshPassword, "ssh-pw"),
+            (SecretKind::JumpPassword(slots[0]), "gate-pw"),
+            (SecretKind::JumpPassphrase(slots[1]), "phrase"),
+        ]
+    );
+}
+
+/// 점프 서버의 수가 없으면 DBeaver 앱은 켜진 동안 읽는다(`SSHUtils`). 저장된 비밀번호가 없는 점프 서버는 연결할 때 묻는다.
+#[test]
+fn jump_servers_without_count_follow_the_enabled_ones() {
+    let one = r#", "user": "u", "jumpServer0.enabled": true, "jumpServer0.host": "gate",
+        "jumpServer0.name": "g", "jumpServer2.enabled": true"#;
+    let off = r#", "user": "u", "jumpServer0.enabled": false, "jumpServer0.host": "gate""#;
+    let plan = plan(
+        &source(&[("a", &pg("one", &ssh(one))), ("b", &pg("off", &ssh(off)))]),
+        None,
+    );
+
+    let ssh = profile(&plan, "one").ssh().unwrap();
+    assert_eq!(ssh.jumps.len(), 1);
+    let gate = ssh.jumps.iter().next().unwrap();
+    assert_eq!(gate.server.secret, PasswordStorage::Ask);
+    assert!(
+        (item(&plan, "one").notes).contains(&NO_JUMP_PASSWORD_NOTE.get().to_owned()),
+        "{:?}",
+        item(&plan, "one").notes
+    );
+    assert!(profile(&plan, "off").ssh().unwrap().jumps.is_empty());
+}
+
+/// 점프 서버 하나라도 옮기지 못하면 연결을 옮기지 않고, 어느 서버인지 알린다.
+#[test]
+fn unusable_jump_servers_are_blocked() {
+    let jump = |rest: &str| {
+        ssh(&format!(
+            r#", "user": "u", "jumpServer.count": 1.0, "jumpServer0.enabled": true {rest}"#
+        ))
+    };
+    let named = r#", "jumpServer0.host": "gate", "jumpServer0.name": "g""#;
     let plan = plan(
         &source(&[
-            (
-                "a",
-                &pg(
-                    "jump-flag",
-                    &ssh(
-                        r#", "user": "u", "jumpServer0.enabled": true, "jumpServer0.host": "gate""#,
-                    ),
-                ),
-            ),
+            ("a", &pg("no-host", &jump(r#", "jumpServer0.name": "g""#))),
             (
                 "b",
                 &pg(
-                    "jump-text",
-                    &ssh(r#", "user": "u", "jumpServer1.enabled": "true""#),
+                    "inside",
+                    &jump(&format!(r#"{named}, "jumpServer0.authType": "PUBLIC_KEY""#)),
                 ),
             ),
             (
                 "c",
-                &pg(
-                    "jump-off",
-                    &ssh(
-                        r#", "user": "u", "jumpServer0.enabled": false, "jumpServer0.host": "gate""#,
-                    ),
-                ),
+                &pg("many", &ssh(r#", "user": "u", "jumpServer.count": 6.0"#)),
             ),
         ]),
-        None,
+        Some(r#"{"b": {"network/ssh_tunnel": {"jumpServer0.keyValue": "-----BEGIN"}}}"#),
     );
 
     assert_eq!(
-        blocked(&plan, "jump-flag"),
-        "SSH 점프 서버는 옮기지 못합니다"
+        blocked(&plan, "no-host"),
+        "SSH 점프 서버 1: SSH 호스트를 입력하세요"
     );
+    let inside = blocked(&plan, "inside");
+    assert!(inside.starts_with("SSH 점프 서버 1: "), "{inside}");
+    assert!(inside.contains("DBeaver 안에 저장"), "{inside}");
     assert_eq!(
-        blocked(&plan, "jump-text"),
-        "SSH 점프 서버는 옮기지 못합니다"
+        blocked(&plan, "many"),
+        "SSH 점프 서버가 5개를 넘어 옮기지 못합니다"
     );
-    assert_eq!(profile(&plan, "jump-off").ssh().unwrap().host, "bastion");
 }
 
 /// TLS 처리기의 검증 설정을 옮긴다. 검증하던 연결은 CA 파일 없이 `인증서 검증(전체)`(OS 인증서 저장소)로 둔다.

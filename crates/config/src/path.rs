@@ -88,6 +88,8 @@ pub enum PathField {
     ClientKey,
     /// SSH 개인 키 파일.
     KeyFile,
+    /// 점프 서버의 개인 키 파일(#183).
+    JumpKeyFile,
     /// 파일 DB.
     DbFile,
 }
@@ -101,6 +103,7 @@ impl PathField {
             Self::ClientCert => tr!("클라이언트 인증서", "client certificate"),
             Self::ClientKey => tr!("클라이언트 인증서 키", "client certificate key"),
             Self::KeyFile => tr!("SSH 키 파일", "SSH key file"),
+            Self::JumpKeyFile => tr!("점프 서버 키 파일", "jump server key file"),
             Self::DbFile => tr!("DB 파일", "Database file"),
         }
     }

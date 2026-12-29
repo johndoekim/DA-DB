@@ -2,7 +2,8 @@
 //!
 //! DBeaver 앱은 이 파일을 `AES/CBC/PKCS5Padding`으로 암호화한다. 키는 모든 설치가 같은 고정값이고(`BaseProjectImpl`의
 //! `LOCAL_KEY_CACHE`), 파일 앞 16바이트가 IV다(`DefaultValueEncryptor`). 풀면 연결 id마다 `#connection`(DB 사용자와
-//! 비밀번호)과 `network/ssh_tunnel`(SSH 사용자와 비밀번호·키 암호)이 있는 JSON이다.
+//! 비밀번호)과 `network/ssh_tunnel`(SSH 사용자와 비밀번호·키 암호)이 있는 JSON이다. 점프 서버의 비밀번호
+//! (`jumpServer0.password`)와 DBeaver 안에 둔 키(`keyValue`)도 같은 칸에 나란히 있다.
 //!
 //! 비밀번호를 지키려고: 푼 바이트는 [`Zeroizing`] 버퍼에 두고, 비밀번호는 [`Password`]로 옮긴 뒤 읽은 JSON 값의
 //! 글을 0으로 덮고, 오류 글은 고정 문구다(`serde_json`의 오류 글은 값을 담을 수 있다).
@@ -15,6 +16,8 @@ use cbc::cipher::{BlockModeDecrypt as _, KeyIvInit as _};
 use dadb_core::{Password, tr};
 use serde_json::Value;
 use zeroize::Zeroizing;
+
+use crate::ssh::MAX_JUMPS;
 
 /// DBeaver 앱의 고정 키(`babb4a9f774ab853c96c2d653dfe544a`).
 const KEY: [u8; 16] = [
@@ -35,6 +38,19 @@ pub(super) struct StoredSecrets {
     pub ssh_user: Option<String>,
     /// SSH 비밀번호나 키 암호.
     pub ssh_password: Option<Password>,
+    /// 키를 파일이 아니라 DBeaver 안에 두었는지. 키는 읽지 않는다.
+    pub ssh_key_inside: bool,
+    /// 점프 서버의 것. 순서는 `DBeaver`와 같다.
+    pub jumps: [StoredJump; MAX_JUMPS],
+}
+
+/// 점프 서버 하나의 저장된 비밀값.
+#[derive(Default)]
+pub(super) struct StoredJump {
+    /// 비밀번호나 키 암호.
+    pub password: Option<Password>,
+    /// 키를 파일이 아니라 DBeaver 안에 두었는지.
+    pub key_inside: bool,
 }
 
 /// 풀지 못한 까닭. 글은 고정 문구라 비밀번호를 담지 않는다.
@@ -99,11 +115,20 @@ fn stored_secrets(entry: &Value) -> StoredSecrets {
             .and_then(|node| node.get(field))
             .and_then(Value::as_str)
     };
+    let has = |key: Option<&str>| key.is_some_and(|key| !key.is_empty());
     StoredSecrets {
         user: text(CONNECTION_NODE, "user").map(str::to_owned),
         password: text(CONNECTION_NODE, "password").map(Password::new),
         ssh_user: text(SSH_NODE, "user").map(str::to_owned),
         ssh_password: text(SSH_NODE, "password").map(Password::new),
+        ssh_key_inside: has(text(SSH_NODE, "keyValue")),
+        jumps: std::array::from_fn(|index| {
+            let field = |name: &str| text(SSH_NODE, &format!("jumpServer{index}.{name}"));
+            StoredJump {
+                password: field("password").map(Password::new),
+                key_inside: has(field("keyValue")),
+            }
+        }),
     }
 }
 

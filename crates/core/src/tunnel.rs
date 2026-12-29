@@ -9,9 +9,18 @@ use crate::connection::Password;
 use crate::error::BoxError;
 use crate::{tr, tr_format};
 
-/// SSH 서버의 주소와 계정.
+/// 터널이 지나는 SSH 서버들. DB에는 마지막 서버([`SshConfig::server`])가 닿는다.
 #[derive(Debug, Clone)]
 pub struct SshConfig {
+    /// `server`에 닿기 전에 차례로 거칠 점프 서버(#183). 없으면 바로 간다.
+    pub jumps: Vec<SshServer>,
+    /// DB로 포트를 이어 주는 서버.
+    pub server: SshServer,
+}
+
+/// SSH 서버 하나의 주소와 계정.
+#[derive(Debug, Clone)]
+pub struct SshServer {
     /// 호스트 이름이나 IP 주소.
     pub host: String,
     /// 포트.
@@ -34,6 +43,8 @@ pub enum SshAuth {
         /// 키 암호. 빈 값이면 암호 없는 키다.
         passphrase: Password,
     },
+    /// 이 PC의 SSH 에이전트에 등록된 키(#183).
+    Agent,
 }
 
 /// SSH 서버가 내민 호스트 키. 모두 공개 정보다.
@@ -108,6 +119,25 @@ pub enum SshFailure {
         /// 까닭.
         problem: KeyFileProblem,
     },
+    /// SSH 에이전트의 키로 로그인하지 못했다. 서버가 키를 모두 거절한 것은 [`SshFailure::AuthRejected`]다.
+    #[error("{}", tr!(
+        "SSH 에이전트를 쓸 수 없습니다",
+        "The SSH agent cannot be used"
+    ))]
+    Agent(AgentProblem),
+    /// 점프 서버에서 난 실패다. 호스트 키의 실패는 서버의 주소를 이미 담아 감싸지 않는다.
+    #[error("{}", tr_format!(
+        "점프 서버 {host}:{port}: {failure}",
+        "Jump server {host}:{port}: {failure}"
+    ))]
+    AtJump {
+        /// 점프 서버의 호스트.
+        host: String,
+        /// 점프 서버의 포트.
+        port: u16,
+        /// 그 서버에서 난 실패. [`SshFailure::TargetUnreachable`]이면 그 서버에서 다음 서버에 닿지 못한 것이다.
+        failure: Box<SshFailure>,
+    },
     /// 서버가 포트 포워딩을 막았다.
     #[error("{}", tr!(
         "SSH 서버가 포트 포워딩을 막았습니다",
@@ -144,6 +174,24 @@ pub enum KeyFileProblem {
     PassphraseNeeded,
     /// 암호가 틀렸다.
     WrongPassphrase,
+}
+
+/// SSH 에이전트의 키로 로그인하지 못한 까닭.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentProblem {
+    /// 실행 중인 에이전트가 없다.
+    NotRunning,
+    /// 에이전트에 등록된 키가 없다.
+    NoKeys,
+    /// 맞는 키를 찾기 전에 서버가 연결을 끊었다. 서버는 거절한 키의 수를 센다.
+    TooManyKeys {
+        /// 서버에 내민 키의 수.
+        offered: usize,
+    },
+    /// 에이전트가 시간 안에 답하지 않았다(확인 창이나 보안 키를 기다리는 경우).
+    NoAnswer,
+    /// 그 밖의 까닭(접근 거부, 서명 거절 등). 비밀값을 담지 않는다.
+    Failed(String),
 }
 
 /// 터널을 지나는 바이트 스트림. 드라이버가 TCP 연결 대신 쓴다.
@@ -187,7 +235,7 @@ impl fmt::Debug for dyn Tunnel {
 
 #[cfg(test)]
 mod tests {
-    use super::{SshAuth, SshConfig, SshFailure, Tunnel};
+    use super::{AgentProblem, SshAuth, SshConfig, SshFailure, SshServer, Tunnel};
     use crate::connection::Password;
 
     #[test]
@@ -199,13 +247,17 @@ mod tests {
                 passphrase: Password::new("s3cr3t-ssh"),
             },
         ] {
+            let server = SshServer {
+                host: "bastion".into(),
+                port: 22,
+                user: "dev".into(),
+                auth,
+            };
             let shown = format!(
                 "{:?}",
                 SshConfig {
-                    host: "bastion".into(),
-                    port: 22,
-                    user: "dev".into(),
-                    auth,
+                    jumps: vec![server.clone()],
+                    server,
                 }
             );
 
@@ -219,6 +271,20 @@ mod tests {
         let lost = SshFailure::Lost("SSH 터널이 끊겼습니다: 응답이 없습니다".into());
 
         assert_eq!(lost.to_string(), "SSH 터널이 끊겼습니다: 응답이 없습니다");
+    }
+
+    #[test]
+    fn failure_at_a_jump_names_the_jump() {
+        let failure = SshFailure::AtJump {
+            host: "bastion".into(),
+            port: 2222,
+            failure: Box::new(SshFailure::Agent(AgentProblem::NoKeys)),
+        };
+
+        assert_eq!(
+            failure.to_string(),
+            "점프 서버 bastion:2222: SSH 에이전트를 쓸 수 없습니다"
+        );
     }
 
     /// dyn으로 쓸 수 있는지와 작업 사이에 넘길 수 있는지를 컴파일러가 확인한다.

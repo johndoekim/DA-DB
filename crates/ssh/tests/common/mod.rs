@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dadb_core::{Password, SshAuth, SshConfig};
+use dadb_core::{Password, SshAuth, SshConfig, SshServer as SshAddress};
 use dadb_ssh::KnownHostsFile;
 use testcontainers_modules::testcontainers::core::{Host, IntoContainerPort as _, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner as _;
@@ -84,13 +84,44 @@ impl SshServer {
         Self { container, port }
     }
 
+    /// 이 서버로 바로 가는 터널.
     pub fn config(&self, auth: SshAuth) -> SshConfig {
         SshConfig {
+            jumps: Vec::new(),
+            server: self.address(auth),
+        }
+    }
+
+    /// 이 PC에서 본 주소와 계정.
+    pub fn address(&self, auth: SshAuth) -> SshAddress {
+        SshAddress {
             host: "127.0.0.1".into(),
             port: self.port,
             user: USER.into(),
             auth,
         }
+    }
+
+    /// 다른 컨테이너(점프 서버)에서 본 주소와 계정.
+    pub async fn address_from_jump(&self, auth: SshAuth) -> SshAddress {
+        SshAddress {
+            host: self.bridge_ip().await,
+            port: 22,
+            user: USER.into(),
+            auth,
+        }
+    }
+
+    pub async fn known_hosts_from_jump(&self) -> Vec<KnownHostsFile> {
+        vec![KnownHostsFile {
+            path: "known_hosts".into(),
+            text: format!("{} {}", self.bridge_ip().await, read_key("ecdsa.pub")),
+        }]
+    }
+
+    async fn bridge_ip(&self) -> String {
+        let ip = self.container.get_bridge_ip_address().await;
+        ip.expect("컨테이너의 주소가 있어야 한다").to_string()
     }
 
     pub fn known_hosts(&self) -> Vec<KnownHostsFile> {

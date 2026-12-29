@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dadb_core::{Password, SshAuth, SshFailure, Tunnel, TunnelStream};
+use dadb_core::{Password, SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream};
 use dadb_ssh::{SshTunnel, open};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::timeout;
@@ -17,7 +17,24 @@ async fn try_open(server: &SshServer, auth: SshAuth) -> Result<SshTunnel, SshFai
 }
 
 async fn tunnels(server: &SshServer, auth: SshAuth) -> (Arc<dyn Tunnel>, Arc<dyn Tunnel>) {
-    let tunnel = try_open(server, auth).await.expect("로그인해야 한다");
+    both_paths(try_open(server, auth).await).await
+}
+
+/// 점프 서버를 거친다. 두 서버의 인증 방식이 다르다.
+async fn tunnels_through(
+    jump: &SshServer,
+    server: &SshServer,
+) -> (Arc<dyn Tunnel>, Arc<dyn Tunnel>) {
+    let config = SshConfig {
+        jumps: vec![jump.address(password_auth())],
+        server: server.address_from_jump(key_auth("ed25519", "")).await,
+    };
+    let known_hosts = [jump.known_hosts(), server.known_hosts_from_jump().await].concat();
+    both_paths(open(config, known_hosts).await).await
+}
+
+async fn both_paths(opened: Result<SshTunnel, SshFailure>) -> (Arc<dyn Tunnel>, Arc<dyn Tunnel>) {
+    let tunnel = opened.expect("로그인해야 한다");
     let both = (tunnel.editor(), tunnel.tree());
     tunnel.ready().await.expect("두 번째 로그인도 해야 한다");
     both
@@ -182,16 +199,55 @@ async fn stopping_the_server_is_seen_as_lost() {
     assert!(editor.lost().is_some() && tree.lost().is_some());
 }
 
+/// 점프 서버를 거쳐 다른 컨테이너의 서버에 닿는다. 점프 서버가 없어지면 그 주소를 알린다(#183).
+#[tokio::test]
+async fn goes_through_a_jump_server() {
+    let (jump, server) = tokio::join!(SshServer::start(""), SshServer::start(""));
+    let (editor, tree) = tunnels_through(&jump, &server).await;
+
+    ping(&editor).await;
+    ping(&tree).await;
+
+    jump.stop().await;
+    let seen = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(reason) = editor.lost() {
+                return reason;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let reason = seen.await.expect("끊김을 바로 알아야 한다");
+    let address = format!("점프 서버 127.0.0.1:{}", jump.port);
+    assert!(reason.contains(&address), "{reason}");
+    assert!(tree.lost().is_some());
+}
+
+/// 실제 `ssh-agent`의 키로 로그인한다. 시험 전에 에이전트를 따로 띄우고 `tests/keys/ed25519`를 등록한다.
+#[tokio::test]
+#[ignore = "수동: ssh-agent sh -c 'ssh-add <키> && cargo test -p dadb-ssh --test openssh -- \
+    --ignored real_agent'"]
+async fn real_agent_logs_in() {
+    let server = SshServer::start("").await;
+
+    let (editor, tree) = tunnels(&server, SshAuth::Agent).await;
+
+    ping(&editor).await;
+    ping(&tree).await;
+}
+
 /// 끝없는 결과에서 조금만 받고 `paused`만큼 멈춘다. 그동안 트리와 취소가 되고, 이어 받을 수 있다.
 /// 멈춘 동안 가장 느린 왕복을 돌려준다.
-async fn pause_and_continue(settings: &str, paused: Duration) -> Duration {
-    let server = SshServer::start(settings).await;
-    let (editor, tree) = tunnels(&server, password_auth()).await;
+async fn pause_and_continue(
+    server: &SshServer,
+    (editor, tree): (Arc<dyn Tunnel>, Arc<dyn Tunnel>),
+    paused: Duration,
+) -> Duration {
     let mut result = editor
         .connect("127.0.0.1", FLOOD_PORT)
         .await
         .expect("채널이 열려야 한다");
-    read_zeros(&server, &mut result, 1 << 20).await;
+    read_zeros(server, &mut result, 1 << 20).await;
 
     let start = Instant::now();
     let mut slowest = Duration::ZERO;
@@ -205,18 +261,31 @@ async fn pause_and_continue(settings: &str, paused: Duration) -> Duration {
         slowest < Duration::from_secs(1),
         "멈춘 동안 가장 느린 왕복 {slowest:?}"
     );
-    read_zeros(&server, &mut result, 64 << 20).await;
+    read_zeros(server, &mut result, 64 << 20).await;
     slowest
 }
 
-/// 조금씩 받지 않으면 15초에 끊기는 설정이다.
+/// 답이 없으면 15초에 끊는 설정이다. 멈춘 채로 조금씩 받지 않으면 끊긴다.
+const SHORT_KEEPALIVE: &str = "ClientAliveInterval 5\nClientAliveCountMax 3";
+
 #[tokio::test]
 async fn paused_channel_survives_server_keepalive() {
-    pause_and_continue(
-        "ClientAliveInterval 5\nClientAliveCountMax 3",
-        Duration::from_secs(35),
-    )
-    .await;
+    let server = SshServer::start(SHORT_KEEPALIVE).await;
+    let paths = tunnels(&server, password_auth()).await;
+
+    pause_and_continue(&server, paths, Duration::from_secs(35)).await;
+}
+
+/// 점프 서버도 그동안 생존 신호의 답을 받아야 한다.
+#[tokio::test]
+async fn paused_channel_survives_keepalive_of_a_jump() {
+    let (jump, server) = tokio::join!(
+        SshServer::start(SHORT_KEEPALIVE),
+        SshServer::start(SHORT_KEEPALIVE)
+    );
+    let paths = tunnels_through(&jump, &server).await;
+
+    pause_and_continue(&server, paths, Duration::from_secs(35)).await;
 }
 
 /// 세션이 결과를 열어 두는 시간(5분)과 CIS 권고 수준의 생존 확인. 앱의 런타임처럼 작업 스레드 둘로 돌린다.
@@ -224,11 +293,10 @@ async fn paused_channel_survives_server_keepalive() {
 #[ignore = "측정용: 5분이 걸린다. cargo test -p dadb-ssh --release --test openssh -- --ignored \
     --nocapture"]
 async fn five_minutes_paused() {
-    let slowest = pause_and_continue(
-        "ClientAliveInterval 15\nClientAliveCountMax 3",
-        Duration::from_secs(300),
-    )
-    .await;
+    let server = SshServer::start("ClientAliveInterval 15\nClientAliveCountMax 3").await;
+    let paths = tunnels(&server, password_auth()).await;
+
+    let slowest = pause_and_continue(&server, paths, Duration::from_secs(300)).await;
 
     println!("5분 멈춤: 그동안 가장 느린 왕복 {slowest:?}");
 }

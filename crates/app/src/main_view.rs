@@ -171,7 +171,7 @@ gpui_kit::actions!(
         FindOnServer,
         /// 설정 창을 연다(#84).
         OpenSettings,
-        /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver와 같은 F7).
+        /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver 기본 키와 같은 F7).
         ToggleValuePanel,
         /// 값 패널의 `행` 탭(레코드 보기)을 열고 닫는다(#66, Shift+F7).
         ToggleRecordView,
@@ -2712,14 +2712,13 @@ impl MainView {
             }
         };
         let stored_in = |storage| {
-            SecretKind::ALL
-                .into_iter()
+            (profile.secret_kinds().into_iter())
                 .filter(|kind| profile.secret_storage(*kind) == Some(storage))
                 .collect::<Vec<_>>()
         };
         let asked = stored_in(PasswordStorage::Ask)
             .into_iter()
-            .map(|kind| MissingSecret { kind, reason: None })
+            .map(|kind| MissingSecret::new(kind, &profile, None))
             .collect();
         let kept = stored_in(PasswordStorage::Keychain);
         if kept.is_empty() {
@@ -2737,15 +2736,15 @@ impl MainView {
                 for (kind, result) in read {
                     match result {
                         Ok(Some(secret)) => found.set(kind, secret),
-                        Ok(None) => missing.push(MissingSecret { kind, reason: None }),
-                        Err(err) => missing.push(MissingSecret {
-                            kind,
-                            reason: Some(tr_format!(
+                        Ok(None) => missing.push(MissingSecret::new(kind, &profile, None)),
+                        Err(err) => {
+                            let reason = tr_format!(
                                 "키체인에서 {}를 읽지 못했습니다: {err}",
                                 "Could not read the {} from the keychain: {err}",
                                 kind.label()
-                            )),
-                        }),
+                            );
+                            missing.push(MissingSecret::new(kind, &profile, Some(reason)));
+                        }
                     }
                 }
                 let secrets = (found, missing);
@@ -2793,8 +2792,8 @@ impl MainView {
             then(self, Prepared::DialogOpen(request), window, cx);
             return;
         }
-        // 화면의 순서는 DB 비밀번호, SSH 비밀값, 인증서의 키 암호다.
-        missing.sort_by_key(|missing| missing.kind as usize);
+        let order = profile.secret_kinds();
+        missing.sort_by_key(|missing| order.iter().position(|kind| *kind == missing.kind));
         let name = ConnectLabel::of(key, &profile).shown(None);
         let prompt = cx.new(|cx| SecretPrompt::new((name, waiting.note()), missing, window, cx));
         self.prompt = Some(prompt.downgrade());
@@ -5134,7 +5133,9 @@ fn connect_event(
 
 /// 복제할 때 옮기지 못한 비밀값의 알림 글(#85). 종류만 쓰고 값은 쓰지 않는다.
 fn missed_secrets_text(missed: &[SecretKind]) -> String {
-    let labels: Vec<&str> = missed.iter().map(|kind| kind.label()).collect();
+    let mut labels: Vec<&str> = missed.iter().map(|kind| kind.label()).collect();
+    // 점프 서버가 여럿이면 이름이 같다.
+    labels.dedup();
     tr_format!(
         "{}를 키체인에서 읽지 못해 복제본에 넣지 못했습니다. 편집에서 다시 입력하세요",
         "Could not read these from the keychain, so they are not in the copy: {}. Edit the \
@@ -5245,6 +5246,7 @@ mod tests {
     mod history;
     mod import;
     mod jump;
+    mod jump_servers;
     mod layout;
     mod linked;
     mod log_events;

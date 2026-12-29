@@ -20,11 +20,11 @@ use gpui_kit::component::input::Enter;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
-    Styled as _, Task, Window,
+    App, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    SharedString, Styled as _, Task, Window,
 };
 
-use super::{ConnectionForm, input, wide_field};
+use super::{ConnectionForm, input, jump_id, secret_place, wide_field};
 use crate::connection_panel::connect_error_text;
 use crate::connection_store::SecretRead;
 use crate::language::width_by_language;
@@ -40,8 +40,12 @@ const ASKED_HELP: Text = Text::new(
 );
 /// 테스트에만 쓰는 비밀값 칸의 이름표 폭. 가장 긴 이름표("테스트에 쓸 인증서 키 암호", "Client key passphrase for the
 /// test")가 들어간다.
-fn asked_label_width() -> Pixels {
-    width_by_language(168., 218.)
+fn asked_label_width(with_jumps: bool) -> Pixels {
+    if with_jumps {
+        width_by_language(200., 232.)
+    } else {
+        width_by_language(168., 218.)
+    }
 }
 /// 폼의 드라이버가 이 빌드에 없다(손으로 고친 연결 목록의 편집).
 const NO_DRIVER_TEXT: Text = Text::new(
@@ -90,8 +94,11 @@ impl ConnectionForm {
             self.client_cert.read(cx).typed_passphrase(cx).as_ref(),
         )
             .hash(&mut hasher);
+        for jump in ssh.typed_jumps() {
+            (jump.slot, jump.added, jump.password, jump.passphrase).hash(&mut hasher);
+        }
         for (kind, state) in &self.asked {
-            (kind.label(), state.read(cx).value().as_ref()).hash(&mut hasher);
+            (*kind, state.read(cx).value().as_ref()).hash(&mut hasher);
         }
         TestKey {
             driver: self.driver_id(),
@@ -138,7 +145,7 @@ impl ConnectionForm {
             .flatten();
         password
             .into_iter()
-            .chain(self.ssh.read(cx).asked_kind())
+            .chain(self.ssh.read(cx).asked_kinds(cx))
             .chain(client_cert)
             .collect()
     }
@@ -172,7 +179,7 @@ impl ConnectionForm {
             return false;
         };
         self.asked
-            .sort_by_key(|(kind, _)| SecretKind::ALL.iter().position(|listed| listed == kind));
+            .sort_by_key(|(kind, _)| kinds.iter().position(|listed| listed == kind));
         first.update(cx, |state, cx| state.focus(window, cx));
         true
     }
@@ -183,14 +190,23 @@ impl ConnectionForm {
             return None;
         }
         let muted = cx.theme().muted_foreground;
+        let ssh = self.ssh.read(cx);
+        let label_width =
+            asked_label_width(self.asked.iter().any(|(kind, _)| kind.jump().is_some()));
         let fields = self.asked.iter().map(|(kind, state)| {
-            wide_field(
-                asked_label_width(),
-                asked_label(*kind),
-                asked_field_id(*kind),
-                state,
-                false,
-            )
+            let place = (kind.jump()).and_then(|slot| Some((slot, ssh.jump_address(slot)?)));
+            v_flex()
+                .gap_1()
+                .child(wide_field(
+                    label_width,
+                    asked_label(*kind),
+                    asked_field_id(*kind),
+                    state,
+                    false,
+                ))
+                .children(
+                    place.map(|(slot, place)| secret_place(label_width, slot, place.into(), muted)),
+                )
         });
         Some(
             v_flex()
@@ -264,8 +280,7 @@ impl ConnectionForm {
                 return;
             }
         };
-        let asked: Vec<SecretKind> = SecretKind::ALL
-            .into_iter()
+        let asked: Vec<SecretKind> = (profile.secret_kinds().into_iter())
             .filter(|kind| profile.secret_storage(*kind) == Some(PasswordStorage::Ask))
             .collect();
         if self.open_asked(&asked, window, cx) {
@@ -359,16 +374,30 @@ fn asked_label(kind: SecretKind) -> &'static str {
                 "Client key passphrase for the test"
             )
         }
+        SecretKind::JumpPassword(_) => {
+            tr!(
+                "테스트에 쓸 점프 서버 비밀번호",
+                "Jump server password for the test"
+            )
+        }
+        SecretKind::JumpPassphrase(_) => {
+            tr!(
+                "테스트에 쓸 점프 서버 키 암호",
+                "Jump key passphrase for the test"
+            )
+        }
     }
 }
 
 /// 테스트에만 쓰는 칸의 요소 id.
-fn asked_field_id(kind: SecretKind) -> &'static str {
+fn asked_field_id(kind: SecretKind) -> ElementId {
     match kind {
-        SecretKind::Password => "conn-form-test-password",
-        SecretKind::SshPassword => "conn-form-test-ssh-password",
-        SecretKind::SshPassphrase => "conn-form-test-ssh-passphrase",
-        SecretKind::ClientKeyPassphrase => "conn-form-test-cert-passphrase",
+        SecretKind::Password => "conn-form-test-password".into(),
+        SecretKind::SshPassword => "conn-form-test-ssh-password".into(),
+        SecretKind::SshPassphrase => "conn-form-test-ssh-passphrase".into(),
+        SecretKind::ClientKeyPassphrase => "conn-form-test-cert-passphrase".into(),
+        SecretKind::JumpPassword(slot) => jump_id("conn-form-test-jump-password", slot),
+        SecretKind::JumpPassphrase(slot) => jump_id("conn-form-test-jump-passphrase", slot),
     }
 }
 

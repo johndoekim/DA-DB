@@ -33,15 +33,15 @@ fn tabs_shown(cx: &mut TestAppContext, handle: AnyWindowHandle) -> bool {
     .unwrap()
 }
 
-fn set_auth(
+pub(super) fn set_auth(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
     form: &Entity<ConnectionForm>,
     kind: SshAuthKind,
 ) {
     cx.update_window(handle, |_, window, cx| {
-        let ssh = form.read(cx).ssh_form().clone();
-        ssh.update(cx, |ssh, cx| ssh.set_auth(kind, window, cx));
+        let server = form.read(cx).ssh_form().read(cx).server().clone();
+        server.update(cx, |server, cx| server.set_auth(kind, window, cx));
     })
     .unwrap();
 }
@@ -103,7 +103,7 @@ fn add_key_connection(
     profiles(cx, view)[0].id
 }
 
-fn secret(fx: &Fixture, id: ConnectionId, kind: SecretKind) -> Option<String> {
+pub(super) fn secret(fx: &Fixture, id: ConnectionId, kind: SecretKind) -> Option<String> {
     fx.keychain
         .get_secret(id, kind)
         .unwrap()
@@ -221,16 +221,20 @@ fn saving_ssh_connection_writes_file_and_keychain(cx: &mut TestAppContext) {
     let profile = profiles(cx, &view).remove(0);
     let ssh = profile.ssh().expect("SSH 설정이 있어야 한다");
     assert_eq!(
-        (ssh.host.as_str(), ssh.port, ssh.user.as_str()),
+        (
+            ssh.server.host.as_str(),
+            ssh.server.port,
+            ssh.server.user.as_str()
+        ),
         ("bastion.example.com", 2222, "dev")
     );
     assert_eq!(
-        ssh.auth,
+        ssh.server.auth,
         SshAuthProfile::KeyFile {
             path: abs("id_ed25519").into()
         }
     );
-    assert_eq!(ssh.secret, PasswordStorage::Keychain);
+    assert_eq!(ssh.server.secret, PasswordStorage::Keychain);
     let file = fx.file();
     assert!(file.contains("[connections.ssh]"), "{file}");
     for leaked in ["key-pass", "db-pw", "ssh-pw"] {
@@ -334,14 +338,17 @@ fn editing_ssh_keeps_secret_when_left_blank(cx: &mut TestAppContext) {
         "",
         "비밀값은 읽지 않는다"
     );
-    let hint = cx.update(|cx| form.read(cx).ssh_form().read(cx).secret_placeholder(cx));
+    let hint = cx.update(|cx| {
+        let server = form.read(cx).ssh_form().read(cx).server();
+        server.read(cx).secret_placeholder(cx)
+    });
     assert_eq!(hint, "비워 두면 바꾸지 않습니다");
 
     fill(cx, handle, &form, &[(FormField::SshUser, "ops")]);
     click(cx, handle, "conn-form-save");
     wait_saved(cx, &view);
 
-    assert_eq!(profiles(cx, &view)[0].ssh().unwrap().user, "ops");
+    assert_eq!(profiles(cx, &view)[0].ssh().unwrap().server.user, "ops");
     assert_eq!(
         secret(&fx, id, SecretKind::SshPassphrase).as_deref(),
         Some("key-pass")

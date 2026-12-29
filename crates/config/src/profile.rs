@@ -6,8 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dadb_core::{
     AccessMode, ClientCert, CommitMode, ConnectionConfig, FileTarget, LoginMethod, NetworkTarget,
-    Password, Route, SshAuth, SshConfig, Target, TargetKind, TlsMode, split_instance, tr,
-    tr_format,
+    Password, Route, SshConfig, Target, TargetKind, TlsMode, split_instance, tr, tr_format,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +15,7 @@ use crate::keychain::{SecretKind, Secrets};
 use crate::path::{
     PathError, PathField, PathProblem, clean_path, expand_home, is_usable_path, resolve_path,
 };
-use crate::ssh::{SshAuthProfile, SshInput, SshProfile, ssh_profile};
+use crate::ssh::{JumpSlot, SshAuthProfile, SshInput, SshProfile, SshServerProfile, ssh_profile};
 
 /// 저장된 연결의 id. 이름을 바꿔도 바뀌지 않아서 키체인 항목 이름에 쓴다.
 ///
@@ -245,7 +244,7 @@ pub struct NetworkProfile {
     /// 서버에 내밀 클라이언트 인증서(#182, 형식 9). TLS를 쓰지 않으면 없다.
     pub client_cert: Option<Box<ClientCertProfile>>,
     /// SSH 터널. 있으면 `host`와 `port`는 SSH 서버에서 본 주소다.
-    pub ssh: Option<SshProfile>,
+    pub ssh: Option<Box<SshProfile>>,
 }
 
 impl ConnectionProfile {
@@ -287,7 +286,7 @@ impl ConnectionProfile {
     /// SSH 터널 설정.
     #[must_use]
     pub fn ssh(&self) -> Option<&SshProfile> {
-        self.network().and_then(|network| network.ssh.as_ref())
+        self.network().and_then(|network| network.ssh.as_deref())
     }
 
     /// 클라이언트 인증서 설정.
@@ -304,13 +303,17 @@ impl ConnectionProfile {
             .map(|network| network.password)
     }
 
-    /// 이 연결이 쓰는 SSH 비밀값의 종류. 터널을 쓰지 않으면 `None`이다.
+    /// 이 연결이 쓰는 SSH 서버의 비밀값의 종류. 터널을 쓰지 않거나 에이전트로 로그인하면 `None`이다. 점프 서버의 것은
+    /// [`ConnectionProfile::secret_storage`]로 본다.
     #[must_use]
     pub fn ssh_secret_kind(&self) -> Option<SecretKind> {
-        self.ssh().map(|ssh| match ssh.auth {
-            SshAuthProfile::Password => SecretKind::SshPassword,
-            SshAuthProfile::KeyFile { .. } => SecretKind::SshPassphrase,
-        })
+        self.ssh().and_then(|ssh| ssh.server.auth.server_secret())
+    }
+
+    /// `slot`의 점프 서버.
+    #[must_use]
+    pub fn jump(&self, slot: JumpSlot) -> Option<&SshServerProfile> {
+        self.ssh().and_then(|ssh| ssh.jumps.get(slot))
     }
 
     /// `kind`의 비밀값을 두는 곳. 이 연결이 쓰지 않는 종류면 `None`이다.
@@ -321,9 +324,36 @@ impl ConnectionProfile {
             SecretKind::SshPassword | SecretKind::SshPassphrase => self
                 .ssh()
                 .filter(|_| self.ssh_secret_kind() == Some(kind))
-                .map(|ssh| ssh.secret),
+                .map(|ssh| ssh.server.secret),
             SecretKind::ClientKeyPassphrase => self.client_cert().map(|client| client.secret),
+            SecretKind::JumpPassword(slot) | SecretKind::JumpPassphrase(slot) => self
+                .jump(slot)
+                .filter(|jump| jump.auth.jump_secret(slot) == Some(kind))
+                .map(|jump| jump.secret),
         }
+    }
+
+    /// 이 연결이 쓰는 비밀값의 종류. 화면에 묻는 순서대로다: DB 비밀번호, 거칠 순서대로 점프 서버, SSH 서버, 인증서의 키 암호.
+    #[must_use]
+    pub fn secret_kinds(&self) -> Vec<SecretKind> {
+        let password = self.password_storage().map(|_| SecretKind::Password);
+        let jumps = self.ssh().into_iter().flat_map(|ssh| {
+            (ssh.jumps.iter()).filter_map(|jump| jump.server.auth.jump_secret(jump.slot))
+        });
+        let client = self.client_cert().map(|_| SecretKind::ClientKeyPassphrase);
+        password
+            .into_iter()
+            .chain(jumps)
+            .chain(self.ssh_secret_kind())
+            .chain(client)
+            .collect()
+    }
+
+    /// `kind`가 점프 서버의 비밀값이면 그 서버의 주소. 어느 서버의 것인지 화면에 보인다.
+    #[must_use]
+    pub fn secret_place(&self, kind: SecretKind) -> Option<String> {
+        let server = self.jump(kind.jump()?)?;
+        Some(server.address())
     }
 
     /// 연결할 때 쓸 사본. CA 파일·클라이언트 인증서와 키·SSH 키 파일·파일 DB 경로의 앞 `~`를 `home`으로 바꾼다(#72). 손으로 고친
@@ -354,35 +384,39 @@ impl ConnectionProfile {
                         resolve_field(path, field, |path| resolve_path(path, home))?;
                     }
                 }
-                if let Some(SshProfile {
-                    auth: SshAuthProfile::KeyFile { path },
-                    ..
-                }) = &mut network.ssh
-                {
-                    resolve_field(path, PathField::KeyFile, |path| resolve_path(path, home))?;
+                if let Some(ssh) = &mut network.ssh {
+                    let servers = (ssh.jumps.servers_mut())
+                        .map(|server| (server, PathField::JumpKeyFile))
+                        .chain([(&mut ssh.server, PathField::KeyFile)]);
+                    for (server, field) in servers {
+                        if let SshAuthProfile::KeyFile { path } = &mut server.auth {
+                            resolve_field(path, field, |path| resolve_path(path, home))?;
+                        }
+                    }
                 }
             }
         }
         Ok(profile)
     }
 
-    /// 터널을 열 때 쓸 설정. `secrets`에서 이 연결의 SSH 비밀번호나 키 암호를 쓴다(없으면 빈 값). 터널을 쓰지 않으면
+    /// 터널을 열 때 쓸 설정. `secrets`에서 서버마다 그 비밀번호나 키 암호를 쓴다(없으면 빈 값). 터널을 쓰지 않으면
     /// `None`이다.
     #[must_use]
     pub fn ssh_config(&self, secrets: &Secrets) -> Option<SshConfig> {
         let ssh = self.ssh()?;
-        let secret = secrets.or_empty(self.ssh_secret_kind()?);
+        let secret = |kind: Option<SecretKind>| {
+            kind.map_or_else(|| Password::new(""), |kind| secrets.or_empty(kind))
+        };
         Some(SshConfig {
-            host: ssh.host.clone(),
-            port: ssh.port,
-            user: ssh.user.clone(),
-            auth: match &ssh.auth {
-                SshAuthProfile::Password => SshAuth::Password(secret),
-                SshAuthProfile::KeyFile { path } => SshAuth::KeyFile {
-                    path: path.clone(),
-                    passphrase: secret,
-                },
-            },
+            jumps: (ssh.jumps.iter())
+                .map(|jump| {
+                    let kind = jump.server.auth.jump_secret(jump.slot);
+                    jump.server.to_server(secret(kind))
+                })
+                .collect(),
+            server: ssh
+                .server
+                .to_server(secret(ssh.server.auth.server_secret())),
         })
     }
 
@@ -841,6 +875,44 @@ pub struct TypedSecrets<'a> {
     pub ssh_passphrase: &'a str,
     /// 클라이언트 인증서의 키 암호 칸(#182).
     pub client_key_passphrase: &'a str,
+    /// 추가하거나 편집한 점프 서버의 칸(#183). 없는 번호는 바꾸지 않은 것이다.
+    pub jumps: &'a [TypedJump<'a>],
+}
+
+/// 점프 서버 하나에 친 비밀값.
+#[derive(Clone, Copy)]
+pub struct TypedJump<'a> {
+    /// 점프 서버의 번호.
+    pub slot: JumpSlot,
+    /// 이 창에서 새로 더한 것인지. 지운 점프 서버의 번호를 이어받을 수 있어, 비워 둔 칸을 "바꾸지 않는다"로 보지 않는다.
+    pub added: bool,
+    /// 비밀번호 칸.
+    pub password: &'a str,
+    /// 키 암호 칸.
+    pub passphrase: &'a str,
+}
+
+impl<'a> TypedSecrets<'a> {
+    /// `kind`의 칸에 친 것.
+    fn of(&self, kind: SecretKind) -> TypedPassword<'a> {
+        let jump = |slot: JumpSlot, text: fn(&TypedJump<'a>) -> &'a str| match self
+            .jumps
+            .iter()
+            .find(|jump| jump.slot == slot)
+        {
+            Some(jump) if jump.added && text(jump).is_empty() => TypedPassword::ClearToEmpty,
+            Some(jump) => TypedPassword::Typed(text(jump)),
+            None => TypedPassword::Typed(""),
+        };
+        match kind {
+            SecretKind::Password => self.password,
+            SecretKind::SshPassword => TypedPassword::Typed(self.ssh_password),
+            SecretKind::SshPassphrase => TypedPassword::Typed(self.ssh_passphrase),
+            SecretKind::ClientKeyPassphrase => TypedPassword::Typed(self.client_key_passphrase),
+            SecretKind::JumpPassword(slot) => jump(slot, |jump| jump.password),
+            SecretKind::JumpPassphrase(slot) => jump(slot, |jump| jump.passphrase),
+        }
+    }
 }
 
 /// 프로필을 저장할 때 종류마다 키체인에 할 일.
@@ -851,7 +923,7 @@ impl SecretChanges {
     #[must_use]
     pub fn password(change: SecretChange) -> Self {
         let mut changes = Self([const { SecretChange::Keep }; SecretKind::ALL.len()]);
-        changes.0[SecretKind::Password as usize] = change;
+        changes.0[SecretKind::Password.index()] = change;
         changes
     }
 
@@ -874,13 +946,14 @@ impl SecretChanges {
     /// `kind`에 할 일.
     #[must_use]
     pub fn get(&self, kind: SecretKind) -> &SecretChange {
-        &self.0[kind as usize]
+        &self.0[kind.index()]
     }
 }
 
 /// 저장할 때 종류마다 키체인에 할 일을 정한다. `previous`가 `None`이면 새 연결이다.
 ///
-/// 종류마다 [`secret_change`]를 따른다. SSH 인증 방식을 바꾸거나 터널이나 인증서를 끄면 쓰지 않는 종류의 항목을 지운다.
+/// 종류마다 [`secret_change`]를 따른다. SSH 인증 방식을 바꾸거나 터널이나 인증서를 끄거나 점프 서버를 빼면 쓰지 않는 종류의
+/// 항목을 지운다.
 #[must_use]
 pub fn secret_changes(
     previous: Option<&ConnectionProfile>,
@@ -888,16 +961,10 @@ pub fn secret_changes(
     typed: &TypedSecrets<'_>,
 ) -> SecretChanges {
     SecretChanges(SecretKind::ALL.map(|kind| {
-        let typed = match kind {
-            SecretKind::Password => typed.password,
-            SecretKind::SshPassword => TypedPassword::Typed(typed.ssh_password),
-            SecretKind::SshPassphrase => TypedPassword::Typed(typed.ssh_passphrase),
-            SecretKind::ClientKeyPassphrase => TypedPassword::Typed(typed.client_key_passphrase),
-        };
         secret_change(
             previous.and_then(|profile| profile.secret_storage(kind)),
             next.secret_storage(kind),
-            typed,
+            typed.of(kind),
         )
     }))
 }
@@ -921,7 +988,10 @@ mod tests {
     use crate::keychain::{SecretKind, Secrets};
     use crate::path::tests::abs;
     use crate::path::{PathError, PathField, PathProblem};
-    use crate::ssh::{SshAuthKind, SshAuthProfile, SshInput, SshProfile};
+    use crate::ssh::{
+        JumpServers, SshAuthKind, SshAuthProfile, SshInput, SshProfile, SshServerInput,
+        SshServerProfile,
+    };
 
     fn input(host: &str, port: &str) -> ProfileInput {
         ProfileInput {
@@ -949,12 +1019,15 @@ mod tests {
         ProfileInput {
             ssh: SshInput {
                 enabled: true,
-                host: " bastion.example.com ".into(),
-                port: " 2222 ".into(),
-                user: " dev ".into(),
-                auth: SshAuthKind::Password,
-                key_file: format!(" {} ", abs("id_ed25519").display()),
-                secret: PasswordStorage::Keychain,
+                server: SshServerInput {
+                    host: " bastion.example.com ".into(),
+                    port: " 2222 ".into(),
+                    user: " dev ".into(),
+                    auth: SshAuthKind::Password,
+                    key_file: format!(" {} ", abs("id_ed25519").display()),
+                    secret: PasswordStorage::Keychain,
+                },
+                jumps: JumpServers::default(),
             },
             ..input(host, "5432")
         }
@@ -1078,10 +1151,10 @@ mod tests {
 
         let key = |text: &str| {
             let mut typed = ssh_input("db");
-            typed.ssh.auth = SshAuthKind::Key;
-            typed.ssh.key_file = text.into();
+            typed.ssh.server.auth = SshAuthKind::Key;
+            typed.ssh.server.key_file = text.into();
             build_profile(ConnectionId(1), "postgres", &typed)
-                .map(|p| p.ssh().unwrap().auth.clone())
+                .map(|p| p.ssh().unwrap().server.auth.clone())
         };
         assert_eq!(key("id").unwrap_err(), FieldError::RelativeKeyFile);
         assert_eq!(FieldError::RelativeKeyFile.section(), FieldSection::Ssh);
@@ -1106,15 +1179,15 @@ mod tests {
     fn with_home_resolves_and_refuses() {
         let home = abs("home");
         let mut typed = ssh_input("db");
-        typed.ssh.auth = SshAuthKind::Key;
-        typed.ssh.key_file = "~/.ssh/id".into();
+        typed.ssh.server.auth = SshAuthKind::Key;
+        typed.ssh.server.key_file = "~/.ssh/id".into();
         typed.tls = TlsKind::VerifyCa;
         typed.ca_file = abs("ca.pem").display().to_string();
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
 
         let resolved = profile.with_home(Some(&home)).unwrap();
         assert_eq!(
-            resolved.ssh().unwrap().auth,
+            resolved.ssh().unwrap().server.auth,
             SshAuthProfile::KeyFile {
                 path: home.join(".ssh/id")
             }
@@ -1127,7 +1200,7 @@ mod tests {
         );
         // 저장한 프로필은 `~` 그대로다.
         assert_eq!(
-            profile.ssh().unwrap().auth,
+            profile.ssh().unwrap().server.auth,
             SshAuthProfile::KeyFile {
                 path: PathBuf::from("~/.ssh/id")
             }
@@ -1296,33 +1369,33 @@ mod tests {
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
         assert_eq!(
             profile.ssh(),
-            Some(&SshProfile {
+            Some(&SshProfile::direct(SshServerProfile {
                 host: "bastion.example.com".into(),
                 port: 2222,
                 user: "dev".into(),
                 auth: SshAuthProfile::Password,
                 secret: PasswordStorage::Keychain,
-            })
+            }))
         );
 
-        typed.ssh.auth = SshAuthKind::Key;
-        typed.ssh.secret = PasswordStorage::Ask;
+        typed.ssh.server.auth = SshAuthKind::Key;
+        typed.ssh.server.secret = PasswordStorage::Ask;
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
         let ssh = profile.ssh().unwrap();
         assert_eq!(
-            ssh.auth,
+            ssh.server.auth,
             SshAuthProfile::KeyFile {
                 path: abs("id_ed25519")
             }
         );
-        assert_eq!(ssh.secret, PasswordStorage::Ask);
+        assert_eq!(ssh.server.secret, PasswordStorage::Ask);
     }
 
     #[test]
     fn disabled_ssh_is_dropped() {
         let mut typed = ssh_input("db.internal");
         typed.ssh.enabled = false;
-        typed.ssh.port = "틀린 포트".into();
+        typed.ssh.server.port = "틀린 포트".into();
 
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
 
@@ -1345,22 +1418,25 @@ mod tests {
     fn bad_ssh_fields_are_refused() {
         type Change = fn(&mut ProfileInput);
         let cases: [(Change, FieldError); 9] = [
-            (|i| i.ssh.host = "  ".into(), FieldError::EmptySshHost),
             (
-                |i| i.ssh.host = "dev@bastion".into(),
+                |i| i.ssh.server.host = "  ".into(),
+                FieldError::EmptySshHost,
+            ),
+            (
+                |i| i.ssh.server.host = "dev@bastion".into(),
                 FieldError::BadSshHost,
             ),
             (
-                |i| i.ssh.host = "ssh://bastion".into(),
+                |i| i.ssh.server.host = "ssh://bastion".into(),
                 FieldError::BadSshHost,
             ),
-            (|i| i.ssh.port = "0".into(), FieldError::BadSshPort),
-            (|i| i.ssh.port = "abc".into(), FieldError::BadSshPort),
-            (|i| i.ssh.user = " ".into(), FieldError::EmptySshUser),
+            (|i| i.ssh.server.port = "0".into(), FieldError::BadSshPort),
+            (|i| i.ssh.server.port = "abc".into(), FieldError::BadSshPort),
+            (|i| i.ssh.server.user = " ".into(), FieldError::EmptySshUser),
             (
                 |i| {
-                    i.ssh.auth = SshAuthKind::Key;
-                    i.ssh.key_file = " ".into();
+                    i.ssh.server.auth = SshAuthKind::Key;
+                    i.ssh.server.key_file = " ".into();
                 },
                 FieldError::EmptyKeyFile,
             ),
@@ -1425,6 +1501,7 @@ mod tests {
             ssh_password: "",
             ssh_passphrase: "",
             client_key_passphrase: "",
+            jumps: &[],
         };
         let changes = secret_changes(Some(&saved), &profile, &typed);
         assert!(matches!(
@@ -1556,6 +1633,7 @@ mod tests {
             ssh_password: "",
             ssh_passphrase: "",
             client_key_passphrase: passphrase,
+            jumps: &[],
         };
 
         let added = secret_changes(None, &on, &typed("key-pw"));
@@ -1596,16 +1674,20 @@ mod tests {
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
         let config = profile.ssh_config(&secrets).unwrap();
         assert_eq!(
-            (config.host.as_str(), config.port, config.user.as_str()),
+            (
+                config.server.host.as_str(),
+                config.server.port,
+                config.server.user.as_str()
+            ),
             ("bastion.example.com", 2222, "dev")
         );
-        assert!(matches!(config.auth, SshAuth::Password(p) if p.expose() == "ssh-s3cr3t"));
+        assert!(matches!(config.server.auth, SshAuth::Password(p) if p.expose() == "ssh-s3cr3t"));
 
-        typed.ssh.auth = SshAuthKind::Key;
+        typed.ssh.server.auth = SshAuthKind::Key;
         let profile = build_profile(ConnectionId(1), "postgres", &typed).unwrap();
         let config = profile.ssh_config(&secrets).unwrap();
         assert!(matches!(
-            config.auth,
+            config.server.auth,
             SshAuth::KeyFile { path, passphrase }
                 if path == abs("id_ed25519") && passphrase.expose() == "ssh-phrase"
         ));
@@ -1794,6 +1876,7 @@ mod tests {
             ssh_password: typed_ssh.0,
             ssh_passphrase: typed_ssh.1,
             client_key_passphrase: "",
+            jumps: &[],
         };
         let changes = secret_changes(previous.as_ref(), &build(next), &typed);
         [
@@ -1809,9 +1892,9 @@ mod tests {
     fn ssh_secrets_follow_the_profile() {
         let password = ssh_input("db");
         let mut key = password.clone();
-        key.ssh.auth = SshAuthKind::Key;
+        key.ssh.server.auth = SshAuthKind::Key;
         let mut ask = key.clone();
-        ask.ssh.secret = PasswordStorage::Ask;
+        ask.ssh.server.secret = PasswordStorage::Ask;
         let plain = input("db", "5432");
 
         let cases = [
@@ -1850,7 +1933,7 @@ mod tests {
     fn ssh_kinds_use_their_own_typed_secret() {
         let password = ssh_input("db");
         let mut key = password.clone();
-        key.ssh.auth = SshAuthKind::Key;
+        key.ssh.server.auth = SshAuthKind::Key;
 
         assert_eq!(planned(None, &key, ("pw", "pp")), "set:db-pw keep set:pp");
         assert_eq!(

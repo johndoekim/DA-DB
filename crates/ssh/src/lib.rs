@@ -5,14 +5,24 @@
 //! 세션을 쓰고 트리 연결과 취소는 제어 세션을 쓴다. 멈춘 데이터 세션이 서버에서 끊기지 않게 하는 일은 `receive`
 //! 모듈에 있다.
 //!
+//! 점프 서버를 거치면(#183) 두 세션이 저마다 점프 서버에도 따로 로그인한다. 나눠 쓰면 멈춘 데이터가 점프 서버의 세션을
+//! 막아 취소가 나가지 못할 수 있다.
+//!
 //! tokio 런타임 안에서 쓴다. `russh` 타입은 밖으로 드러내지 않는다.
 
+mod agent;
+#[cfg(test)]
+mod agent_tests;
+#[cfg(test)]
+mod jump_tests;
 mod key_file;
 mod known_hosts;
 mod link;
 mod login;
 mod receive;
 mod stream;
+#[cfg(test)]
+mod test_agent;
 #[cfg(test)]
 mod test_server;
 #[cfg(test)]
@@ -21,17 +31,19 @@ mod tests;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use dadb_core::{SshAuth, SshConfig, SshFailure, Tunnel, TunnelStream, tr};
-use russh::{ChannelOpenFailure, Disconnect};
+use dadb_core::{SshConfig, SshFailure, Tunnel, TunnelStream, tr};
+use russh::Disconnect;
 use tokio::sync::{oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 
+pub use agent::AGENT_TIMEOUT;
 pub use known_hosts::KnownHostsFile;
 pub use login::LOGIN_TIMEOUT;
 
+use crate::agent::AgentPlaces;
 use crate::link::Link;
-use crate::login::{Login, Session};
+use crate::login::{Login, Role, Server, Session, forward_failure};
 
 /// 세션이 닫힌 것을 먼저 보고 끊긴 까닭을 기다리는 시간. 까닭은 세션이 끝나며 곧 온다.
 const REASON_WAIT: Duration = Duration::from_secs(1);
@@ -41,23 +53,33 @@ const REASON_WAIT: Duration = Duration::from_secs(1);
 ///
 /// # Errors
 ///
-/// 키 파일을 읽지 못하거나, 서버에 닿지 못하거나, 호스트 키를 믿을 수 없거나, 인증이 거절되면 [`SshFailure`].
+/// 키 파일을 읽지 못하거나, 에이전트를 쓸 수 없거나, 서버에 닿지 못하거나, 호스트 키를 믿을 수 없거나, 인증이 거절되면
+/// [`SshFailure`]. 점프 서버에서 난 것은 [`SshFailure::AtJump`]로 감싼다.
 pub async fn open(
     config: SshConfig,
     known_hosts: Vec<KnownHostsFile>,
 ) -> Result<SshTunnel, SshFailure> {
-    let key = match &config.auth {
-        SshAuth::KeyFile { path, passphrase } => {
-            Some(Arc::new(key_file::load_key(path, passphrase).await?))
-        }
-        SshAuth::Password(_) => None,
-    };
+    open_with(config, known_hosts, AgentPlaces::of_this_pc()).await
+}
+
+/// 에이전트를 `agents`에서 찾는 [`open`]. 시험은 이 PC의 에이전트를 쓰지 않는다.
+async fn open_with(
+    config: SshConfig,
+    known_hosts: Vec<KnownHostsFile>,
+    agents: AgentPlaces,
+) -> Result<SshTunnel, SshFailure> {
+    // 키 파일의 문제는 어느 서버에도 닿기 전에 알린다.
+    let mut jumps = Vec::with_capacity(config.jumps.len());
+    for jump in config.jumps {
+        jumps.push(Server::prepare(jump, Role::Jump).await?);
+    }
     let link = Link::new();
     let login = Login {
-        config,
-        key,
+        jumps,
+        server: Server::prepare(config.server, Role::Target).await?,
         known_hosts: known_hosts.into(),
         link: Arc::clone(&link),
+        agents,
     };
     let data = Arc::new(login.run().await?);
     let (control_ready, control) = watch::channel(None);
@@ -270,15 +292,6 @@ async fn control_session(core: &TunnelCore) -> Result<Arc<Session>, SshFailure> 
 
 async fn open_failure(err: russh::Error, link: &Link, host: &str, port: u16) -> SshFailure {
     match err {
-        russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited) => {
-            SshFailure::ForwardingRefused
-        }
-        russh::Error::ChannelOpenFailure(ChannelOpenFailure::ConnectFailed) => {
-            SshFailure::TargetUnreachable {
-                host: host.to_owned(),
-                port,
-            }
-        }
         // 세션이 끝났다. 보낼 곳이 먼저 닫히고 까닭이 곧 온다.
         russh::Error::SendError | russh::Error::Disconnect | russh::Error::RecvError => {
             match timeout(REASON_WAIT, link.lost()).await {
@@ -286,6 +299,6 @@ async fn open_failure(err: russh::Error, link: &Link, host: &str, port: u16) -> 
                 Err(_) => SshFailure::Other(Box::new(err)),
             }
         }
-        err => SshFailure::Other(Box::new(err)),
+        err => forward_failure(err, host, port),
     }
 }
