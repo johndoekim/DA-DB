@@ -69,8 +69,9 @@ pub use recent::{
     same_path, write_recent_files,
 };
 pub use settings::{
-    CompletionSettings, ExportSettings, LanguageSetting, LoadedSettings, SETTINGS_FILE,
-    SETTINGS_VERSION, Settings, SettingsProblem, UpdateSettings, read_settings, write_settings,
+    CompletionSettings, DisplaySettings, ExportSettings, FontSetting, FontSize, LanguageSetting,
+    LoadedSettings, SETTINGS_FILE, SETTINGS_VERSION, Settings, SettingsProblem, ThemeSetting,
+    UpdateSettings, read_settings, write_settings,
 };
 pub use ssh::{
     JumpProfile, JumpServers, JumpSlot, MAX_JUMPS, SSH_DEFAULT_PORT, Shift, SshAuthKind,

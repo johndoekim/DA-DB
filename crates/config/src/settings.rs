@@ -1,7 +1,7 @@
 //! 앱 설정 파일(`settings.toml`, #84).
 //!
 //! 묶음마다 표 하나를 둔다(`[completion]`, 형식 2의 `[export]`, 형식 3의 `[update]`, 형식 4의 `[ui]`, 형식 5의
-//! `[tool_folders]`, 형식 6의 `[[snippets]]`, 형식 7의 `[shortcuts]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은
+//! `[tool_folders]`, 형식 6의 `[[snippets]]`, 형식 7의 `[shortcuts]`, 형식 8의 `[display]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은
 //! 설정이 생기기 전의 동작이다.
 //!
 //! 호환 규칙은 연결 목록과 같다. 칸을 더할 때마다 [`SETTINGS_VERSION`]을 올린다. 더 높은 버전이나 모르는 칸이 있는
@@ -13,7 +13,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode, Snippet};
+use dadb_core::{
+    CsvEncoding, CsvSeparator, DateStyle, DigitGrouping, DisplayFormat, ExportFormat,
+    KeywordCaseMode, Snippet,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::replace_file;
@@ -21,7 +24,7 @@ use crate::workspace::replace_file;
 /// 설정 파일 이름(설정 폴더 바로 아래).
 pub const SETTINGS_FILE: &str = "settings.toml";
 /// 이 빌드가 쓰는 설정 파일 형식 버전.
-pub const SETTINGS_VERSION: u32 = 7;
+pub const SETTINGS_VERSION: u32 = 8;
 
 /// 앱 설정.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -41,6 +44,73 @@ pub struct Settings {
     /// 사용자가 바꾼 단축키(형식 7). 명령의 이름마다 키 목록이다. 빈 목록은 키를 지운 것이고, 바꾸지 않은 명령은 없다.
     /// 앱이 모르는 이름과 읽을 수 없는 키도 그대로 두었다가 다시 적는다.
     pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// 테마, 글자, 날짜와 숫자의 형식(형식 8)
+    pub display: DisplaySettings,
+}
+
+/// 화면에 보이는 모양(#189). 기본값은 설정이 생기기 전의 모양이다.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DisplaySettings {
+    /// 밝게와 어둡게
+    pub theme: ThemeSetting,
+    /// SQL 에디터의 글자
+    pub editor: FontSetting,
+    /// 결과 표의 글자
+    pub results: FontSetting,
+    /// 결과 표에 보이는 날짜와 숫자의 형식
+    pub format: DisplayFormat,
+}
+
+/// 밝은 테마와 어두운 테마 가운데 쓸 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeSetting {
+    /// OS의 설정을 따른다.
+    #[default]
+    System,
+    /// 늘 밝게
+    Light,
+    /// 늘 어둡게
+    Dark,
+}
+
+/// 글꼴과 크기. 정하지 않은 것은 앱의 기본값이다.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FontSetting {
+    /// 글꼴 이름
+    pub family: Option<String>,
+    /// 글자 크기
+    pub size: Option<FontSize>,
+}
+
+/// 글자 크기. [`FontSize::MIN`]부터 [`FontSize::MAX`]까지다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FontSize(u8);
+
+impl FontSize {
+    /// 가장 작은 크기
+    pub const MIN: Self = Self(8);
+    /// 가장 큰 크기
+    pub const MAX: Self = Self(32);
+
+    /// 범위 밖이면 `None`이다.
+    #[must_use]
+    pub fn new(size: u8) -> Option<Self> {
+        (Self::MIN.0..=Self::MAX.0)
+            .contains(&size)
+            .then_some(Self(size))
+    }
+
+    /// 픽셀 수.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// `steps`만큼 키운다(음수면 줄인다). 가장 작은 크기와 큰 크기에서 멈춘다.
+    #[must_use]
+    pub fn stepped(self, steps: i8) -> Self {
+        Self(self.0.saturating_add_signed(steps)).clamp(Self::MIN, Self::MAX)
+    }
 }
 
 /// 화면 글의 언어 설정(#152). 앱을 켤 때 읽어 켜져 있는 동안 쓴다.
@@ -164,6 +234,140 @@ struct SettingsFile {
     /// 형식 6까지는 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     shortcuts: Option<BTreeMap<String, Vec<String>>>,
+    /// 형식 7까지는 없다.
+    display: Option<DisplayFile>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct DisplayFile {
+    theme: ThemeFile,
+    date: DateFile,
+    digits: DigitsFile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editor_font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editor_size: Option<FontSizeFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    results_font: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    results_size: Option<FontSizeFile>,
+}
+
+/// 범위 밖의 크기는 읽을 때 거절한다.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+struct FontSizeFile(FontSize);
+
+impl TryFrom<u8> for FontSizeFile {
+    type Error = &'static str;
+
+    fn try_from(size: u8) -> Result<Self, Self::Error> {
+        FontSize::new(size)
+            .map(Self)
+            .ok_or("font size out of range")
+    }
+}
+
+impl From<FontSizeFile> for u8 {
+    fn from(file: FontSizeFile) -> Self {
+        file.0.get()
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ThemeFile {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+enum DateFile {
+    #[default]
+    #[serde(rename = "yyyy-mm-dd")]
+    Dash,
+    #[serde(rename = "yyyy.mm.dd")]
+    Dot,
+    #[serde(rename = "yyyy/mm/dd")]
+    Slash,
+    #[serde(rename = "dd/mm/yyyy")]
+    DayFirst,
+    #[serde(rename = "mm/dd/yyyy")]
+    MonthFirst,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DigitsFile {
+    #[default]
+    None,
+    Comma,
+    Space,
+}
+
+impl From<DisplaySettings> for DisplayFile {
+    fn from(settings: DisplaySettings) -> Self {
+        Self {
+            theme: match settings.theme {
+                ThemeSetting::System => ThemeFile::System,
+                ThemeSetting::Light => ThemeFile::Light,
+                ThemeSetting::Dark => ThemeFile::Dark,
+            },
+            date: match settings.format.date {
+                DateStyle::Dash => DateFile::Dash,
+                DateStyle::Dot => DateFile::Dot,
+                DateStyle::Slash => DateFile::Slash,
+                DateStyle::DayFirst => DateFile::DayFirst,
+                DateStyle::MonthFirst => DateFile::MonthFirst,
+            },
+            digits: match settings.format.digits {
+                DigitGrouping::None => DigitsFile::None,
+                DigitGrouping::Comma => DigitsFile::Comma,
+                DigitGrouping::Space => DigitsFile::Space,
+            },
+            editor_font: settings.editor.family,
+            editor_size: settings.editor.size.map(FontSizeFile),
+            results_font: settings.results.family,
+            results_size: settings.results.size.map(FontSizeFile),
+        }
+    }
+}
+
+impl From<DisplayFile> for DisplaySettings {
+    fn from(file: DisplayFile) -> Self {
+        Self {
+            theme: match file.theme {
+                ThemeFile::System => ThemeSetting::System,
+                ThemeFile::Light => ThemeSetting::Light,
+                ThemeFile::Dark => ThemeSetting::Dark,
+            },
+            editor: FontSetting {
+                family: file.editor_font,
+                size: file.editor_size.map(|size| size.0),
+            },
+            results: FontSetting {
+                family: file.results_font,
+                size: file.results_size.map(|size| size.0),
+            },
+            format: DisplayFormat {
+                date: match file.date {
+                    DateFile::Dash => DateStyle::Dash,
+                    DateFile::Dot => DateStyle::Dot,
+                    DateFile::Slash => DateStyle::Slash,
+                    DateFile::DayFirst => DateStyle::DayFirst,
+                    DateFile::MonthFirst => DateStyle::MonthFirst,
+                },
+                digits: match file.digits {
+                    DigitsFile::None => DigitGrouping::None,
+                    DigitsFile::Comma => DigitGrouping::Comma,
+                    DigitsFile::Space => DigitGrouping::Space,
+                },
+            },
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -419,6 +623,7 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
         || (version < 5 && file.tool_folders.is_some())
         || (version < 6 && file.snippets.is_some())
         || (version < 7 && file.shortcuts.is_some())
+        || (version < 8 && file.display.is_some())
     {
         return Err(SettingsProblem::Invalid);
     }
@@ -432,6 +637,7 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
             .snippets
             .map(|snippets| snippets.into_iter().map(Snippet::from).collect()),
         shortcuts: file.shortcuts.unwrap_or_default(),
+        display: file.display.unwrap_or_default().into(),
     })
 }
 
@@ -481,6 +687,7 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
             .as_ref()
             .map(|snippets| snippets.iter().cloned().map(SnippetFile::from).collect()),
         shortcuts: (!settings.shortcuts.is_empty()).then(|| settings.shortcuts.clone()),
+        display: Some(settings.display.clone().into()),
     })
     .map_err(io::Error::other)?;
     replace_file(&config_dir.join(SETTINGS_FILE), text.as_bytes())
@@ -491,11 +698,15 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use dadb_core::{CsvEncoding, CsvSeparator, ExportFormat, KeywordCaseMode, Snippet};
+    use dadb_core::{
+        CsvEncoding, CsvSeparator, DateStyle, DigitGrouping, DisplayFormat, ExportFormat,
+        KeywordCaseMode, Snippet,
+    };
 
     use super::{
-        CompletionSettings, ExportSettings, LanguageSetting, LoadedSettings, SETTINGS_FILE,
-        Settings, SettingsProblem, UpdateSettings, read_settings, write_settings,
+        CompletionSettings, DisplaySettings, ExportSettings, FontSetting, FontSize,
+        LanguageSetting, LoadedSettings, SETTINGS_FILE, Settings, SettingsProblem, ThemeSetting,
+        UpdateSettings, read_settings, write_settings,
     };
 
     fn changed() -> Settings {
@@ -529,6 +740,21 @@ mod tests {
                 ("tab.close".to_owned(), Vec::new()),
             ]
             .into(),
+            display: DisplaySettings {
+                theme: ThemeSetting::Dark,
+                editor: FontSetting {
+                    family: Some("D2Coding".to_owned()),
+                    size: FontSize::new(15),
+                },
+                results: FontSetting {
+                    family: Some("맑은 고딕".to_owned()),
+                    size: Some(FontSize::MIN),
+                },
+                format: DisplayFormat {
+                    date: DateStyle::DayFirst,
+                    digits: DigitGrouping::Comma,
+                },
+            },
         }
     }
 
@@ -560,7 +786,7 @@ mod tests {
         assert_eq!(loaded.settings, changed());
         assert!(loaded.writable());
         let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(text.starts_with("version = 7\n"), "{text}");
+        assert!(text.starts_with("version = 8\n"), "{text}");
         assert!(text.contains("keyword_case = \"lower\""), "{text}");
 
         write_settings(dir.path(), &Settings::default()).unwrap();
@@ -708,6 +934,58 @@ mod tests {
         assert_eq!(old.settings.shortcuts.len(), 0);
     }
 
+    /// 고를 수 있는 모양은 모두 파일을 오가도 그대로다. 정하지 않은 글꼴과 크기는 적지 않는다.
+    #[test]
+    fn display_choices_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let themes = [
+            ThemeSetting::System,
+            ThemeSetting::Light,
+            ThemeSetting::Dark,
+        ]
+        .map(|theme| DisplaySettings {
+            theme,
+            ..DisplaySettings::default()
+        });
+        let with_format = |format| DisplaySettings {
+            format,
+            ..DisplaySettings::default()
+        };
+        let dates = DateStyle::ALL.map(|date| {
+            with_format(DisplayFormat {
+                date,
+                ..DisplayFormat::default()
+            })
+        });
+        let digits = DigitGrouping::ALL.map(|digits| {
+            with_format(DisplayFormat {
+                digits,
+                ..DisplayFormat::default()
+            })
+        });
+        for display in themes.into_iter().chain(dates).chain(digits) {
+            let settings = Settings {
+                display,
+                ..Settings::default()
+            };
+            write_settings(dir.path(), &settings).unwrap();
+            assert_eq!(read_settings(dir.path()).settings, settings);
+        }
+        let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(!text.contains("_font") && !text.contains("_size"), "{text}");
+    }
+
+    #[test]
+    fn font_size_stays_in_range() {
+        assert_eq!(FontSize::new(7), None);
+        assert_eq!(FontSize::new(33), None);
+        let size = FontSize::new(14).unwrap();
+        assert_eq!(size.stepped(1).get(), 15);
+        assert_eq!(size.stepped(-1).get(), 13);
+        assert_eq!(FontSize::MAX.stepped(1), FontSize::MAX);
+        assert_eq!(FontSize::MIN.stepped(-1), FontSize::MIN);
+    }
+
     /// 형식 4는 앞의 값을 지키고 백업 도구의 폴더는 비어 있다.
     #[test]
     fn version_4_file_keeps_values() {
@@ -767,8 +1045,8 @@ mod tests {
         let path = dir.path().join(SETTINGS_FILE);
         let cases = [
             (
-                "version = 8\n[completion]\nauto_popup = false\nnew_thing = 1\n",
-                SettingsProblem::NewerVersion { found: 8 },
+                "version = 9\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::NewerVersion { found: 9 },
             ),
             (
                 "version = 5\n[[snippets]]\nname = \"a\"\nbody = \"b\"\n",
@@ -784,6 +1062,18 @@ mod tests {
             ),
             (
                 "version = 7\n[shortcuts]\n\"sql.run\" = \"ctrl-r\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 7\n[display]\ntheme = \"dark\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 8\n[display]\ntheme = \"blue\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 8\n[display]\neditor_size = 33\n",
                 SettingsProblem::Invalid,
             ),
             (
