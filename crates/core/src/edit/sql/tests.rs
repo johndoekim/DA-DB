@@ -56,6 +56,7 @@ fn schema_of(dialect: SqlDialect) -> &'static str {
         MySql => "db",
         Sqlite => "main",
         SqlDialect::SqlServer => "dbo",
+        SqlDialect::ClickHouse => "default",
     }
 }
 

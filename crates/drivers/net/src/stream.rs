@@ -1,15 +1,19 @@
-//! 서버와 주고받는 바이트 흐름. 처음에는 평문이고, TLS 요청을 보낸 뒤에는 TLS다.
+//! 서버와 주고받는 바이트 흐름. 평문이거나 TLS다.
 
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use dadb_driver_net::NetStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::client::TlsStream;
 
-pub(crate) enum Stream {
+use crate::dial::NetStream;
+
+/// 평문이나 TLS로 된 연결.
+pub enum Stream {
+    /// 암호화하지 않은 연결.
     Plain(NetStream),
+    /// 핸드셰이크를 마친 TLS 연결.
     Tls(Box<TlsStream<NetStream>>),
 }
 

@@ -62,9 +62,10 @@ impl ValueSearch {
     pub fn count_sql(&self) -> String {
         let (top, limit) = match self.dialect {
             SqlDialect::SqlServer => (format!("TOP ({VALUE_ROWS}) "), String::new()),
-            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => {
-                (String::new(), format!(" LIMIT {VALUE_ROWS}"))
-            }
+            SqlDialect::Postgres
+            | SqlDialect::MySql
+            | SqlDialect::Sqlite
+            | SqlDialect::ClickHouse => (String::new(), format!(" LIMIT {VALUE_ROWS}")),
         };
         let mut sql = "SELECT COUNT(*)".to_owned();
         for (_, condition) in &self.columns {

@@ -80,6 +80,17 @@ impl From<SaveFailure> for ImportFailure {
     }
 }
 
+impl ImportFailure {
+    /// 실패한 묶음의 행이 하나도 들어가지 않은 것이 분명한지. 취소했거나 연결이 끊겼으면 서버가 이미 넣었을 수 있다.
+    fn adds_nothing(&self) -> bool {
+        match self {
+            Self::Rows { error, .. } => !matches!(error, QueryError::ConnectionLost(_)),
+            Self::Feed(_) => true,
+            Self::Cancelled | Self::Transaction(_) => false,
+        }
+    }
+}
+
 impl ImportError {
     /// 시작하기 전에 취소했다.
     pub fn cancelled() -> Box<Self> {
@@ -121,11 +132,12 @@ pub(super) async fn import(
                 undo,
             })
         })?;
-    let inserted = insert_all(connection, run, &mut job, exchange).await;
+    let mut rows = 0;
+    let inserted = insert_all(connection, run, &mut job, &mut rows, exchange).await;
     // 세션의 설정은 되돌리기와 상관없이 남으므로 어느 쪽이든 돌려놓는다. 커밋하면 세션을 바꿀 문장이 새 트랜잭션을 여는
     // DB가 있어 커밋보다 먼저 한다.
     let failure = match inserted {
-        Ok((rows, inserted)) => {
+        Ok(inserted) => {
             restore(connection, run, &job, exchange).await;
             match close_wrap(connection, run, wrap, exchange).await {
                 Ok(outcome) => {
@@ -140,7 +152,10 @@ pub(super) async fn import(
         }
         Err(failure) => failure,
     };
-    let undo = undo_save(connection, run, wrap, exchange).await;
+    let undo = match undo_save(connection, run, wrap, exchange).await {
+        Undo::NoTransaction if rows == 0 && failure.adds_nothing() => Undo::Nothing,
+        undo => undo,
+    };
     restore(connection, run, &job, exchange).await;
     Err(Box::new(ImportError { failure, undo }))
 }
@@ -157,13 +172,14 @@ async fn restore(
     }
 }
 
-/// 모든 묶음을 넣는다. 보낸 행과 서버가 넣었다고 알린 행을 준다.
+/// 모든 묶음을 넣는다. 서버가 넣었다고 알린 행을 준다. `rows`에는 보낸 행을 더한다.
 async fn insert_all(
     connection: &mut dyn Connection,
     run: RunId,
     job: &mut ImportJob,
+    rows: &mut u64,
     exchange: &Exchange<'_>,
-) -> Result<(u64, Option<u64>), ImportFailure> {
+) -> Result<Option<u64>, ImportFailure> {
     if let Some(before) = &job.before {
         match send_save_sql(connection, (run, before), SaveStep::Forward, exchange).await {
             Ok(Ok(_)) => {}
@@ -184,7 +200,7 @@ async fn insert_all(
         guard: StatementGuard::new(exchange.close_rule.dialect),
         exchange,
     };
-    let (mut rows, mut inserted) = (0, Some(0));
+    let mut inserted = Some(0);
     loop {
         // 느린 디스크나 네트워크 드라이브를 기다리는 동안에도 취소할 수 있다.
         // 취소가 먼저다. 다른 DB에서 읽던 쪽(#170)도 함께 취소돼 길이 닫혔을 수 있다.
@@ -195,7 +211,7 @@ async fn insert_all(
         };
         let read = match next {
             Some(FeedStep::Batch(read)) => read,
-            Some(FeedStep::End) => return Ok((rows, inserted)),
+            Some(FeedStep::End) => return Ok(inserted),
             Some(FeedStep::Failed(error)) => return Err(ImportFailure::Feed(error)),
             None => return Err(ImportFailure::Feed(FeedError::Stopped)),
         };
@@ -208,10 +224,10 @@ async fn insert_all(
                 return Err(parts.find_row(&read.batch, error).await);
             }
         }
-        rows += read.batch.row_count() as u64;
+        *rows += read.batch.row_count() as u64;
         exchange.send(SessionEvent::Importing {
             run,
-            rows,
+            rows: *rows,
             read: read.read,
         });
     }

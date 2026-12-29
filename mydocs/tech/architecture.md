@@ -18,12 +18,13 @@ crates/
   config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50), 앱 설정(settings.toml, #84), DBeaver 가져오기(dbeaver/, #74), 화면 배치(layout.toml, #85)
   ssh/          # dadb-ssh. SSH 터널(#29)과 SOCKS5 프록시(#184). 드라이버는 이 크레이트를 모르고 core의 Tunnel만 안다
   drivers/
-    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite, sqlserver)
+    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite, sqlserver, clickhouse)
     net/        # dadb-driver-net. 네트워크 드라이버가 함께 쓰는 연결 맺기(TCP, SSH 터널)와 TLS 설정·인증서 실패 분류(#27, #29)
     postgres/   # dadb-driver-postgres
     mysql/      # dadb-driver-mysql. MySQL과 MariaDB(#27)
     sqlite/     # dadb-driver-sqlite. SQLite 파일(#28)
     sqlserver/  # dadb-driver-sqlserver. SQL Server(#76)
+    clickhouse/ # dadb-driver-clickhouse. ClickHouse(#185)
     ...         # DB별 구현(dadb-driver-*)
 ```
 
@@ -830,10 +831,11 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **app `csv_file.rs`**: 스레드 하나가 파일을 64 KB씩 읽어 인코딩을 풀고 묶음을 채널(`import_feed.rs`, 둘까지)에 넣는다. 서버가 느리면 읽기도 기다려 파일이 커도 메모리가 늘지 않는다. 끝은 `FileStep::End`로 알린다. 그것 없이 채널이 닫히면 읽던 스레드가 죽은 것이라 커밋하지 않고 되돌린다. 미리 본 뒤에 파일의 크기나 수정 시각이 바뀌었으면 넣지 않는다.
 - **app `session/import.rs`**: 에디터 연결에서 셀 편집 저장(위 "셀 편집")과 같은 방법으로 감싼다. 자동 커밋이면 트랜잭션을 열고 끝에 커밋한다. 수동 커밋이면 열어 두고, 이미 열린 트랜잭션이면 저장점 안에서 넣는다. 실패하거나 취소하면 모두 되돌린다.
 - **틀린 줄 찾기**: 서버는 묶음의 어느 행이 틀렸는지 알려 주지 않는다. 묶음을 반씩 나눠 다시 넣어 첫 행을 찾고, 그 뒤 모두 되돌린다. PostgreSQL은 문장마다 저장점(`StatementGuard`)을 둔다. 서버가 트랜잭션까지 버렸으면 더 넣어 보지 않고 줄의 범위로 알린다. 이어서 넣으면 바로 커밋되기 때문이다.
+- **값의 범위**(`import/limit.rs`의 `ValueLimit`, #185): ClickHouse의 `INSERT … VALUES`는 열에 담을 수 없는 수와 날짜를 거절하지 않고 바꿔 넣는다(`UInt8`에 300 → 44). 그래서 이 방언만 앱이 열의 타입 이름으로 범위를 정하고 벗어난 값을 줄 번호와 함께 막는다. 다른 방언은 서버가 거절하므로 보지 않는다. NULL을 받지 않는 열에 NULL을 넣어도 기본값이 들어가므로 시작하기 전에 알린다(`TargetNull::BecomesDefault`). 배열 안의 값과 `Decimal`의 넘는 소수 자리는 막지 않는다.
 - **자동 번호 열**에 파일의 번호를 넣으면 PostgreSQL은 `OVERRIDING SYSTEM VALUE`, SQL Server는 `SET IDENTITY_INSERT`를 쓴다. PostgreSQL의 시퀀스는 따라 오르지 않는다.
 - **app `csv_import.rs`**: 창의 내용(`CsvImportForm`). 테이블의 열은 트리 연결에 묻는다(`LoadTarget::ImportTarget`). 관계 정보에는 값 종류가 없어 행 없는 `SELECT`를 함께 실행한다. 고른 것이 바뀌면 앞의 세 줄을 다시 읽어 보이고, 읽지 못하는 값은 빨갛게 보인다.
 - **app `main_view/csv_import.rs`**: 넣는 동안 그 연결은 셀 편집을 저장할 때처럼 바쁘다(`LiveConnection::transfer`). 다른 실행, 저장, 커밋·롤백을 받지 않는다. 시작할 때 더 받을 행이 남은 결과를 닫는다. 에디터가 `USE`로 트리와 다른 DB를 쓰고 있으면 시작하지 않는다. 창에서 고른 테이블은 트리의 DB에 있기 때문이다. 넣는 동안 Esc와 닫기는 취소만 하고, 창은 되돌린 뒤에 닫을 수 있다.
-- **되돌리지 못하는 경우**: MySQL의 `MyISAM`처럼 트랜잭션이 없는 저장 엔진이면 시작하기 전에 알리고(`UndoSupport`), 실패하면 넣은 행이 남았다고 알린다. 커밋을 보낸 뒤 연결이 끊기면 저장됐는지 알 수 없다고 알린다.
+- **되돌리지 못하는 경우**: MySQL의 `MyISAM`이나 ClickHouse의 엔진처럼 트랜잭션이 없으면 시작하기 전에 알리고(`UndoSupport`), 실패하면 넣은 행이 남았다고 알린다. 커밋을 보낸 뒤 연결이 끊기면 저장됐는지 알 수 없다고 알린다.
 - **실행 기록**에는 `INSERT INTO 테이블 (열) VALUES (…)`와 행 수만 남긴다. 값과 파일 이름은 남기지 않는다.
 - 드라이버 시험 `tests/import.rs`가 여러 꼴로 쓴 값, 내보낸 파일을 다시 넣기, 틀린 행 찾기, 가장 큰 묶음, 자동 번호 열을 실제 서버에서 본다. 견본은 `crates/core/tests/common/import.rs`에 있다.
 
@@ -844,12 +846,13 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **core `import/convert.rs`**(순수): `kind_fit`이 두 열의 종류만 보고 그대로, 변환해서, 옮길 수 없음을 가른다. 창이 시작하기 전에 보인다. `copy_value`가 값 하나를 받는 열의 종류로 바꾼다. 값이 달라지면 바꾸지 않고 오류를 낸다(`3.5`를 정수 열에, 실수로 정확히 나타낼 수 없는 정수를 실수 열에). 소수 자리와 소수 초만 서버와 같은 규칙으로 반올림된다.
 - **core `import/copy.rs`**: `CopyField`가 보내는 열과 읽는 방법을 든다. 앱이 해석하지 않는 PostgreSQL 타입은 테이블에서 읽을 때 `::text`로 바꾼다. 쿼리 결과면 바꿀 수 없어 옮길 수 없다고 알린다. `copy_select`가 이은 열만 읽는 문장을 만든다.
 - **MySQL의 `TIMESTAMP`**는 시점을 담고 세션의 시간대로 보인다. 보이는 글을 옮기면 두 서버의 시간대가 다를 때 시점이 달라진다. 받는 열도 시점을 담으면 `UNIX_TIMESTAMP`로 읽고 `FROM_UNIXTIME`으로 넣는다. 쿼리 결과를 복사할 때는 문장을 바꾸지 않으므로 보이는 시각이 간다.
+- **ClickHouse의 `String`**은 글자가 아니라 바이트를 담는다. 바이너리 열과 서로 그대로 옮긴다(`TextInBinary`). UTF-8이면 드라이버가 글자로 주므로 바이너리 열에는 그 글의 바이트를 넣는다. 다른 DB의 글자 열과 바이너리 열은 옮길 수 없다고 알린다.
 - **app `session/read_out.rs`**: 보내는 세션이 문장을 실행해 받은 행을 받는 DB의 `INSERT` 묶음으로 바꾸고 채널에 넣는다. 받는 쪽이 느리면 읽기도 기다려 메모리는 묶음 몇 개를 넘지 않는다. 결과의 열이 창에서 고를 때와 다르면 넘기지 않는다. 문장이 끝까지 성공했을 때만 끝을 알린다. 취소하거나 연결을 버리면 서버의 답을 기다리지 않고 받는 쪽에 알려 바로 되돌린다.
 - **app `transfer.rs`**: CSV 가져오기 창과 함께 쓰는 것. 두 창은 `TransferForm`을 구현하고, 열 잇기 표와 진행, 결과의 글, 닫기 규칙을 나눠 쓴다. `Asked`는 트리 연결에 물은 것 하나의 상태다.
 - **app `copy_dialog.rs`**: 창의 내용(`CopyForm`). 받을 연결, 스키마, 테이블을 차례로 고른다. 목록은 받는 쪽의 트리 연결에 묻고, 앞의 것을 바꾸면 뒤의 조회를 거둔다. 이름이 같으면 저절로 고르고 잇는다. 받을 수 있는 연결이 여럿이면 저절로 고르지 않는다.
 - **app `main_view/copy.rs`**: 두 연결을 모두 검사하고 같은 실행 번호로 두 세션을 시작한다. 보내는 연결에 열린 트랜잭션이 있으면 시작하지 않는다. 읽기가 실패하거나 취소되면 PostgreSQL이 트랜잭션을 실패로 돌려 사용자의 변경을 잃기 때문이다. 두 연결은 저마다 끝날 때까지 바쁘다. 다 읽은 보내는 연결은 넣기가 끝나기 전에 풀린다. 창의 결과는 받는 세션이 알린다.
 - **실행 기록**은 연결마다 하나씩 남는다. 보내는 쪽은 읽은 문장과 행 수, 받는 쪽은 `INSERT INTO 테이블 (열) VALUES (…)`와 행 수다. 비밀번호 이름의 매개변수가 든 쿼리는 값을 뺀 글로 남긴다.
-- 드라이버 시험 `crates/drivers/registry/tests/copy.rs`가 다섯 서버의 모든 짝을 실제로 옮겨 견준다. MySQL과 MariaDB의 세션 시간대를 다르게 두고 시점이 같은지도 본다.
+- 드라이버 시험 `crates/drivers/registry/tests/copy.rs`가 여섯 서버의 모든 짝을 실제로 옮겨 견준다. MySQL과 MariaDB의 세션 시간대를 다르게 두고 시점이 같은지도 본다.
 
 ## 백업과 복원
 
@@ -906,6 +909,7 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 
 - **드라이버 `activity`**: 세션과 락 대기를 읽는다. 볼 권한이 없으면 실패하지 않고 볼 수 있는 것만 주며, 무엇을 못 보았는지 `hidden`과 `locks`로 알린다. PostgreSQL은 `pg_blocking_pids`가 서버의 락 표를 잠깐 잠그므로 락을 기다리는 세션에만 부른다. MySQL 8.0부터는 `performance_schema`, MariaDB와 MySQL 5.7은 `information_schema`에서 락을 읽는다.
 - **드라이버 `stop_session`**: PostgreSQL과 SQL Server는 세션 번호를 다시 쓴다. 번호와 연결한 시각(`SessionKey`)이 모두 맞는 세션만 멈추고, 맞지 않으면 `StopOutcome::Gone`이다. 견주기와 멈추기를 한 번에 보낸다. 나누면 그사이에 번호의 주인이 바뀔 수 있다.
+- **할 수 있는 일**(`SessionTools`): 연결이 세션을 끊을 수 있는지, 쿼리만 취소할 수 있는지, 둘 다인지 알린다. ClickHouse는 쉬는 세션이 없고 실행 중인 쿼리만 있어 `Cancel`이다(#185).
 - **app `sessions_view`**: 트리 연결에 묻는다. 자동 새로고침은 탭과 창이 보이는 동안에만 하고, 앞의 답이 온 뒤에 다음 시간을 센다. 고른 세션은 `SessionKey`로 따라가므로 순서가 바뀌거나 번호의 주인이 바뀌어도 다른 세션으로 옮겨 가지 않는다. 읽기 전용 연결에서는 보기만 한다.
 - **다른 사용자의 SQL**에는 비밀번호가 들어 있을 수 있다. 화면에만 보이고, `ServerSession`의 `Debug`는 SQL을 가린다. 로그나 파일에 남기는 코드를 더하지 않는다.
 - **시험**: 드라이버의 `tests/activity.rs`가 공통 본문(`crates/core/tests/common/activity.rs`)으로 실제 서버에서 락 대기를 만들어 누가 누구를 막는지 보고, 멈춘다.
@@ -1170,7 +1174,7 @@ commit = "auto"
 **DBeaver 가져오기**(#74, `config/src/dbeaver.rs`와 그 아래, `app/src/import_dialog.rs`): 정한 이유와 검토한 안은 [Task #74 수행계획서](../plans/task_74.md) 3절에 있다. 파일 형식은 DBeaver 문서와 소스(`DataSourceSerializerModern`)에서 확인했고 DBeaver 25.3.2의 실제 작업 공간으로 맞춰 봤다.
 - **읽는 파일**: 프로젝트의 `.dbeaver` 폴더(기본 `DBeaverData/workspace6/General/.dbeaver`. `DBeaverData`는 Windows `%APPDATA%`, Linux `$XDG_DATA_HOME`, macOS `~/Library` 아래)의 `data-sources.json`과 추가 저장소 `data-sources-<이름>.json`, 저장소마다 비밀번호 파일 `credentials-config.json`·`credentials-config-<이름>.json`이다. 사용자가 `DBeaverData`, 작업 공간, 프로젝트, `.dbeaver` 어느 것을 골라도 찾는다. 기본 위치는 앱을 시작할 때가 아니라 대화상자를 열 때 `dadb-io` 스레드에서 찾고(환경변수 `DADB_DBEAVER_DIR`가 있으면 그 폴더. 화면 캡처가 쓴다), 파일도 그 스레드에서 읽는다. 다른 저장소(백업 사본 등)에 이미 읽은 연결과 같은 id가 있으면 처음 것만 남기고 알린다(DBeaver 앱도 연결을 id로 하나만 둔다).
 - **비밀번호 파일**: AES-128-CBC(PKCS#7 채우기), DBeaver 소스의 고정 키, 파일 앞 16바이트가 IV다. 푼 바이트는 `Zeroizing`에, 비밀번호는 `Password`에 두고, 다 읽은 JSON 값(비밀번호 파일, 옛 판의 평문 비밀번호를 담을 수 있는 연결 파일, SSH 키 글을 담을 수 있는 처리기 속성)은 글을 0으로 덮는다. 비밀번호나 키 글을 담는 형에는 `Debug`가 없고, 오류 글은 고정 문구(파일 모양, 풀기, JSON)다(`serde_json` 오류 글은 값을 담을 수 있다). 파일이 없거나 풀지 못하면 그 저장소는 비밀번호 없이 읽고 대화상자 위에 알린다.
-- **바꾸기**(`plan_import`, 순수): DB는 대응 표(PostgreSQL·MySQL·SQLite·SQL Server)로 드라이버 id에 맞춘다. 표에 없거나 이 빌드에 없는 드라이버는 막는다. 프로필은 연결 대화상자와 같은 `build_profile`로 만들고, 검증 실패 글이 막힌 까닭이 된다. 연결 유형은 파일의 `connection-types` 정의를 따른다. DBeaver 앱은 기본 유형(`dev`, `test`, `prod`)도 사용자가 바꾼 값 그대로 적기 때문이다. 정의가 없는 기본 유형만 DBeaver의 처음 값을 쓴다. 실행 확인이나 데이터 변경 확인이 켜진 유형, id·이름에 `prod`·`운영`이 든 유형, 정의를 찾지 못한 사용자 유형은 운영 태그다(7절 "운영 DB를 눈에 띄게"를 놓치지 않는 쪽으로 둔다). 커밋은 `bootstrap.autocommit`, 없으면 유형의 자동 커밋이다. 읽기 전용은 그대로다. SSH는 비밀번호·키 파일·에이전트 방식과 켜진 점프 서버(`jumpServer{i}`, 다섯까지)를 비밀값과 함께 옮긴다(#183). DBeaver 안에 저장한 키, 설정이 빠졌거나 다섯을 넘는 점프 서버, 원격 주소 지정, 네트워크 프로필(`config-profile`, 설정이 연결 파일에 없다)은 막는다. SSH가 아닌 켜진 처리기는 이름에 `ssl`이 들면 TLS 처리기다. PostgreSQL의 `sslMode`(libpq 이름)는 그대로 옮긴다. MySQL은 `ssl.verify.server`(없으면 켜짐)이면 `인증서 검증(CA만)`, 아니면 `필수`다. CA 파일, 클라이언트 인증서, 키는 경로로 적힌 것만 옮긴다(#182, `plan/tls.rs`). 키 저장소, DBeaver 안에 저장한 내용, 상대 경로는 옮기지 못했다고 알린다. CA 파일이 없는 `인증서 검증(CA만)`은 `인증서 검증(전체)`(OS 인증서 저장소)로 둔다. 검증하던 연결을 검증 없이 옮기지 않으려는 것이다. 프록시 처리기(`socks_proxy`)는 주소와 계정을 옮긴다(#184, `plan/proxy.rs`). DBeaver는 SOCKS4와 5를 가려 적지 않아 5로 옮긴다. 그 밖의 켜진 처리기는 막는다. 비밀번호는 `save-password`이고 값이 있고 키체인을 쓸 수 있을 때만 키체인, 아니면 "연결할 때 묻기"다. 옮기지 않은 설정(드라이버 속성, 시작 설정, 인증 방식)은 행 알림으로 보인다.
+- **바꾸기**(`plan_import`, 순수): DB는 대응 표(PostgreSQL·MySQL·SQLite·SQL Server·ClickHouse)로 드라이버 id에 맞춘다. 표에 없거나 이 빌드에 없는 드라이버는 막는다. 프로필은 연결 대화상자와 같은 `build_profile`로 만들고, 검증 실패 글이 막힌 까닭이 된다. 연결 유형은 파일의 `connection-types` 정의를 따른다. DBeaver 앱은 기본 유형(`dev`, `test`, `prod`)도 사용자가 바꾼 값 그대로 적기 때문이다. 정의가 없는 기본 유형만 DBeaver의 처음 값을 쓴다. 실행 확인이나 데이터 변경 확인이 켜진 유형, id·이름에 `prod`·`운영`이 든 유형, 정의를 찾지 못한 사용자 유형은 운영 태그다(7절 "운영 DB를 눈에 띄게"를 놓치지 않는 쪽으로 둔다). 커밋은 `bootstrap.autocommit`, 없으면 유형의 자동 커밋이다. 읽기 전용은 그대로다. SSH는 비밀번호·키 파일·에이전트 방식과 켜진 점프 서버(`jumpServer{i}`, 다섯까지)를 비밀값과 함께 옮긴다(#183). DBeaver 안에 저장한 키, 설정이 빠졌거나 다섯을 넘는 점프 서버, 원격 주소 지정, 네트워크 프로필(`config-profile`, 설정이 연결 파일에 없다)은 막는다. SSH가 아닌 켜진 처리기는 이름에 `ssl`이 들면 TLS 처리기다. PostgreSQL의 `sslMode`(libpq 이름)는 그대로 옮긴다. MySQL은 `ssl.verify.server`(없으면 켜짐)이면 `인증서 검증(CA만)`, 아니면 `필수`다. CA 파일, 클라이언트 인증서, 키는 경로로 적힌 것만 옮긴다(#182, `plan/tls.rs`). 키 저장소, DBeaver 안에 저장한 내용, 상대 경로는 옮기지 못했다고 알린다. CA 파일이 없는 `인증서 검증(CA만)`은 `인증서 검증(전체)`(OS 인증서 저장소)로 둔다. 검증하던 연결을 검증 없이 옮기지 않으려는 것이다. 프록시 처리기(`socks_proxy`)는 주소와 계정을 옮긴다(#184, `plan/proxy.rs`). DBeaver는 SOCKS4와 5를 가려 적지 않아 5로 옮긴다. 그 밖의 켜진 처리기는 막는다. 비밀번호는 `save-password`이고 값이 있고 키체인을 쓸 수 있을 때만 키체인, 아니면 "연결할 때 묻기"다. 옮기지 않은 설정(드라이버 속성, 시작 설정, 인증 방식)은 행 알림으로 보인다.
 - **더하기**(`apply_import`): 고른 연결만 더한다. 폴더는 DBeaver 경로대로 맨 위부터 찾고 없으면 만든다(같은 위 폴더의 같은 이름은 다시 쓴다). 같은 이름의 연결이 있는 행은 처음에 고르지 않고, 고르면 `이름 (2)`부터 빈 번호를 붙인다. DBeaver 안에서 이름이 겹치는 행끼리는 골라 둔 채 함께 고르면 번호가 붙는다고 알린다. 파일에 한 번 쓰고 연결마다 키체인 일을 한다(파일 저장이 실패하면 아래 "파일 저장이 실패한 변경의 키체인 일"과 같다).
 - **화면**: 패널 머리글 `⋯` 메뉴의 `DBeaver에서 가져오기…`와 빈 목록의 `DBeaver에서 가져오기` 버튼(목록을 고칠 수 없으면 꺼지거나 없다). 대화상자는 행마다 고르기 칸, 이름, `운영`·`읽기 전용` 표시, `DB · 폴더 / 경로`, 알림이나 막힌 까닭을 보인다. `다른 폴더…`로 다른 작업 공간을 읽는다. 가져오면 알림을 띄우고 가져온 연결이 든 폴더를 펼친다. 읽은 목록(비밀번호 포함)은 대화상자 폼만 들어 닫으면 버려진다.
 
@@ -1550,7 +1554,7 @@ body = "SELECT * FROM ${테이블};"
   - `MERGE`는 잡지 않는다. 늘 `ON` 조건이 있어 "WHERE 없는" 문장이 아니다.
   - 판별은 PostgreSQL 기본값 `standard_conforming_strings = on`을 기준으로 한다.
   - 그래서 운영 DB는 읽기 전용 연결로 막는다.
-- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. `SqlDialect::Postgres`, `SqlDialect::MySql`(MySQL과 MariaDB, #27), `SqlDialect::Sqlite`(#28), `SqlDialect::SqlServer`(#76)가 있다.
+- **방언**: `Driver::dialect()`가 알려 주고 화면은 넘기기만 한다. `SqlDialect::Postgres`, `SqlDialect::MySql`(MySQL과 MariaDB, #27), `SqlDialect::Sqlite`(#28), `SqlDialect::SqlServer`(#76), `SqlDialect::ClickHouse`(#185)가 있다.
 - **MySQL 방언**(#27, [수행계획서](../plans/task_27.md) 3.9절): MySQL 기본 `sql_mode`(백슬래시 이스케이프 켬, `ANSI_QUOTES` 끔)를 기준으로 한다. 낱말 나누기는 `core/src/sql_check/lexer/mysql.rs`다.
   - 문자열 `'…'`·`"…"`(백슬래시 이스케이프, 겹친 따옴표, `_utf8mb4'…'`·`X'…'`·`B'…'`·`N'…'` 접두어), 백틱 식별자, 주석 `#`·`-- `·`/* */`. 실행 주석(`/*! … */`, `/*!80000 … */`, MariaDB `/*M! … */`)은 서버가 실행하므로 안을 코드로 판별한다.
   - 저장 프로그램(`CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT`의 `BEGIN … END`, MariaDB `BEGIN NOT ATOMIC`) 안의 `;`에서는 나누지 않는다. 문장을 시작하는 그냥 `BEGIN`은 트랜잭션 시작이다.
@@ -1585,6 +1589,12 @@ body = "SELECT * FROM ${테이블};"
     - 다른 서버로 보내는 글: 네 부분 이름(`서버.DB.스키마.이름`)의 `EXEC`, `EXEC … AT`, 조회로 읽히지 않는 글을 넘긴 `OPENQUERY`·`OPENROWSET`.
   - 따옴표는 `[…]`이고, 보통 글자이면서 예약어가 아닌 이름은 그대로 둔다. 미리 보기 SQL은 `SELECT TOP (200) * FROM dbo.[Order];`다.
   - `CREATE`·`ALTER` `PROCEDURE`·`FUNCTION`·`TRIGGER`·`VIEW`는 앞뒤의 주석까지 보낸다(#77). 서버가 만든 글을 통째로 저장하므로, 첫 낱말부터 보내면 위에 적은 머리말이 저장할 때마다 사라진다. 커서가 그 본문 안일 때 문장을 넣으면 앞에 `GO` 줄을 붙인다.
+- **ClickHouse 방언**(#185, [수행계획서](../plans/task_185.md)): 낱말 나누기는 `core/src/sql_check/lexer/clickhouse.rs`다. 26.12에서 확인했다.
+  - 문자열 `'…'`(백슬래시 이스케이프, `''`)·`x'…'`·`b'…'`·`$태그$…$태그$`, 식별자 `` `…` ``·`"…"`(백슬래시 이스케이프), 주석 `--`·`//`·`# `·`#!`·`/* */`(겹친다). `{이름:타입}`은 서버의 매개변수라 건드리지 않고 `:이름`만 앱의 매개변수다. `?`는 연산자다.
+  - `ALTER TABLE … DELETE`와 `UPDATE`를 `DELETE`와 `UPDATE`로 본다. 문법이 `WHERE`를 반드시 쓰게 해 `WHERE 1`처럼 늘 참인 조건도 `WHERE` 없는 것으로 본다.
+  - `WITH … SELECT`와 `FROM t SELECT …`는 읽기 문장이다.
+  - 함수와 타입 이름은 대소문자를 가린다. 자동완성과 정리가 이름의 대소문자를 바꾸지 않는다.
+  - **트랜잭션이 없다**(`has_transactions`가 거짓). 화면은 DB의 이름을 보지 않고 이 값으로 수동 커밋과 셀 편집을 뺀다. 테이블을 만들고 고치는 화면은 `DesignFeature::Tables`로 뺀다.
 - **MySQL `DELIMITER`**(#76, 27-7): 줄 처음의 `DELIMITER 글자`를 구분 줄로 알아듣고 서버에 보내지 않는다. 그 뒤로는 그 글자에서 나눈다.
 
 **읽기 전용 연결**(`ConnectionConfig.access`)
@@ -1673,8 +1683,8 @@ Ctrl+Enter ─▶ check_run(SQL, 방언, 접근 방식, 실행 중인 SQL)
 |---|---|---|
 | `Date(i32)` | 1970-01-01부터의 일 수. 천문 연도(0년 = 기원전 1년) | `2026-11-21`, 기원전은 `0044-03-15 BC` |
 | `Time(i64)` | 자정부터의 100나노초 눈금, `24:00:00`까지(#76) | `13:45:30.12`(끝의 0은 뺀다) |
-| `Timestamp { micros, tick }` | 시간대 없는 날짜·시각, epoch부터의 마이크로초와 그 아래 100나노초 자리. 100나노초로만 세면 먼 연도가 `i64`를 넘는다(#76) | `2026-11-21 02:02:53.123456`, 일곱째 자리가 있으면 `.1234567` |
-| `TimestampTz { micros, tick, offset_minutes }` | UTC 기준 epoch부터의 시각과, DB가 값마다 저장하는 오프셋(SQL Server `datetimeoffset`, #76) | 값에 오프셋이 있으면 그 오프셋으로, 없으면 PC 시간대로 바꿔 붙인다: `2026-11-21 11:02:53.123456+09`, `+05:30`, `+00:19:32`(아래 "시간대") |
+| `Timestamp { micros, nanos }` | 시간대 없는 날짜·시각, epoch부터의 마이크로초와 그 아래 나노초 자리. 나노초로만 세면 먼 연도가 `i64`를 넘는다(#76, #185) | `2026-11-21 02:02:53.123456`, 그 아래 자리가 있으면 `.1234567`, `.123456789` |
+| `TimestampTz { micros, nanos, offset_minutes }` | UTC 기준 epoch부터의 시각과, DB가 값마다 저장하는 오프셋(SQL Server `datetimeoffset`, #76) | 값에 오프셋이 있으면 그 오프셋으로, 없으면 PC 시간대로 바꿔 붙인다: `2026-11-21 11:02:53.123456+09`, `+05:30`, `+00:19:32`(아래 "시간대") |
 | `TimeTz { time, offset_seconds }` | 하루 안의 시각과 값에 든 UTC 오프셋 | `12:00:00+09`. PC 시간대로 바꾸지 않는다 |
 | `Interval { months, days, micros }` | 월, 일, 마이크로초를 따로 둔다(서로 바꾸지 않는다) | PostgreSQL 기본 형식(`IntervalStyle = postgres`): `1 year 2 mons 3 days 04:05:06.5`, `-1 days +02:00:00`, `infinity` |
 
@@ -2026,3 +2036,34 @@ SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다
 - **관계 정보**: 행 수와 크기는 `sys.partitions`·`sys.allocation_units`에서 읽는다(특별한 권한이 필요 없다). 저장 방식은 `CLUSTERED`·`HEAP`·`CLUSTERED COLUMNSTORE`다.
 - **남은 한계**: 에디터가 `EXECUTE AS USER`로 사용자를 바꾸면 트리 연결은 그 사용자의 기본 스키마와 권한을 모른다.
 - **로그인 표시** `fUseDB`를 켠다. 켜지 않으면 서버가 DB가 바뀐 것을 알리지 않는다. DB와 언어가 바뀌었다는 안내(5701, 5703)는 메시지로 모으지 않는다.
+
+## ClickHouse 드라이버
+
+#185에서 정했다. 정한 이유와 검토한 안은 [Task #185 수행계획서](../plans/task_185.md)에 있다. 26.12와 25.8(LTS)에서 확인한다.
+
+- **HTTP를 직접 말한다**(`http.rs`, `exchange.rs`, `client.rs`): 포트는 8123, TLS는 8443이다. 결과는 `RowBinaryWithNamesAndTypes`로 받아 타입 이름을 읽고(`types.rs`) 값으로 바꾼다(`decode.rs`). `readonly`와 `session_id` 같은 설정은 요청마다 매개변수로 붙인다. 비밀번호는 요청 머리에만 있다.
+- **TLS `선호`**: 평문과 TLS의 포트가 따로라 물어볼 수 없다. TLS로 먼저 말하고 서버가 알아듣지 못하면 평문으로 다시 연결한다.
+- **소켓은 뒤에서 도는 작업이 읽는다**(`exchange.rs`). 앱이 당기지 않으면 1 MB까지만 받아 둔다. 서버는 30초(`http_send_timeout`) 동안 보내지 못하면 연결을 끊으므로, 쉬는 동안에도 10초마다 1 MB를 받는다. 512 KB는 끊기는 때가 있었다. 서버가 소켓 버퍼의 3분의 1쯤 비어야 다시 보내기 때문이다. 상한은 64 MB이고, 앱이 결과를 열어 두는 5분 동안은 30 MB쯤이다.
+- **결과 중간의 오류**: 상태 200으로 시작한 뒤 난 오류는 본문 끝에 온다. 서버가 머리에 알린 꼬리표(`X-ClickHouse-Exception-Tag`)로 가려 그 앞의 행을 주고 오류를 알린다.
+- **세션**(`session.rs`): 에디터 연결만 `session_id`를 쓴다. `SET`, `USE`, 임시 테이블이 남는다. 세션은 서버가 받는 가장 긴 시간(기본 1시간)으로 청하고, 쉬는 동안 지키는 요청은 보내지 않는다. 쓰지 않으면 재우고 요청이 오면 깨워 요금을 매기는 클라우드가 있어서다. 사라진 세션은 조용히 새로 만들지 않고 끊긴 것으로 알린다(`session_check`). 새 세션에서는 `USE`로 고른 데이터베이스가 아닌 곳에 쓸 수 있다.
+- **취소**(`cancel.rs`): 문장마다 붙인 `query_id`를 다른 연결에서 `KILL QUERY … ASYNC`로 멈춘다. 이름이 문장 하나만 가리켜 늦은 취소가 다음 문장을 멈추지 않는다.
+  - 25.8은 `system.processes`를 읽을 권한이 없으면 자기 문장도 `KILL`하지 못한다. 그때는 같은 이름의 새 문장에 `replace_running_query`를 붙여 밀어낸다.
+  - 결과를 보내다 막힌 문장은 `KILL`을 받아도 막힌 것이 풀려야 멈춘다. 0.1초 안에 답이 없으면 결과를 받던 소켓을 닫아 풀어 준다(`HangUp`). 남은 것을 받아서 풀면 서버가 묶음 하나(수십 MB일 수 있다)를 다 보낸 뒤에야 멈춰, SSH 터널로는 1.5초, 느린 회선이면 그보다 오래 걸린다.
+  - 소켓을 닫는 것만으로는 취소가 아니다. 서버는 계산을 끝까지 하고 그동안 세션을 잠근다. 그래서 다 받지 않고 버린 결과도 서버에 멈추라고 한다(`Running`의 `Drop`).
+- **읽기 전용**: 요청마다 `readonly`를 붙이고 걸렸는지 확인한다. 걸 수 없으면 연결하지 않는다.
+- **실행 중인 쿼리**(`activity.rs`): `system.processes`를 읽는다. 볼 권한이 없으면 서버의 오류를 보인다.
+- **카탈로그**(`catalog.rs`, `definition.rs`, `ddl.rs`): 데이터베이스가 스키마다. `system.*`은 볼 수 있는 것만 준다. 제약과 인덱스는 서버가 저장한 `CREATE` 글에서 읽는다. 딕셔너리는 외부 테이블로 보인다. DDL은 서버의 글(`create_table_query`)이다. 뷰의 열 일부만 볼 수 있는 사용자에게 26.12는 이 글을 비운다.
+- **시점은 함수로 쓴다**: 글자로 쓰면 열이나 서버의 시간대로 읽는다. 초 단위이고 1970~2106년이면 `toDateTime('…', 'UTC')`, 그 밖은 `toDateTime64('…', 자릿수, 'UTC')`다. 25.8은 `DateTime` 열에 `toDateTime64`를 받지 않고, 소수 초가 붙은 `toDateTime`은 오류 없이 1970년으로 읽는다. 25.8은 UTC로 1900년보다 앞인 시점도 다른 날로 넣는다.
+
+| ClickHouse 타입 | `Value` |
+|---|---|
+| `Bool`, `Int8`~`Int64`, `UInt8`~`UInt64` | `Bool`, `Int`(`i64`를 넘는 `UInt64`는 `Decimal`) |
+| `Int128`·`Int256`·`UInt128`·`UInt256`, `Decimal` | `Decimal` |
+| `Float32`, `Float64`, `BFloat16` | `Float` |
+| `String`, `FixedString`, `Enum` | `Text`. UTF-8이 아니면 `Bytes`다 |
+| `Date`, `Date32`, `Time`, `Time64` | `Date`, `Time`. 하루를 넘는 시각은 `Other` |
+| `DateTime`, `DateTime64` | `TimestampTz`. 열의 시간대와 상관없이 PC 시간대로 보인다 |
+| `UUID`, `IPv4`, `IPv6`, `JSON` | `Uuid`, `Inet`, `Json` |
+| `Array`, `Map`, `Tuple`, 도형 | 서버가 쓰는 글자의 `Other` |
+| `Variant`, `Dynamic` | 값마다 든 타입의 것 |
+| `AggregateFunction` 등 | 읽지 않는다. 열 이름과 바꿔 조회하는 방법을 알린다 |

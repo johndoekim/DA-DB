@@ -4,7 +4,7 @@
 //! 있는지 본다. 드라이버 이름으로 분기하지 않는다.
 
 use dadb_config::ConnectionProfile;
-use dadb_core::{AccessMode, BackupTools, BackupUnit, Driver, TargetForm, tr_format};
+use dadb_core::{AccessMode, BackupTools, BackupUnit, Driver, SqlDialect, TargetForm, tr_format};
 
 /// 대화상자와 패널에 넘기는 드라이버 하나.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub struct DriverChoice {
     pub id: &'static str,
     pub name: &'static str,
     pub form: TargetForm,
+    pub dialect: SqlDialect,
     /// 도구로 백업하고 복원하는 가장 큰 것(#171). 그런 도구가 없으면 `None`이고 메뉴도 없다.
     pub backup: Option<BackupUnit>,
 }
@@ -22,6 +23,7 @@ impl DriverChoice {
             id: driver.id(),
             name: driver.name(),
             form: driver.target_form(),
+            dialect: driver.dialect(),
             backup: driver.backup_tools().map(BackupTools::unit),
         }
     }
@@ -104,12 +106,14 @@ mod tests {
             host: HostForm::Address,
             client_cert: dadb_core::ClientCertSupport::Unsupported,
         }),
+        dialect: SqlDialect::MySql,
         backup: None,
     };
     const FILE: DriverChoice = DriverChoice {
         id: "file",
         name: "파일 DB",
         form: TargetForm::File,
+        dialect: SqlDialect::Sqlite,
         backup: None,
     };
 

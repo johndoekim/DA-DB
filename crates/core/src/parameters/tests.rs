@@ -5,11 +5,12 @@ use super::{
 };
 use crate::sql_check::{SqlDialect, split_statements, statements_to_run};
 
-const ALL: [SqlDialect; 4] = [
+const ALL: [SqlDialect; 5] = [
     SqlDialect::Postgres,
     SqlDialect::MySql,
     SqlDialect::SqlServer,
     SqlDialect::Sqlite,
+    SqlDialect::ClickHouse,
 ];
 
 fn find(sql: &str, dialect: SqlDialect) -> Parameters {

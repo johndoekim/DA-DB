@@ -74,7 +74,9 @@ pub(super) fn boundaries(
 ) -> Vec<Boundary> {
     let starts = match dialect {
         SqlDialect::SqlServer => statement_starts(sql, tokens),
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => Vec::new(),
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
+            Vec::new()
+        }
     };
     let mut starts = starts.into_iter().peekable();
     tokens
@@ -191,7 +193,7 @@ impl StatementIndex {
         }
         let token = &tokens[boundary.end];
         match self.dialect {
-            SqlDialect::Postgres | SqlDialect::Sqlite => Some(boundary.at),
+            SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse => Some(boundary.at),
             // 구분 글자가 `;`로 돌아온 자리여야 한다. `;;`로 바꾼 뒤의 `;;`는 아니다.
             SqlDialect::MySql => {
                 let text = &chunk[token.span.clone()];

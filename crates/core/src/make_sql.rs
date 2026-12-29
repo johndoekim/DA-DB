@@ -28,7 +28,7 @@ pub enum StatementKind {
 
 /// `schema.relation`의 문장 틀. 값 자리는 `:열이름`이고 `;`로 끝난다. `columns`는 테이블의 열 순서다.
 ///
-/// - 값 자리를 채우지 않고 실행하면 네 방언에서 모두 오류다. 빈 값이 들어가지 않는다.
+/// - 값 자리를 채우지 않고 실행하면 어느 방언에서나 오류다. 빈 값이 들어가지 않는다.
 /// - `INSERT`에는 서버가 정하는 열([`ColumnFill::Server`])을 넣지 않는다.
 /// - `UPDATE`·`DELETE`의 조건은 기본 키다. 기본 키가 없으면 조건을 비운 `WHERE`로 끝난다. 채우기 전에는 문법 오류라 모든
 ///   행을 바꾸지 못한다.
@@ -90,6 +90,12 @@ pub fn statement_template(
     };
     if filtered && conditions.is_empty() {
         out.push_str("\nWHERE ");
+    }
+    // ClickHouse의 `UPDATE … SET`은 새 서버의 일부 테이블만 받는다. 어느 테이블이든 받는 문장으로 쓴다.
+    if dialect == SqlDialect::ClickHouse
+        && let Some(rest) = out.strip_prefix(&format!("UPDATE {table}\nSET"))
+    {
+        out = format!("ALTER TABLE {table}\nUPDATE{rest}");
     }
     out.push(';');
     out

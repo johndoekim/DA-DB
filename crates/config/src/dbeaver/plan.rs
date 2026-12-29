@@ -36,29 +36,39 @@ struct Database {
     drivers: &'static [&'static str],
     id: &'static str,
     name: &'static str,
+    /// 사용자를 비운 연결에서 JDBC 드라이버가 쓰는 이름. 없으면 비었다.
+    blank_user: &'static str,
+    /// 트랜잭션이 있는지. 없으면 유형의 수동 커밋을 옮기지 않는다.
+    transactions: bool,
 }
 
-/// 확인한 출처: 설치된 DBeaver 25.3.2의 `plugin.xml`(PostgreSQL, MySQL, SQLite, SQL Server 확장), 옛 SQLite 연결은 DBeaver
+/// 확인한 출처: 설치된 DBeaver 25.3.2의 `plugin.xml`(PostgreSQL, MySQL, SQLite, SQL Server, ClickHouse 확장), 옛 SQLite 연결은 DBeaver
 /// 문서의 `generic`/`sqlite_jdbc`. 같은 프로토콜의 다른 DB(TimescaleDB, MariaDB, Azure SQL, Babelfish 등)는 이 드라이버로
 /// 확인하지 않아 넣지 않는다.
-const DATABASES: [Database; 4] = [
+const DATABASES: [Database; 5] = [
     Database {
         providers: &["postgresql"],
         drivers: &["postgres-jdbc", "postgresql"],
         id: "postgres",
         name: "PostgreSQL",
+        blank_user: "",
+        transactions: true,
     },
     Database {
         providers: &["mysql"],
         drivers: &["mysql8", "mysql5"],
         id: "mysql",
         name: "MySQL",
+        blank_user: "",
+        transactions: true,
     },
     Database {
         providers: &["sqlite", "generic"],
         drivers: &["sqlite_jdbc"],
         id: "sqlite",
         name: "SQLite",
+        blank_user: "",
+        transactions: true,
     },
     Database {
         providers: &["sqlserver", "mssql"],
@@ -74,6 +84,17 @@ const DATABASES: [Database; 4] = [
         ],
         id: "sqlserver",
         name: "SQL Server",
+        blank_user: "",
+        transactions: true,
+    },
+    Database {
+        // 확장이 생기기 전의 연결은 `generic`이다.
+        providers: &["clickhouse", "generic"],
+        drivers: &["com_clickhouse", "yandex_clickhouse"],
+        id: "clickhouse",
+        name: "ClickHouse",
+        blank_user: "default",
+        transactions: false,
     },
 ];
 
@@ -397,7 +418,11 @@ fn build(
         path: String::new(),
         access: settings.access,
         tag: settings.tag,
-        commit: settings.commit,
+        commit: if database.transactions {
+            settings.commit
+        } else {
+            CommitMode::Auto
+        },
         ssh: SshInput::off(),
         proxy: ProxyInput::off(),
     };
@@ -426,6 +451,9 @@ fn build(
                 notes,
             )?;
         }
+    }
+    if input.login == LoginMethod::Password && input.user.trim().is_empty() {
+        database.blank_user.clone_into(&mut input.user);
     }
     notes.extend(properties_note(&source.properties));
     if source.bootstrap.other {

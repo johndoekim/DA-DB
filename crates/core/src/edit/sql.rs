@@ -143,7 +143,7 @@ impl EditTarget {
             (SqlDialect::Postgres, RowChange::Update) => out.push_str(" FOR NO KEY UPDATE"),
             (SqlDialect::MySql, _) => out.push_str(" FOR UPDATE"),
             (SqlDialect::Postgres, RowChange::Delete)
-            | (SqlDialect::Sqlite | SqlDialect::SqlServer, _) => {}
+            | (SqlDialect::Sqlite | SqlDialect::SqlServer | SqlDialect::ClickHouse, _) => {}
         }
         Ok(out)
     }
@@ -196,6 +196,8 @@ impl EditTarget {
             SqlDialect::SqlServer => {
                 self.reread_select(values, &list, "SCOPE_IDENTITY()", (dialect, zone))
             }
+            // 이 DB의 결과는 고치지 않는다([`NotEditable::Unsupported`](crate::NotEditable::Unsupported)).
+            SqlDialect::ClickHouse => Reread::Unavailable,
         };
         Ok(InsertSql { insert, reread })
     }
@@ -467,9 +469,11 @@ impl EditTarget {
 pub(crate) fn default_row_sql(table: &str, dialect: SqlDialect) -> String {
     match dialect {
         SqlDialect::MySql => format!("INSERT INTO {table} () VALUES ()"),
-        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::SqlServer => {
-            format!("INSERT INTO {table} DEFAULT VALUES")
-        }
+        // ClickHouse에는 이런 문장이 없지만, 값을 넣을 열이 하나도 없는 테이블도 없어 쓸 일이 없다.
+        SqlDialect::Postgres
+        | SqlDialect::Sqlite
+        | SqlDialect::SqlServer
+        | SqlDialect::ClickHouse => format!("INSERT INTO {table} DEFAULT VALUES"),
     }
 }
 
@@ -521,7 +525,7 @@ fn write_conditions(
 /// 열과 견줄 값을 쓴다.
 ///
 /// 값은 열의 타입으로 바뀌게 쓴다.
-/// - `PostgreSQL`과 T-SQL의 실수는 글자로 쓴다. `0.1`은 배정밀도로 견주어 `real` 열의 값과 다르다.
+/// - `PostgreSQL`, T-SQL, `ClickHouse`의 실수는 글자로 쓴다. `0.1`은 배정밀도로 견주어 `real` 열의 값과 다르다.
 /// - T-SQL의 ASCII 글자에는 `N`을 붙이지 않는다. `varchar` 열을 `N'…'`과 견주면 서버가 열을 바꿔 가며 견주느라 정렬 규칙에 따라 인덱스를
 ///   쓰지 못하고 테이블을 다 읽는다.
 pub(crate) fn write_compared(
@@ -533,9 +537,10 @@ pub(crate) fn write_compared(
     let start = out.len();
     write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
     match (dialect, value) {
-        (SqlDialect::Postgres | SqlDialect::SqlServer, Value::Float(value))
-            if value.is_finite() =>
-        {
+        (
+            SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse,
+            Value::Float(value),
+        ) if value.is_finite() => {
             out.insert(start, '\'');
             out.push('\'');
         }

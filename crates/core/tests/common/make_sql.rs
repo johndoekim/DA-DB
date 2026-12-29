@@ -22,7 +22,7 @@ pub async fn made_sql_hits_its_rows(conn: &mut dyn Connection, dialect: SqlDiale
 }
 
 /// `INSERT` 틀로 두 행을 넣고, 한 행만 바꾸고, 한 행만 지운다.
-async fn templates(conn: &mut dyn Connection, dialect: SqlDialect, schema: &str) {
+pub async fn templates(conn: &mut dyn Connection, dialect: SqlDialect, schema: &str) {
     let columns = conn.columns(schema, "made").await.expect("열을 읽는다");
     let sql = |kind, values: &[(&str, &str)]| {
         fill(
@@ -32,8 +32,8 @@ async fn templates(conn: &mut dyn Connection, dialect: SqlDialect, schema: &str)
     };
     for (id, name, price) in [("1", "'a'", "1.5"), ("2", "'b'", "2.5")] {
         let mut values = vec![(":이름", name), (":unit_price", price)];
-        // SQLite의 자동 번호는 값을 줄 수도 있는 열이라 틀에 있다.
-        if dialect == SqlDialect::Sqlite {
+        // SQLite의 자동 번호는 값을 줄 수도 있는 열이라 틀에 있다. ClickHouse에는 자동 번호가 없다.
+        if matches!(dialect, SqlDialect::Sqlite | SqlDialect::ClickHouse) {
             values.push((":id", id));
         }
         command(conn, &sql(StatementKind::Insert, &values)).await;

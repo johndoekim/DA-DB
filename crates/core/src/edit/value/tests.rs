@@ -224,6 +224,17 @@ fn sqlserver_times_read_back_to_same_value() {
     }
 }
 
+/// `ClickHouse`의 시각은 나노초까지 담는다(#185).
+#[test]
+fn clickhouse_times_read_nanoseconds() {
+    let read = |text| edit_value(text, ColumnKind::Time, SqlDialect::ClickHouse);
+    assert_eq!(
+        read("12:34:56.123456789"),
+        Ok(Value::Time(Time::from_nanos(45_296_123_456_789).unwrap()))
+    );
+    assert_eq!(read("12:34:56.1234567890"), Err(EditValueError::Time));
+}
+
 #[test]
 fn edit_value_error_text_says_what_to_write() {
     assert_eq!(

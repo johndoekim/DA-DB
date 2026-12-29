@@ -201,17 +201,22 @@ enum DriverField {
     Fixed {
         id: String,
         name: SharedString,
-        /// 이 빌드에 있는 드라이버의 입력란 모양.
-        form: Option<TargetForm>,
+        /// 이 빌드에 있는 드라이버.
+        known: Option<DriverChoice>,
     },
 }
 
 impl DriverField {
     /// 지금 드라이버의 입력란 모양. 이 빌드에 없는 드라이버면 `None`이다.
     fn form(&self) -> Option<TargetForm> {
+        self.choice().map(|choice| choice.form)
+    }
+
+    /// 지금 드라이버. 이 빌드에 없는 드라이버면 `None`이다.
+    fn choice(&self) -> Option<&DriverChoice> {
         match self {
-            Self::Choose { drivers, index, .. } => drivers.get(*index).map(|choice| choice.form),
-            Self::Fixed { form, .. } => *form,
+            Self::Choose { drivers, index, .. } => drivers.get(*index),
+            Self::Fixed { known, .. } => known.as_ref(),
         }
     }
 }
@@ -449,7 +454,11 @@ impl ConnectionForm {
             path: value(&self.path),
             access: self.access,
             tag: self.tag,
-            commit: self.commit,
+            commit: if self.takes_manual_commit() {
+                self.commit
+            } else {
+                CommitMode::Auto
+            },
             ssh: self.ssh.read(cx).input(cx),
             proxy: self.proxy.read(cx).input(cx),
         }
@@ -530,6 +539,14 @@ impl ConnectionForm {
                 (self.original.as_ref()).is_some_and(|original| original.client_cert().is_some())
             }
         }
+    }
+
+    /// 수동 커밋을 고를 수 있는지. 트랜잭션이 없는 DB(#185)는 칸을 보이지 않는다. 이 빌드에 없는 드라이버의 연결은 저장된 값을
+    /// 그대로 보인다.
+    fn takes_manual_commit(&self) -> bool {
+        self.driver
+            .choice()
+            .is_none_or(|choice| choice.dialect.has_transactions())
     }
 
     /// 보이는 탭. 순서대로다.
@@ -915,7 +932,7 @@ fn driver_field(
                     || SharedString::from(profile.driver.clone()),
                     |choice| SharedString::from(choice.name),
                 ),
-                form: known.map(|choice| choice.form),
+                known: known.copied(),
             }
         }
         None => driver_select(drivers, window, cx),
@@ -1096,7 +1113,7 @@ fn wide_field(
 }
 
 impl ConnectionForm {
-    /// "운영 DB", "읽기 전용", "수동 커밋" 체크 상자와 설명.
+    /// "운영 DB", "읽기 전용", "수동 커밋" 체크 상자와 설명. 트랜잭션이 없는 DB에는 "수동 커밋"이 없다.
     fn render_marks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let production = Checkbox::new("conn-form-production")
@@ -1135,13 +1152,14 @@ impl ConnectionForm {
             )
             .child(read_only)
             .child(Label::new(READ_ONLY_HELP.get()).text_xs().text_color(muted))
-            .child(manual_commit)
-            .child(
-                Label::new(manual_commit_help)
-                    .id("conn-form-manual-commit-help")
-                    .text_xs()
-                    .text_color(muted),
-            )
+            .when(self.takes_manual_commit(), |marks| {
+                marks.child(manual_commit).child(
+                    Label::new(manual_commit_help)
+                        .id("conn-form-manual-commit-help")
+                        .text_xs()
+                        .text_color(muted),
+                )
+            })
     }
 }
 

@@ -67,10 +67,14 @@ pub fn plan_gap(sql: &str, dialect: SqlDialect, mode: PlanMode) -> Option<PlanGa
     if starts_with(&["EXPLAIN", "DESCRIBE", "DESC"]) {
         return Some(PlanGap::AlreadyPlan);
     }
-    let planned = [
-        "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE",
-    ];
-    if !starts_with(&planned) {
+    let planned: &[&str] = if dialect == SqlDialect::ClickHouse {
+        &["SELECT", "WITH", "FROM"]
+    } else {
+        &[
+            "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE",
+        ]
+    };
+    if !starts_with(planned) {
         return Some(PlanGap::NoPlan);
     }
     if mode == PlanMode::Measure {
@@ -163,6 +167,8 @@ impl QueryPlan {
             }
             SqlDialect::Sqlite => (table::read_sqlite(rows)?, Vec::new()),
             SqlDialect::SqlServer => (table::read_sqlserver(rows)?, Vec::new()),
+            // 단계마다 줄 하나인 글이다. 비용도 시간도 없어 표로 옮겨도 더 보일 것이 없다.
+            SqlDialect::ClickHouse => return None,
         };
         if drafts.is_empty() || drafts.len() > MOST_NODES {
             return None;

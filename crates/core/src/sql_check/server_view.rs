@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use super::lexer::{TokenKind, tokenize};
-use super::{SqlDialect, Statement, byte_span, code_tokens, statements};
+use super::{SqlDialect, Statement, byte_span, clickhouse, code_tokens, statements};
 use crate::edit::{edit_value, write_compared};
 use crate::filter::{FilterOp, RowFilter};
 use crate::ident::quote_identifier;
@@ -91,6 +91,8 @@ pub enum ServerViewGap {
 ///
 /// T-SQL은 `SELECT`만 감싼다. 감싼 조회 안에 쓸 수 없는 절(`TOP` 없는 `ORDER BY`, `FOR XML`, `OPTION`)이 있거나 이름 없는
 /// 열, 겹친 이름이 있으면 감싸지 않는다.
+///
+/// `ClickHouse`는 `FROM`으로 시작하는 문장도 감싼다. 맨 바깥에만 쓸 수 있는 `FORMAT`이 있으면 감싸지 않는다.
 #[must_use]
 pub fn can_query_on_server(statement: &str, dialect: SqlDialect, columns: &[ColumnInfo]) -> bool {
     wrapped_body(statement, dialect, columns).is_some()
@@ -149,7 +151,9 @@ pub fn server_count_sql(
     let count = match dialect {
         // `COUNT`는 `int`라 21억 행을 넘으면 실패한다.
         SqlDialect::SqlServer => "COUNT_BIG(*)",
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => "COUNT(*)",
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
+            "COUNT(*)"
+        }
     };
     wrapped(count, body, filters, columns, dialect, zone).map(|server| server.sql)
 }
@@ -207,7 +211,7 @@ fn wrapped_body<'s>(
     columns: &[ColumnInfo],
 ) -> Option<&'s str> {
     let named = match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite => true,
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse => true,
         SqlDialect::MySql => !has_duplicate_names(columns),
         SqlDialect::SqlServer => {
             !has_duplicate_names(columns) && columns.iter().all(|column| !column.name.is_empty())
@@ -318,8 +322,10 @@ fn condition_on(
         if let Some((left, number)) = number_comparison(filter, column, name, dialect) {
             return Ok(same(format!("{left} {operator} {number}")));
         }
-        // T-SQL은 `uniqueidentifier`를 끝 바이트부터 견준다. 크기는 글자로 견준다.
-        let typed = column.kind != ColumnKind::Uuid || equality || dialect != SqlDialect::SqlServer;
+        // T-SQL은 `uniqueidentifier`를 끝 바이트부터, ClickHouse는 뒤쪽 절반부터 견준다. 크기는 글자로 견준다.
+        let typed = column.kind != ColumnKind::Uuid
+            || equality
+            || !matches!(dialect, SqlDialect::SqlServer | SqlDialect::ClickHouse);
         if typed && let Some((value, matching)) = typed_operand(filter, column.kind, dialect, zone)
         {
             let value = literal(&value, dialect, zone);
@@ -356,18 +362,18 @@ fn condition_on(
                 format!("INSTR(LOWER({text}), LOWER({operand}))")
             }
             SqlDialect::SqlServer => format!("CHARINDEX(LOWER({operand}), LOWER({text}))"),
+            SqlDialect::ClickHouse => format!("positionCaseInsensitiveUTF8({text}, {operand})"),
         };
         return Ok(by_rules(format!("{found} {operator}")));
     }
     let sql = format!("{text} {operator} {operand}");
-    // PostgreSQL의 글자는 콜레이션과 상관없이 바이트가 같아야 같다.
-    Ok(
-        if equality && column.kind == ColumnKind::Text && dialect == SqlDialect::Postgres {
-            same(sql)
-        } else {
-            by_rules(sql)
-        },
-    )
+    // PostgreSQL과 ClickHouse의 글자는 콜레이션과 상관없이 바이트가 같아야 같다.
+    let by_bytes = matches!(dialect, SqlDialect::Postgres | SqlDialect::ClickHouse);
+    Ok(if equality && column.kind == ColumnKind::Text && by_bytes {
+        same(sql)
+    } else {
+        by_rules(sql)
+    })
 }
 
 /// 수 열을 수로 견주면 (왼쪽 식, 수 글자).
@@ -388,9 +394,10 @@ fn number_comparison(
         _ => return None,
     };
     Some(match (column.kind, dialect) {
-        (ColumnKind::Float, SqlDialect::Postgres | SqlDialect::SqlServer) => {
-            (name.to_owned(), format!("'{number}'"))
-        }
+        (
+            ColumnKind::Float,
+            SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse,
+        ) => (name.to_owned(), format!("'{number}'")),
         (ColumnKind::Float, SqlDialect::MySql) if column.db_type.starts_with("float") => {
             (format!("(CAST({name} AS CHAR) + 0)"), number)
         }
@@ -412,7 +419,13 @@ fn shown_float(operand: &str, dialect: SqlDialect) -> Option<String> {
     if display_float(value) != operand {
         return None;
     }
-    if value.is_finite() || dialect == SqlDialect::Postgres {
+    // ClickHouse는 `NaN`이 자기와도 같지 않다.
+    let reads = match dialect {
+        SqlDialect::Postgres => true,
+        SqlDialect::ClickHouse => !value.is_nan(),
+        SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => value.is_finite(),
+    };
+    if reads {
         Some(operand.to_owned())
     } else {
         // SQLite의 무한대. `NaN`은 PostgreSQL에만 있다.
@@ -490,13 +503,18 @@ fn literal(value: &Value, dialect: SqlDialect, zone: &dyn UtcOffsetSource) -> St
 }
 
 /// 서버가 만드는 이 열의 글자가 세션의 시간대를 따르는지. 화면은 PC의 시간대로 보여 몇 시간씩 어긋난다. SQL Server의
-/// `datetimeoffset`은 값에 든 오프셋으로 쓴다.
+/// `datetimeoffset`은 값에 든 오프셋으로 쓴다. `ClickHouse`는 열에 적은 시간대나 서버의 시간대로 쓴다.
 fn text_follows_session(column: &ColumnInfo, dialect: SqlDialect) -> bool {
-    dialect == SqlDialect::Postgres
-        && (column.kind == ColumnKind::TimestampTz
-            || ["timestamptz", "tstz"]
-                .iter()
-                .any(|zoned| column.db_type.contains(zoned)))
+    match dialect {
+        SqlDialect::Postgres => {
+            column.kind == ColumnKind::TimestampTz
+                || ["timestamptz", "tstz"]
+                    .iter()
+                    .any(|zoned| column.db_type.contains(zoned))
+        }
+        SqlDialect::ClickHouse => column.kind == ColumnKind::TimestampTz,
+        SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => false,
+    }
 }
 
 /// 열을 글자로 바꾸는 식. 화면에 보이는 글자([`Value::write_plain`])와 될 수 있는 대로 같게 한다.
@@ -513,7 +531,19 @@ fn text_of(column: &ColumnInfo, name: &str, dialect: SqlDialect) -> String {
         {
             format!("CAST({name} AS text)")
         }
+        // 라벨에 없는 글과 견주면 오류가 나는 enum과, 길이만큼 채워진 `FixedString`은 글자로 바꾼다.
+        (SqlDialect::ClickHouse, ColumnKind::Text)
+            if ["Enum", "FixedString"]
+                .iter()
+                .any(|fixed| column.db_type.contains(fixed)) =>
+        {
+            format!("toString({name})")
+        }
         (_, ColumnKind::Text) => name.to_owned(),
+        (SqlDialect::ClickHouse, ColumnKind::Bytes) => {
+            format!("concat('\\\\x', lower(hex({name})))")
+        }
+        (SqlDialect::ClickHouse, _) => format!("toString({name})"),
         // `CAST`는 `10.0.0.1`을 `10.0.0.1/32`로 쓴다. `FORMAT`은 화면처럼 쓰고 NULL은 빈 글자로 쓴다.
         (SqlDialect::Postgres, ColumnKind::Inet) => {
             format!("CASE WHEN {name} IS NOT NULL THEN FORMAT('%s', {name}) END")
@@ -556,6 +586,9 @@ impl Statement<'_> {
     fn wraps(&self) -> bool {
         if self.dialect == SqlDialect::SqlServer {
             return self.is(0, "SELECT") && self.is_read() && self.fits_tsql_subquery();
+        }
+        if self.dialect == SqlDialect::ClickHouse {
+            return clickhouse::wraps(self);
         }
         let main = if self.is(0, "WITH") {
             match self.with_main(1, self.tokens.len()) {

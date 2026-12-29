@@ -11,6 +11,12 @@ const CLAUSES: &[&str] = &[
 /// T-SQL에서 관계 이름 뒤에 와도 되는 절의 첫 낱말. `LIMIT`, `LOCK` 등은 예약어가 아니어서 별칭일 수 있다.
 const TSQL_CLAUSES: &[&str] = &["WHERE", "GROUP", "HAVING", "ORDER", "FOR", "OPTION"];
 
+/// `ClickHouse`에서 관계 이름 뒤에 와도 되는 절의 첫 낱말.
+const CLICKHOUSE_CLAUSES: &[&str] = &[
+    "FINAL", "SAMPLE", "PREWHERE", "WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "ORDER",
+    "LIMIT", "OFFSET", "FETCH", "SETTINGS", "FORMAT",
+];
+
 /// 관계를 더 잇는 낱말. 있으면 관계가 하나가 아니다.
 const JOINS: &[&str] = &[
     "JOIN",
@@ -23,6 +29,11 @@ const JOINS: &[&str] = &[
     "STRAIGHT_JOIN",
     "OUTER",
     "TABLESAMPLE",
+];
+
+/// `ClickHouse`에서 관계를 더 잇는 낱말. 다른 DB에서는 별칭일 수 있다.
+const CLICKHOUSE_JOINS: &[&str] = &[
+    "ALL", "ANTI", "ANY", "ARRAY", "ASOF", "GLOBAL", "PASTE", "SEMI",
 ];
 
 /// 결과를 여러 조회에서 모으는 낱말.
@@ -64,6 +75,8 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
     let clauses = if dialect == SqlDialect::SqlServer {
         drop_table_hint(&parsed, &code, &mut rest);
         TSQL_CLAUSES
+    } else if dialect == SqlDialect::ClickHouse {
+        CLICKHOUSE_CLAUSES
     } else {
         CLAUSES
     };
@@ -79,6 +92,11 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
         None => true,
         Some(&first) if parsed.is_any(first, clauses) => true,
         Some(&first) if parsed.is_any(first, JOINS) => false,
+        Some(&first)
+            if dialect == SqlDialect::ClickHouse && parsed.is_any(first, CLICKHOUSE_JOINS) =>
+        {
+            false
+        }
         Some(&first) if parsed.is(first, "AS") => {
             code.get(first + 1).is_some_and(Token::is_name)
                 && ends_clean_after(&parsed, &rest, 2, clauses)

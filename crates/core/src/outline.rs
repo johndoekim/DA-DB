@@ -193,7 +193,7 @@ pub fn without_home<'a>(text: &'a str, home: &str, dialect: SqlDialect) -> Cow<'
     };
     let mut forms = match dialect {
         SqlDialect::Postgres | SqlDialect::Sqlite => vec![quoted('"', '"')],
-        SqlDialect::MySql => vec![quoted('`', '`')],
+        SqlDialect::MySql | SqlDialect::ClickHouse => vec![quoted('`', '`')],
         SqlDialect::SqlServer => vec![quoted('[', ']'), quoted('"', '"')],
     };
     let plain = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@');

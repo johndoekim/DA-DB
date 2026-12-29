@@ -108,6 +108,15 @@ fn merge(sql: &str, tokens: &[Token], comments: &[Range<usize>], dialect: SqlDia
     atoms
 }
 
+/// 둥근 괄호 말고 값을 묶는 괄호: (여는 것, 닫는 것).
+fn brackets(dialect: SqlDialect) -> (&'static [&'static str], &'static [&'static str]) {
+    match dialect {
+        SqlDialect::Postgres => (&["["], &["]"]),
+        SqlDialect::ClickHouse => (&["[", "{"], &["]", "}"]),
+        SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => (&[], &[]),
+    }
+}
+
 fn kind_of(text: &str, kind: &TokenKind, dialect: SqlDialect) -> Kind {
     match kind {
         TokenKind::Word => Kind::Word,
@@ -118,9 +127,9 @@ fn kind_of(text: &str, kind: &TokenKind, dialect: SqlDialect) -> Kind {
         TokenKind::Comma => Kind::Comma,
         TokenKind::Dot => Kind::Dot,
         TokenKind::Semicolon => Kind::Semicolon,
-        // PostgreSQL 배열과 첨자. 안의 쉼표가 바깥 목록을 가르지 않게 괄호로 본다.
-        TokenKind::Other if dialect == SqlDialect::Postgres && text == "[" => Kind::Open,
-        TokenKind::Other if dialect == SqlDialect::Postgres && text == "]" => Kind::Close,
+        // 배열과 첨자, ClickHouse의 맵(`{'a': 1}`)과 매개변수. 안의 쉼표가 바깥 목록을 가르지 않게 괄호로 본다.
+        TokenKind::Other if brackets(dialect).0.contains(&text) => Kind::Open,
+        TokenKind::Other if brackets(dialect).1.contains(&text) => Kind::Close,
         TokenKind::Other
             if text.len() == 1 && text.starts_with(|ch| "=<>!|+-*/%&^~@#?:".contains(ch)) =>
         {

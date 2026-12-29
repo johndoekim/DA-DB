@@ -71,9 +71,9 @@ pub use complete::{
     BuiltinFunction, CandidateGroup, Completeness, CompletionSite, CursorStatement, DerivedColumn,
     DerivedColumns, DerivedKind, ExpectedObject, FunctionKind, KeywordCase, KeywordCaseMode,
     MatchRank, NameSite, NameTarget, ObjectName, Place, RelationPlace, RelationRef, RelationRole,
-    RelationSource, StarSources, StatementIndex, TypeSlot, builtin_functions, builtin_types,
-    completion_keywords, completion_site, is_exact_match, is_function_keyword, match_rank, name_at,
-    rank_candidates, same_name, suggest_alias, type_may_be_omitted,
+    RelationSource, StarSources, StatementIndex, TypeSlot, builtin_functions, builtin_name,
+    builtin_types, completion_keywords, completion_site, is_exact_match, is_function_keyword,
+    match_rank, name_at, rank_candidates, same_name, suggest_alias, type_may_be_omitted,
 };
 pub use connection::{
     AccessMode, ClientCert, ConnectionConfig, ConnectionPurpose, FileTarget, LoginMethod,
@@ -112,9 +112,9 @@ pub use ident::{
 pub use import::{
     CopyBlock, CopyColumns, CopyField, CopyFit, CopyValueError, CsvError, CsvField, CsvReader,
     CsvRecord, EmptyFields, FileEncoding, FirstLine, IdentityValues, ImportBatch, ImportColumn,
-    ImportPlan, ImportTarget, ImportWriter, Quoting, RowError, RowProblem, TargetColumn,
-    TargetValue, UndoSupport, copy_select, copy_value, csv_sample, guess_header, guess_separator,
-    kind_fit, match_fields, match_names,
+    ImportPlan, ImportTarget, ImportWriter, OutOfRange, Quoting, RowError, RowProblem,
+    TargetColumn, TargetNull, TargetValue, TextInBinary, UndoSupport, ValueLimit, copy_select,
+    copy_value, csv_sample, guess_header, guess_separator, kind_fit, match_fields, match_names,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lang::with_language;

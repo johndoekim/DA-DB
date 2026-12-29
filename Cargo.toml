@@ -3,6 +3,7 @@ members = [
     "crates/app",
     "crates/config",
     "crates/core",
+    "crates/drivers/clickhouse",
     "crates/drivers/mysql",
     "crates/drivers/net",
     "crates/drivers/postgres",

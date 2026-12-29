@@ -14,6 +14,7 @@ use super::{SqlDialect, Statement, code_tokens, statements};
 /// - PostgreSQL: `SET`(`SET TRANSACTION`·`SET CONSTRAINTS`는 뺀다), `RESET`, `DISCARD`, `DO`, `set_config(…)`
 /// - MySQL: `USE`, `SET`(`SET TRANSACTION`은 뺀다), 변수에 넣는 `:=`·`INTO @변수`
 /// - SQLite: `ATTACH`, `DETACH`, 값을 주는 `PRAGMA`
+/// - ClickHouse: `USE`, `SET`
 /// - T-SQL: `USE`, `SET`(`SET NOCOUNT`와 지역 변수는 뺀다), `EXECUTE AS`, `REVERT`, 세션 값을 정하는 시스템 프로시저
 #[must_use]
 pub fn changes_session(sql: &str, dialect: SqlDialect) -> bool {
@@ -42,6 +43,7 @@ impl Statement<'_> {
                         || (self.is(0, "PRAGMA")
                             && (self.has_text("=") || self.mentions(&["CASE_SENSITIVE_LIKE"])))
                 }
+                SqlDialect::ClickHouse => self.is_any(0, &["USE", "SET"]),
                 SqlDialect::SqlServer => {
                     self.is_any(0, &["REVERT", "SETUSER"])
                         || (self.is(0, "SET") && !self.is(1, "NOCOUNT") && !self.names_variable(1))

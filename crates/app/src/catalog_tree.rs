@@ -1570,7 +1570,7 @@ mod tests {
         // 다른 범위도 있다).
         let flipped = table_groups().with_scopes(|group| match levels.name_scope(group) {
             NameScope::Schema => NameScope::Relation,
-            NameScope::Relation => NameScope::Schema,
+            NameScope::Relation | NameScope::Server => NameScope::Schema,
         });
         for group in ALL_GROUPS {
             assert_ne!(

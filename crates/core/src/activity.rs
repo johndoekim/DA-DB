@@ -11,6 +11,8 @@ use std::time::Duration;
 pub enum SessionTools {
     /// 서버에 세션이 없다(SQLite).
     None,
+    /// 실행 중인 쿼리를 보고 멈춘다. 쿼리와 따로 있는 세션이 없다(`ClickHouse`).
+    Cancel,
     /// 세션을 보고 끊는다. 다른 세션의 쿼리만 멈추는 명령은 없다(SQL Server).
     End,
     /// 세션을 보고 끊고, 쿼리만 취소할 수도 있다.
@@ -20,9 +22,10 @@ pub enum SessionTools {
 /// 세션 하나를 가리키는 값. 서버는 끝난 세션의 번호를 다시 쓰므로 연결한 때도 견준다.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionKey {
-    /// 서버가 매긴 번호(PostgreSQL 서버의 `pid`, MySQL 서버의 연결 번호, SQL Server의 `session_id`).
+    /// 서버가 매긴 번호(PostgreSQL 서버의 `pid`, MySQL 서버의 연결 번호, SQL Server의 `session_id`). 번호가 없는
+    /// 서버(`ClickHouse`)는 쿼리의 이름에서 만든 짧은 수라 둘이 같을 수 있다.
     pub id: i64,
-    /// 연결한 때를 서버가 적은 글. 번호를 다시 쓰지 않는 서버(MySQL)는 비어 있다.
+    /// 연결한 때를 서버가 적은 글. 번호를 다시 쓰지 않는 서버(MySQL)는 비어 있다. 번호가 없는 서버(`ClickHouse`)는 쿼리의 이름이다.
     pub since: Box<str>,
 }
 

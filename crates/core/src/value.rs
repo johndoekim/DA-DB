@@ -29,9 +29,10 @@ pub use zone::{FixedOffset, UtcOffsetSource};
 /// 하루의 마이크로초 수.
 pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
 const MICROS_PER_SECOND: i64 = 1_000_000;
-/// 1마이크로초에 든 100나노초 눈금의 수. SQL Server의 시각은 이 눈금까지 잰다.
-const TICKS_PER_MICRO: i64 = 10;
-const TICKS_PER_SECOND: i64 = MICROS_PER_SECOND * TICKS_PER_MICRO;
+const NANOS_PER_MICRO: i64 = 1_000;
+const NANOS_PER_SECOND: i64 = MICROS_PER_SECOND * NANOS_PER_MICRO;
+/// 100나노초 눈금 하나의 나노초. SQL Server의 시각은 이 눈금까지 잰다.
+const NANOS_PER_TICK: i64 = 100;
 
 /// 결과 셀 하나의 값.
 ///
@@ -266,8 +267,8 @@ impl fmt::Display for Date {
     }
 }
 
-/// 하루 안의 시각. 자정부터 100나노초 눈금으로 센 수로 두며 `24:00:00`까지 담는다(PostgreSQL과 같다). 마이크로초 아래
-/// 한 자리는 SQL Server의 `time(7)`에만 있다.
+/// 하루 안의 시각. 자정부터의 나노초로 두며 `24:00:00`까지 담는다(PostgreSQL과 같다). 마이크로초 아래 자리는 SQL Server의
+/// `time(7)`과 `ClickHouse`의 `DateTime64(9)`에 있다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Time(i64);
 
@@ -275,15 +276,21 @@ impl Time {
     /// 자정부터의 마이크로초로 만든다. `0..=86_400_000_000` 밖이면 `None`.
     #[must_use]
     pub fn from_micros(micros: i64) -> Option<Self> {
-        Self::from_ticks(micros.checked_mul(TICKS_PER_MICRO)?)
+        Self::from_nanos(micros.checked_mul(NANOS_PER_MICRO)?)
     }
 
     /// 자정부터의 100나노초 눈금으로 만든다. `0..=864_000_000_000` 밖이면 `None`.
     #[must_use]
     pub fn from_ticks(ticks: i64) -> Option<Self> {
-        (0..=MICROS_PER_DAY * TICKS_PER_MICRO)
-            .contains(&ticks)
-            .then_some(Self(ticks))
+        Self::from_nanos(ticks.checked_mul(NANOS_PER_TICK)?)
+    }
+
+    /// 자정부터의 나노초로 만든다. `0..=86_400_000_000_000` 밖이면 `None`.
+    #[must_use]
+    pub fn from_nanos(nanos: i64) -> Option<Self> {
+        (0..=MICROS_PER_DAY * NANOS_PER_MICRO)
+            .contains(&nanos)
+            .then_some(Self(nanos))
     }
 
     /// 시, 분, 초, 마이크로초로 만든다. 범위(23시, 59분, 59초, 999,999마이크로초)를 넘으면 `None`.
@@ -299,12 +306,18 @@ impl Time {
     /// 자정부터의 마이크로초. 그 아래 자리는 버린다.
     #[must_use]
     pub const fn micros(self) -> i64 {
-        self.0 / TICKS_PER_MICRO
+        self.0 / NANOS_PER_MICRO
     }
 
-    /// 자정부터의 100나노초 눈금.
+    /// 자정부터의 100나노초 눈금. 그 아래 자리는 버린다.
     #[must_use]
     pub const fn ticks(self) -> i64 {
+        self.0 / NANOS_PER_TICK
+    }
+
+    /// 자정부터의 나노초.
+    #[must_use]
+    pub const fn nanos(self) -> i64 {
         self.0
     }
 }
@@ -358,20 +371,20 @@ impl fmt::Display for TimeTz {
     }
 }
 
-/// 시간대 없는 날짜와 시각. 1970-01-01 00:00:00부터의 마이크로초와 그 아래 100나노초 자리로 둔다. 100나노초로만 세면
-/// 먼 연도(PostgreSQL은 294276년까지 담는다)가 `i64`를 넘는다.
+/// 시간대 없는 날짜와 시각. 1970-01-01 00:00:00부터의 마이크로초와 그 아래 나노초 자리로 둔다. 나노초로만 세면 먼
+/// 연도(PostgreSQL은 294276년까지 담는다)가 `i64`를 넘는다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Timestamp {
     micros: i64,
-    /// 마이크로초 아래 100나노초 자리(0~9).
-    tick: u8,
+    /// 마이크로초 아래 나노초 자리(0~999).
+    nanos: u16,
 }
 
 impl Timestamp {
     /// 1970-01-01 00:00:00부터의 마이크로초로 만든다.
     #[must_use]
     pub const fn from_micros(micros: i64) -> Self {
-        Self { micros, tick: 0 }
+        Self { micros, nanos: 0 }
     }
 
     /// 날짜와 시각으로 만든다. 마이크로초가 `i64`를 넘으면 `None`.
@@ -379,7 +392,7 @@ impl Timestamp {
     pub fn new(date: Date, time: Time) -> Option<Self> {
         Some(Self {
             micros: micros_of(date, time)?,
-            tick: tick_of(time),
+            nanos: nanos_of(time),
         })
     }
 
@@ -404,7 +417,7 @@ impl fmt::Display for Timestamp {
 pub struct TimestampTz {
     /// UTC의 날짜와 시각. [`Timestamp`]를 넣으면 채움 바이트 때문에 [`Value`]가 24바이트를 넘는다.
     micros: i64,
-    tick: u8,
+    nanos: u16,
     /// 값에 든 오프셋(분, 동쪽이 +).
     offset_minutes: Option<i16>,
 }
@@ -435,7 +448,7 @@ impl TimestampTz {
     const fn at(utc: Timestamp) -> Self {
         Self {
             micros: utc.micros,
-            tick: utc.tick,
+            nanos: utc.nanos,
             offset_minutes: None,
         }
     }
@@ -469,7 +482,7 @@ impl TimestampTz {
     pub const fn utc(self) -> Timestamp {
         Timestamp {
             micros: self.micros,
-            tick: self.tick,
+            nanos: self.nanos,
         }
     }
 
@@ -524,17 +537,17 @@ fn micros_of(date: Date, time: Time) -> Option<i64> {
 
 #[expect(
     clippy::cast_sign_loss,
-    reason = "시각의 눈금은 0 이상이라 10으로 나눈 나머지는 0~9다"
+    reason = "시각의 나노초는 0 이상이라 1000으로 나눈 나머지는 0~999다"
 )]
-const fn tick_of(time: Time) -> u8 {
-    (time.0 % TICKS_PER_MICRO) as u8
+const fn nanos_of(time: Time) -> u16 {
+    (time.0 % NANOS_PER_MICRO) as u16
 }
 
 /// `at`은 그 시간대의 날짜와 시각이다. `offset`(초, 동쪽이 +)이 있으면 시각 뒤에 붙인다.
 fn write_timestamp(f: &mut fmt::Formatter<'_>, at: Timestamp, offset: Option<i32>) -> fmt::Result {
     // epoch 이전도 날짜는 내림, 시각은 0 이상이 되도록 나눈다.
     let days = at.micros.div_euclid(MICROS_PER_DAY);
-    let time_of_day = at.micros.rem_euclid(MICROS_PER_DAY) * TICKS_PER_MICRO + i64::from(at.tick);
+    let time_of_day = at.micros.rem_euclid(MICROS_PER_DAY) * NANOS_PER_MICRO + i64::from(at.nanos);
     let before_common_era = write_ymd(f, days)?;
     f.write_char(' ')?;
     write_time_of_day(f, time_of_day)?;
@@ -564,10 +577,10 @@ fn write_ymd(f: &mut fmt::Formatter<'_>, days: i64) -> Result<bool, fmt::Error> 
     Ok(before_common_era)
 }
 
-/// 자정부터의 100나노초 눈금을 `HH:MM:SS[.소수]`로 쓴다.
-fn write_time_of_day(f: &mut fmt::Formatter<'_>, ticks: i64) -> fmt::Result {
-    let seconds = ticks / TICKS_PER_SECOND;
-    let fraction = ticks % TICKS_PER_SECOND;
+/// 자정부터의 나노초를 `HH:MM:SS[.소수]`로 쓴다.
+fn write_time_of_day(f: &mut fmt::Formatter<'_>, nanos: i64) -> fmt::Result {
+    let seconds = nanos / NANOS_PER_SECOND;
+    let fraction = nanos % NANOS_PER_SECOND;
     write!(
         f,
         "{:02}:{:02}:{:02}",
@@ -578,7 +591,7 @@ fn write_time_of_day(f: &mut fmt::Formatter<'_>, ticks: i64) -> fmt::Result {
     if fraction != 0 {
         // 끝의 0을 뺀다: 1200000 → ".12"
         let mut digits = fraction;
-        let mut width = 7;
+        let mut width = 9;
         while digits % 10 == 0 {
             digits /= 10;
             width -= 1;
@@ -921,6 +934,29 @@ mod tests {
         assert_eq!(
             utc.display_text(200, &FixedOffset::from_seconds(32_400)),
             "2026-12-19 10:02:03.4567891+09"
+        );
+    }
+
+    /// `ClickHouse`의 `DateTime64(9)`는 나노초까지 잰다(#185).
+    #[test]
+    fn nanoseconds_are_kept() {
+        let at = Time::from_nanos(3_723_456_789_012).unwrap();
+        assert_eq!(at.to_string(), "01:02:03.456789012");
+        assert_eq!((at.micros(), at.ticks()), (3_723_456_789, 37_234_567_890));
+        assert_eq!(
+            Time::from_nanos(1).unwrap().to_string(),
+            "00:00:00.000000001"
+        );
+        assert_eq!(Time::from_nanos(86_400_000_000_001), None);
+
+        let old = Timestamp::new(date(1969, 12, 31), at).unwrap();
+        assert_eq!(old.to_string(), "1969-12-31 01:02:03.456789012");
+        assert!(
+            old < Timestamp::new(
+                date(1969, 12, 31),
+                Time::from_nanos(at.nanos() + 1).unwrap()
+            )
+            .unwrap()
         );
     }
 

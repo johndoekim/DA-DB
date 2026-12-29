@@ -399,7 +399,8 @@ impl CopyForm {
     /// `column`번째 열에 이은 열과 옮기는 방법. 잇지 않았으면 `None`이다.
     fn fit(&self, column: usize) -> Option<(&CopyField, CopyFit)> {
         let field = self.reads.ready()?.get((*self.fields.get(column)?)?)?;
-        Some((field, field.fit(self.columns().get(column)?.kind)))
+        let (to, dialect) = (self.columns().get(column)?, self.place()?.dialect);
+        Some((field, field.fit(to, dialect)))
     }
 
     /// 이은 열 가운데 옮길 수 없는 것이 있는지.

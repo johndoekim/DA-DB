@@ -87,6 +87,21 @@ pub async fn dial(target: &NetworkTarget) -> Result<(NetStream, CancelRoute), Co
 }
 
 impl CancelRoute {
+    /// 본 연결을 같은 곳으로 다시 연다. 요청마다 연결이 바뀔 수 있는 DB(HTTP)가 쓴다. 이름을 다시 찾지 않아 세션이 있는 서버로
+    /// 간다.
+    ///
+    /// # Errors
+    ///
+    /// 서버에 닿지 못하면 그 원인.
+    pub async fn reopen(&self) -> Result<NetStream, BoxError> {
+        match &self.0 {
+            CancelTo::Address(addr) => Ok(NetStream::Tcp(open_tcp(*addr).await?)),
+            CancelTo::Tunnel { tunnel, host, port } => {
+                Ok(NetStream::Tunnel(tunnel.connect(host, *port).await?))
+            }
+        }
+    }
+
     /// 취소 연결을 연다.
     ///
     /// # Errors
@@ -258,12 +273,18 @@ mod tests {
 
         let (main, cancel) = dial(&target("db.internal", 5432, route)).await.unwrap();
         let cancelled = cancel.open().await.unwrap();
+        let again = cancel.reopen().await.unwrap();
 
         assert_eq!(read_all(main).await, "main");
         assert_eq!(read_all(cancelled).await, "cancel");
+        assert_eq!(read_all(again).await, "main");
         assert_eq!(
             *tunnel.opened.lock().unwrap(),
-            ["main db.internal:5432", "cancel db.internal:5432"]
+            [
+                "main db.internal:5432",
+                "cancel db.internal:5432",
+                "main db.internal:5432"
+            ]
         );
     }
 

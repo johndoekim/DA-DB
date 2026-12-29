@@ -468,3 +468,15 @@ fn duplicates_skip_server_columns_and_single_key() {
     // 여러 열로 된 키는 옮긴다. 대개 그 가운데 하나만 바꾼다.
     assert_eq!(copied(&["id", "name"], ColumnFill::Client), [0, 1, 2]);
 }
+
+/// `ClickHouse`의 결과는 고치지 않는다(#185). 서버가 출처를 알려 주지 않는다는 말보다 앞서 알린다.
+#[test]
+fn clickhouse_results_are_never_edited() {
+    let origins = app_t(&["id"]);
+    for sql in ["SELECT id FROM app.t", "SELECT 1"] {
+        assert_eq!(
+            edit_relation(sql, SqlDialect::ClickHouse, &origins),
+            Err(NotEditable::Unsupported)
+        );
+    }
+}

@@ -195,6 +195,60 @@ fn sqlserver_literals() {
     );
     let tick = Time::from_ticks(time(1, 0).ticks() + 1).unwrap();
     assert_eq!(ms(&Value::Time(tick)), "N'01:00:00.0000001'");
+    // 다른 DB에서 온 나노초는 이 DB가 읽는 자리까지만 쓴다.
+    let nanos = Time::from_nanos(tick.nanos() + 89).unwrap();
+    assert_eq!(ms(&Value::Time(nanos)), "N'01:00:00.0000001'");
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), nanos).unwrap();
+    assert_eq!(
+        ms(&Value::TimestampTz(utc)),
+        "N'2026-12-13T10:00:00.0000001+09:00'"
+    );
+}
+
+/// ClickHouse 리터럴(#185). 시점은 열이나 서버의 시간대와 상관없이 같은 시점이어야 한다.
+#[test]
+fn clickhouse_literals() {
+    let ch = |value: &Value| sql(value, SqlDialect::ClickHouse);
+    assert_eq!(ch(&Value::Null), "NULL");
+    assert_eq!(ch(&Value::Bool(true)), "TRUE");
+    assert_eq!(ch(&Value::Int(-42)), "-42");
+    assert_eq!(ch(&Value::Float(0.1)), "0.1");
+    assert_eq!(ch(&Value::Float(f64::NAN)), "nan");
+    assert_eq!(ch(&Value::Float(f64::INFINITY)), "inf");
+    assert_eq!(ch(&Value::Float(f64::NEG_INFINITY)), "-inf");
+    assert_eq!(ch(&text("it's\\\n\0")), "'it''s\\\\\n\\0'");
+    assert_eq!(ch(&Value::Bytes(Box::new([1, 255]))), "x'01ff'");
+    assert_eq!(ch(&Value::Bytes(Box::new([]))), "x''");
+    assert_eq!(ch(&Value::Date(date(2026, 12, 13))), "'2026-12-13'");
+    let local = Timestamp::new(date(2026, 12, 13), time(1, 5)).unwrap();
+    assert_eq!(ch(&Value::Timestamp(local)), "'2026-12-13 01:05:00'");
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), time(1, 0)).unwrap();
+    for at in [utc, utc.with_offset_minutes(540)] {
+        assert_eq!(
+            ch(&Value::TimestampTz(at)),
+            "toDateTime('2026-12-13 01:00:00', 'UTC')"
+        );
+    }
+    // `DateTime`에 담지 못하는 시점이다.
+    for (year, sql) in [
+        (1969, "toDateTime64('1969-12-13 01:00:00', 0, 'UTC')"),
+        (2107, "toDateTime64('2107-12-13 01:00:00', 0, 'UTC')"),
+    ] {
+        let utc = TimestampTz::from_utc(date(year, 12, 13), time(1, 0)).unwrap();
+        assert_eq!(ch(&Value::TimestampTz(utc)), sql);
+    }
+    let micro = Time::from_micros(5_400_000_001).unwrap();
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), micro).unwrap();
+    assert_eq!(
+        ch(&Value::TimestampTz(utc)),
+        "toDateTime64('2026-12-13 01:30:00.000001', 6, 'UTC')"
+    );
+    let nano = Time::from_nanos(5_400_000_000_001).unwrap();
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), nano).unwrap();
+    assert_eq!(
+        ch(&Value::TimestampTz(utc)),
+        "toDateTime64('2026-12-13 01:30:00.000000001', 9, 'UTC')"
+    );
 }
 
 /// `MySQL`의 `TIMESTAMP`에는 세션의 시간대와 상관없이 같은 시점이 들어가야 한다.
@@ -248,6 +302,24 @@ fn source_relation_reads_single_relation() {
         source_relation("-- 주석\nSELECT * FROM t LIMIT 5", Postgres),
         Some("t")
     );
+
+    let clickhouse = |sql| source_relation(sql, SqlDialect::ClickHouse);
+    for sql in [
+        "SELECT * FROM db.t FINAL",
+        "SELECT * FROM db.t AS x FINAL PREWHERE a = 1",
+        "SELECT * FROM db.t SAMPLE 0.1 SETTINGS max_threads = 1",
+        "SELECT * FROM db.t FORMAT CSV",
+    ] {
+        assert_eq!(clickhouse(sql), Some("db.t"), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM t ARRAY JOIN a",
+        "SELECT * FROM t ANY LEFT JOIN u USING (a)",
+        "SELECT * FROM t x GLOBAL JOIN u USING (a)",
+        "SELECT * FROM numbers(3)",
+    ] {
+        assert_eq!(clickhouse(sql), None, "{sql}");
+    }
 
     for none in [
         "SELECT * FROM a JOIN b ON true",

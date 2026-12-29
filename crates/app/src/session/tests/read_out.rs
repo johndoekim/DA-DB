@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use dadb_core::{
     ColumnKind, CommitMode, EmptyFields, IdentityValues, ImportColumn, ImportPlan, QueryError,
-    RowProblem, SqlDialect, TransactionStatus,
+    RowProblem, SqlDialect, TextInBinary, TransactionStatus,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -28,6 +28,8 @@ fn plan(field: usize) -> ImportPlan {
             name: "id".into(),
             kind: ColumnKind::Int,
             field,
+            limit: None,
+            text: TextInBinary::default(),
         }],
         width: fake_columns().len(),
         empty: EmptyFields::default(),

@@ -1,7 +1,8 @@
 //! 다른 DB로 옮길 열과, 그 열을 읽는 문장(#170).
 
-use super::batch::ImportColumn;
+use super::batch::{ImportColumn, TextInBinary};
 use super::convert::{CopyBlock, CopyFit, kind_fit};
+use super::limit::plain_type;
 use super::target::TargetColumn;
 use crate::ident::{qualified_name, quote_identifier};
 use crate::result::{ColumnInfo, ColumnKind};
@@ -23,6 +24,8 @@ pub struct CopyField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reading {
     Plain,
+    /// `ClickHouse`의 `String`. 바이트를 담고, UTF-8이면 글자로 온다. 바이너리 열에는 그 바이트를 그대로 넣는다.
+    ByteString,
     /// 서버가 글자로 바꿔 보낸다(`::text`).
     AsText,
     /// `MySQL`의 `TIMESTAMP`. 시점(UTC)을 담지만 세션의 시간대로 보인다. 받는 열도 시점을 담으면 [`Self::Instant`]로 읽는다.
@@ -54,7 +57,7 @@ impl CopyField {
             } else if is_session_time(column.kind, &column.db_type, dialect) {
                 Reading::SessionTime
             } else {
-                unreadable(column.kind, dialect, CopyBlock::Unreadable)
+                readable(column, dialect, CopyBlock::Unreadable)
             }
         })
     }
@@ -66,7 +69,7 @@ impl CopyField {
             SqlDialect::Postgres => CopyBlock::NeedsText,
             _ => CopyBlock::Unreadable,
         };
-        Self::of(columns, |column| unreadable(column.kind, dialect, block))
+        Self::of(columns, |column| readable(column, dialect, block))
     }
 
     fn of(columns: &[ColumnInfo], how: impl Fn(&ColumnInfo) -> Reading) -> Vec<Self> {
@@ -87,12 +90,14 @@ impl CopyField {
             .collect()
     }
 
-    /// 이 열을 `to` 종류의 열에 옮기는 방법.
+    /// 이 열을 `dialect` DB의 `to` 열에 옮기는 방법.
     #[must_use]
-    pub fn fit(&self, to: ColumnKind) -> CopyFit {
-        match self.how {
-            Reading::Blocked(block) => CopyFit::Blocked(block),
-            _ => kind_fit(self.kind, to),
+    pub fn fit(&self, to: &TargetColumn, dialect: SqlDialect) -> CopyFit {
+        match (self.how, self.kind, to.kind) {
+            (Reading::Blocked(block), ..) => CopyFit::Blocked(block),
+            (Reading::ByteString, _, ColumnKind::Bytes) => CopyFit::Same,
+            (_, ColumnKind::Bytes, _) if is_byte_string(&to.type_name, dialect) => CopyFit::Same,
+            _ => kind_fit(self.kind, to.kind),
         }
     }
 
@@ -113,6 +118,19 @@ impl CopyField {
         };
         (read, ColumnKind::TimestampTz)
     }
+
+    fn text_in_binary(&self) -> TextInBinary {
+        match self.how {
+            Reading::ByteString => TextInBinary::ItsBytes,
+            _ => TextInBinary::Refused,
+        }
+    }
+}
+
+/// 바이트를 담는 글자 타입인지. `Enum`도 글자로 오지만 정해진 이름만 담는다.
+fn is_byte_string(type_name: &str, dialect: SqlDialect) -> bool {
+    let name = plain_type(type_name);
+    dialect == SqlDialect::ClickHouse && (name == "String" || name.starts_with("FixedString("))
 }
 
 /// `MySQL`의 `TIMESTAMP`인지. `DATETIME`과 종류가 같아 타입 표기로 가른다.
@@ -142,12 +160,13 @@ impl CopyColumns {
             .iter()
             .map(|(field, to)| {
                 let (read, kind) = field.toward(to, dialect);
+                let text = read.text_in_binary();
                 let field = reads.iter().position(|known| *known == read);
                 let field = field.unwrap_or_else(|| {
                     reads.push(read);
                     reads.len() - 1
                 });
-                written(to, kind, field)
+                written(to, kind, field, text)
             })
             .collect();
         Self { reads, writes }
@@ -163,8 +182,8 @@ impl CopyColumns {
         let writes = links
             .iter()
             .filter_map(|&(ix, to)| {
-                let (_, kind) = fields.get(ix)?.toward(to, dialect);
-                Some(written(to, kind, ix))
+                let (read, kind) = fields.get(ix)?.toward(to, dialect);
+                Some(written(to, kind, ix, read.text_in_binary()))
             })
             .collect();
         Self {
@@ -174,11 +193,20 @@ impl CopyColumns {
     }
 }
 
-fn written(to: &TargetColumn, kind: ColumnKind, field: usize) -> ImportColumn {
+fn written(to: &TargetColumn, kind: ColumnKind, field: usize, text: TextInBinary) -> ImportColumn {
     ImportColumn {
-        name: to.name.clone(),
         kind,
-        field,
+        text,
+        ..to.taking(field)
+    }
+}
+
+/// 글자로 바꾸지 않고 읽는 방법.
+fn readable(column: &ColumnInfo, dialect: SqlDialect, block: CopyBlock) -> Reading {
+    if is_byte_string(&column.db_type, dialect) {
+        Reading::ByteString
+    } else {
+        unreadable(column.kind, dialect, block)
     }
 }
 
@@ -206,7 +234,10 @@ pub fn copy_select(
             match field.how {
                 Reading::AsText => format!("{name}::text"),
                 Reading::Instant => mysql_instant(&name),
-                Reading::Plain | Reading::SessionTime | Reading::Blocked(_) => name.into_owned(),
+                Reading::Plain
+                | Reading::ByteString
+                | Reading::SessionTime
+                | Reading::Blocked(_) => name.into_owned(),
             }
         })
         .collect();
@@ -230,10 +261,12 @@ fn mysql_instant(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{CopyColumns, CopyField, copy_select};
+    use crate::import::batch::{EmptyFields, IdentityValues, ImportPlan, ImportWriter, RowError};
     use crate::import::convert::{CopyBlock, CopyFit};
-    use crate::import::target::{TargetColumn, TargetValue};
+    use crate::import::target::{TargetColumn, TargetNull, TargetValue};
     use crate::result::{ColumnInfo, ColumnKind};
     use crate::sql_check::SqlDialect;
+    use crate::value::{FixedOffset, Value};
 
     fn columns() -> Vec<ColumnInfo> {
         vec![
@@ -257,10 +290,12 @@ mod tests {
             ),
             "SELECT tags::text, id, \"Mac\"::text FROM app.\"Items\""
         );
-        assert_eq!(mac.fit(ColumnKind::Text), CopyFit::Same);
-        assert_eq!(tags.fit(ColumnKind::Array), CopyFit::Converted);
+        let fit =
+            |field: &CopyField, kind| field.fit(&target("to", "", kind), SqlDialect::Postgres);
+        assert_eq!(fit(mac, ColumnKind::Text), CopyFit::Same);
+        assert_eq!(fit(tags, ColumnKind::Array), CopyFit::Converted);
         assert_eq!(
-            tags.fit(ColumnKind::Bytes),
+            fit(tags, ColumnKind::Bytes),
             CopyFit::Blocked(CopyBlock::Kinds)
         );
     }
@@ -270,7 +305,7 @@ mod tests {
         let fits = |dialect| -> Vec<CopyFit> {
             CopyField::of_query(&columns(), dialect)
                 .iter()
-                .map(|field| field.fit(ColumnKind::Text))
+                .map(|field| field.fit(&target("to", "", ColumnKind::Text), SqlDialect::MySql))
                 .collect()
         };
         let (same, converted) = (CopyFit::Converted, CopyFit::Converted);
@@ -291,7 +326,73 @@ mod tests {
             type_name: type_name.into(),
             kind,
             otherwise: TargetValue::Default,
+            null: TargetNull::Kept,
+            limit: None,
         }
+    }
+
+    /// `ClickHouse`의 `String`은 바이트를 담아 바이너리 열과 서로 옮긴다. 다른 글자 열과 `Enum`은 아니다.
+    #[test]
+    fn byte_strings_and_binary_columns_hold_the_same() {
+        use ColumnKind::{Bytes, Text};
+        use SqlDialect::{ClickHouse, Postgres};
+        let blocked = CopyFit::Blocked(CopyBlock::Kinds);
+        let source = |type_name: &str, kind, dialect| {
+            CopyField::of_table(&[ColumnInfo::new("c", type_name, kind)], dialect).remove(0)
+        };
+        for (type_name, expected) in [
+            ("String", CopyFit::Same),
+            ("Nullable(FixedString(16))", CopyFit::Same),
+            ("LowCardinality(Nullable(String))", CopyFit::Same),
+            ("Enum8('String' = 1)", blocked),
+        ] {
+            let from = source(type_name, Text, ClickHouse);
+            let binary = target("c", "bytea", Bytes);
+            assert_eq!(from.fit(&binary, Postgres), expected, "{type_name}에서");
+            let from = source("bytea", Bytes, Postgres);
+            let to = target("c", type_name, Text);
+            assert_eq!(from.fit(&to, ClickHouse), expected, "{type_name}으로");
+        }
+        let text = source("text", Text, Postgres);
+        assert_eq!(text.fit(&target("c", "bytea", Bytes), Postgres), blocked);
+        let binary = source("bytea", Bytes, Postgres);
+        assert_eq!(binary.fit(&target("c", "text", Text), Postgres), blocked);
+    }
+
+    /// UTF-8인 바이트는 글자로 오고 아닌 것은 바이트로 온다. 둘 다 원래 바이트로 들어간다.
+    #[test]
+    fn byte_strings_are_written_as_their_bytes() {
+        let source = [ColumnInfo::new("c", "String", ColumnKind::Text)];
+        let binary = target("c", "bytea", ColumnKind::Bytes);
+        let written = |from| {
+            let fields = CopyField::of_table(&source, from);
+            let columns = CopyColumns::of_table(&[(&fields[0], &binary)], SqlDialect::Postgres);
+            let mut writer = ImportWriter::new(ImportPlan {
+                schema: "s".into(),
+                relation: "t".into(),
+                columns: columns.writes,
+                width: columns.reads.len(),
+                empty: EmptyFields::default(),
+                null_text: None,
+                identity: IdentityValues::default(),
+                dialect: SqlDialect::Postgres,
+            });
+            for (number, value) in (1..).zip([
+                Value::Text("가".into()),
+                Value::Bytes([0, 0xFF].into()),
+                Value::Text("".into()),
+            ]) {
+                writer.push_values(&[value], number, &FixedOffset::from_seconds(0))?;
+            }
+            Ok::<_, RowError>(writer.finish().map(|batch| batch.sql().to_owned()))
+        };
+        assert_eq!(
+            written(SqlDialect::ClickHouse),
+            Ok(Some(
+                r"INSERT INTO s.t (c) VALUES (E'\\xeab080'), (E'\\x00ff'), (E'\\x')".to_owned()
+            ))
+        );
+        assert!(written(SqlDialect::Sqlite).is_err(), "글자를 담는 타입이다");
     }
 
     /// `MySQL`의 `TIMESTAMP`는 시점을 담는 열로 갈 때만 UTC로 읽는다. 시간대가 없는 열에는 화면에 보이는 시각이 그대로 간다.

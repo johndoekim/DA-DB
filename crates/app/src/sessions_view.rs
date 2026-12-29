@@ -426,6 +426,7 @@ impl SessionsView {
     fn stops(&self) -> &'static [SessionStop] {
         match self.tools {
             SessionTools::None => &[],
+            SessionTools::Cancel => &[SessionStop::Cancel],
             SessionTools::End => &[SessionStop::End],
             SessionTools::CancelAndEnd => &[SessionStop::Cancel, SessionStop::End],
         }

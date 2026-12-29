@@ -2,11 +2,12 @@ use super::{FormatEdit, FormatGap, FormatOutcome, format_sql};
 use crate::complete::KeywordCase;
 use crate::sql_check::SqlDialect;
 
-const ALL: [SqlDialect; 4] = [
+const ALL: [SqlDialect; 5] = [
     SqlDialect::Postgres,
     SqlDialect::MySql,
     SqlDialect::Sqlite,
     SqlDialect::SqlServer,
+    SqlDialect::ClickHouse,
 ];
 
 /// 글 전체를 골라 정리한 글. 바꿀 것이 없으면 그대로다.
@@ -752,4 +753,83 @@ fn large_format_time() {
             assert!(matches!(outcome, FormatOutcome::Changed(_)));
         }
     }
+}
+
+/// `ClickHouse`의 절도 저마다 한 줄이다.
+#[test]
+fn clickhouse_clauses() {
+    let check = |before, after| check_in(SqlDialect::ClickHouse, before, after);
+    check(
+        "select a,count() from db.t final prewhere d='x' and a>1 where b=2 group by a with totals having count()>1 order by a limit 3 by a limit 10 settings max_threads=1,final=1 format JSONEachRow",
+        "
+select a, count()
+from db.t final
+prewhere d = 'x'
+  and a > 1
+where b = 2
+group by a with totals
+having count() > 1
+order by a
+limit 3 by a
+limit 10
+settings max_threads = 1, final = 1
+format JSONEachRow",
+    );
+    check(
+        "from t select a where b=1",
+        "
+from t
+select a
+where b = 1",
+    );
+    check(
+        "select x from t array join xs as x global any left join u on t.a=u.a asof join w using (a)",
+        "
+select x
+from t
+array join xs as x
+global any left join u on t.a = u.a
+asof join w using (a)",
+    );
+    check(
+        "select d from t order by d with fill from 1 to 9 step 2",
+        "
+select d
+from t
+order by d with fill from 1 to 9 step 2",
+    );
+    // 절의 이름은 열과 함수의 이름으로도 쓴다.
+    check(
+        "select format, settings, format('{}', a), map('a', 1), {'a':1,'b':2} from t where format=1",
+        "
+select format, settings, format('{}', a), map('a', 1), {'a':1, 'b':2}
+from t
+where format = 1",
+    );
+    check(
+        "select arrayMap(x->x+1,[1,2]), a?1:2 from t where id={id:UInt32} limit {n:UInt32}",
+        "
+select arrayMap(x->x+1, [1, 2]), a?1:2
+from t
+where id = {id:UInt32}
+limit {n:UInt32}",
+    );
+}
+
+/// 문장 뒤에 붙은 자료에서는 줄바꿈도 값이다.
+#[test]
+fn clickhouse_inline_data_is_left_alone() {
+    let run = |sql: &str| {
+        let dialect = Some(SqlDialect::ClickHouse);
+        format_sql(sql, 0..sql.len(), dialect, None)
+    };
+    let data = "insert into t format CSV\n1,2\n3,4";
+    assert_eq!(run(data), FormatOutcome::Skipped(FormatGap::Unsupported));
+    assert_eq!(
+        formatted(
+            "insert into t (a,b) select a,b from u",
+            SqlDialect::ClickHouse
+        ),
+        "insert into t (a, b)\nselect a, b\nfrom u"
+    );
 }

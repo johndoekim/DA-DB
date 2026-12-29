@@ -262,6 +262,8 @@ pub enum Undo {
     Failed(QueryError),
     /// 바꾼 것은 없지만 저장점을 열다 실패해 앞서 열린 트랜잭션이 실패 상태가 됐다(PostgreSQL, #71 최종 검토).
     LeftFailed,
+    /// 트랜잭션이 없는 DB라 되돌리지 못한다. 앞서 보낸 문장은 저장됐다(ClickHouse, #185).
+    NoTransaction,
 }
 
 /// 마지막이 아닌 문장의 결과.
@@ -1188,6 +1190,9 @@ async fn finish(
     result
 }
 
+/// 저장을 감싸는 방법과 그 문장. 트랜잭션이 없는 DB(ClickHouse, #185)는 감싸지 않아 `None`이고, 문장마다 바로 저장된다.
+type Wrap = Option<(SaveWrap, EditTransaction)>;
+
 /// 저장을 감싸는 방법(#71).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SaveWrap {
@@ -1350,19 +1355,18 @@ async fn open_wrap(
     connection: &mut dyn Connection,
     run: RunId,
     exchange: &Exchange<'_>,
-) -> Result<(SaveWrap, EditTransaction), Box<SaveError>> {
+) -> Result<Wrap, Box<SaveError>> {
     let nothing = |failure| {
         Box::new(SaveError {
             failure,
             undo: Undo::Nothing,
         })
     };
-    let wrap = save_wrap(
-        exchange.close_rule.transaction.get(),
-        connection.commit_mode(),
-    )
-    .map_err(nothing)?;
-    let wrap_sql = EditTransaction::new(exchange.close_rule.dialect, connection.commit_mode());
+    let mode = connection.commit_mode();
+    let Some(wrap_sql) = EditTransaction::new(exchange.close_rule.dialect, mode) else {
+        return Ok(None);
+    };
+    let wrap = save_wrap(exchange.close_rule.transaction.get(), mode).map_err(nothing)?;
     let open = wrap.open(wrap_sql);
     match send_save_sql(connection, (run, open), SaveStep::Forward, exchange).await {
         Ok(Ok(_)) => {}
@@ -1383,16 +1387,19 @@ async fn open_wrap(
         Err(NotSent::Cancelled) => return Err(nothing(SaveFailure::Cancelled)),
         Err(NotSent::Closed) => return Err(nothing(SaveFailure::Wrap(session_closed()))),
     }
-    Ok((wrap, wrap_sql))
+    Ok(Some((wrap, wrap_sql)))
 }
 
 /// 문장이 모두 맞았다. [`open_wrap`]이 연 것을 닫는다(자동 커밋이면 커밋). 실패하면 부른 쪽이 되돌린다.
 async fn close_wrap(
     connection: &mut dyn Connection,
     run: RunId,
-    (wrap, wrap_sql): (SaveWrap, EditTransaction),
+    wrap: Wrap,
     exchange: &Exchange<'_>,
 ) -> Result<SaveOutcome, SaveFailure> {
+    let Some((wrap, wrap_sql)) = wrap else {
+        return Ok(SaveOutcome::Committed);
+    };
     let Some(close) = wrap.close(wrap_sql) else {
         return Ok(wrap.outcome());
     };
@@ -1426,7 +1433,7 @@ async fn save(
     job: &SaveJob,
     exchange: &Exchange<'_>,
 ) -> Result<Saved, Box<SaveError>> {
-    let (wrap, wrap_sql) = open_wrap(connection, run, exchange).await?;
+    let wrap = open_wrap(connection, run, exchange).await?;
     let mut rows = Vec::new();
     let failure = 'saving: {
         match find_conflicts(connection, run, job, exchange).await {
@@ -1464,12 +1471,12 @@ async fn save(
                 Err(rows) => break 'saving SaveFailure::RowsAffected { index, rows },
             }
         }
-        match close_wrap(connection, run, (wrap, wrap_sql), exchange).await {
+        match close_wrap(connection, run, wrap, exchange).await {
             Ok(outcome) => return Ok(Saved { outcome, rows }),
             Err(failure) => failure,
         }
     };
-    let undo = undo_save(connection, run, (wrap, wrap_sql), exchange).await;
+    let undo = undo_save(connection, run, wrap, exchange).await;
     Err(Box::new(SaveError { failure, undo }))
 }
 
@@ -1510,9 +1517,12 @@ fn checked(check: SaveCheck, sent: Sent) -> Result<Checked, Option<u64>> {
 async fn undo_save(
     connection: &mut dyn Connection,
     run: RunId,
-    (wrap, wrap_sql): (SaveWrap, EditTransaction),
+    wrap: Wrap,
     exchange: &Exchange<'_>,
 ) -> Undo {
+    let Some((wrap, wrap_sql)) = wrap else {
+        return Undo::NoTransaction;
+    };
     let gone = || exchange.close_rule.transaction.get() == TransactionStatus::Idle;
     let rollback = async |connection: &mut dyn Connection, done: Undo| match send_save_sql(
         connection,

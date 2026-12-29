@@ -1,11 +1,11 @@
 //! 고친 내용마다 네 방언의 문장. 실제 서버에서 되는지는 드라이버의 `tests/table_design.rs`가 본다.
 
 use super::{
-    ColumnId, ColumnShape, DefaultConstraint, DefaultShape, DraftProblem, DropTarget, EditScope,
-    ForeignDraft, ForeignPair, FragmentPlace, FragmentProblem, IndexKind, KeptAttributes, KeyDraft,
-    KeySpec, MoveStep, NamedBy, Numbering, ReferentialAction, ShapeValue, TableDesign, TableDraft,
-    TableShape, alter_table_sql, can_drop, create_table_sql, drop_sql, rename_relation_sql,
-    shown_columns,
+    ColumnId, ColumnShape, DefaultConstraint, DefaultShape, DesignFeature, DraftProblem,
+    DropTarget, EditScope, ForeignDraft, ForeignPair, FragmentPlace, FragmentProblem, IndexKind,
+    KeptAttributes, KeyDraft, KeySpec, MoveStep, NamedBy, Numbering, ReferentialAction, ShapeValue,
+    TableDesign, TableDraft, TableShape, alter_table_sql, can_drop, create_table_sql, drop_sql,
+    rename_relation_sql, shown_columns, supports,
 };
 use crate::SqlDialect;
 use crate::catalog::{
@@ -957,4 +957,82 @@ fn changed_structure_is_noticed() {
     assert!(!first.is_same(&elsewhere, MY), "MySQL은 글자까지 견준다");
     assert!(!first.is_same(&shape("text", "'ok'::text"), PG));
     assert!(!first.is_same(&shape("mood", "'bad'::mood"), PG));
+}
+
+/// ClickHouse(#185)의 테이블은 화면에서 만들고 고치지 않는다. 이름을 바꾸고 지우는 것은 된다.
+#[test]
+fn clickhouse_tables_are_only_renamed_and_dropped() {
+    const CH: SqlDialect = SqlDialect::ClickHouse;
+    let mut draft = TableDraft::new("t");
+    add(&mut draft, "a", "UInt8");
+    assert_eq!(
+        create_table_sql("app", &draft, CH),
+        Err(DraftProblem::Unsupported)
+    );
+    let design = items();
+    let mut changed = design.draft();
+    changed.columns[1].name = "title".into();
+    assert_eq!(
+        alter_table_sql(&design, &changed, CH),
+        Err(DraftProblem::Unsupported)
+    );
+    assert!(!supports(CH, DesignFeature::Tables));
+    assert!(!supports(CH, DesignFeature::Transaction));
+    assert!(
+        ALL.iter()
+            .all(|dialect| supports(*dialect, DesignFeature::Tables))
+    );
+
+    let kinds = [
+        (RelationKind::Table, "TABLE"),
+        (RelationKind::View, "VIEW"),
+        (RelationKind::MaterializedView, "VIEW"),
+        (RelationKind::ForeignTable, "DICTIONARY"),
+    ];
+    for (kind, word) in kinds {
+        let target = DropTarget::Relation {
+            schema: "app",
+            name: "my t",
+            kind,
+        };
+        assert_eq!(
+            drop_sql(target, CH, true),
+            Some(format!("DROP {word} app.`my t`"))
+        );
+        assert_eq!(
+            rename_relation_sql(("app", "a"), kind, "New", CH).as_deref(),
+            Some("RENAME TABLE app.a TO app.New")
+        );
+    }
+    let within = |object: &ObjectInfo| {
+        let scope = ObjectScope::Relation {
+            schema: "app",
+            relation: "items",
+        };
+        drop_sql(DropTarget::Object { scope, object }, CH, false)
+    };
+    assert_eq!(
+        within(&index("by_price", IndexKey::Plain, &["price"])).as_deref(),
+        Some("ALTER TABLE app.items DROP INDEX by_price")
+    );
+    assert_eq!(within(&index("id", IndexKey::Primary, &["id"])), None);
+    assert_eq!(
+        within(&constraint("positive", ConstraintKind::Check, &[])).as_deref(),
+        Some("ALTER TABLE app.items DROP CONSTRAINT positive")
+    );
+    let function = ObjectInfo {
+        name: Some("plusOne".into()),
+        detail: ObjectDetail::Routine {
+            kind: RoutineKind::Function,
+            arguments: "x".into(),
+        },
+    };
+    let in_schema = DropTarget::Object {
+        scope: ObjectScope::Schema("app"),
+        object: &function,
+    };
+    assert_eq!(
+        drop_sql(in_schema, CH, false).as_deref(),
+        Some("DROP FUNCTION plusOne")
+    );
 }

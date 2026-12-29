@@ -44,6 +44,7 @@ fn drivers() -> Vec<(&'static str, TargetForm)> {
         ("mysql", network(3306)),
         ("sqlite", TargetForm::File),
         ("sqlserver", sqlserver(HostForm::AddressOrInstance, WINDOWS)),
+        ("clickhouse", network(8123)),
     ]
 }
 
@@ -172,7 +173,7 @@ fn maps_supported_drivers() {
 fn table_ids_are_listed() {
     assert_eq!(
         dbeaver_driver_ids().collect::<Vec<_>>(),
-        ["postgres", "mysql", "sqlite", "sqlserver"]
+        ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"]
     );
 }
 
@@ -364,6 +365,98 @@ fn sqlserver_connections_are_read() {
     let tls = |name: &str| profile(&plan, name).network().unwrap().tls.clone();
     assert_eq!(tls("verified"), TlsMode::VerifyFull { ca_file: None });
     assert_eq!(tls("trusting"), TlsMode::Require);
+}
+
+/// ClickHouse: 두 드라이버와 옛 `generic`, 빈 사용자, URL, TLS 처리기. 트랜잭션이 없어 운영 유형의 수동 커밋은 옮기지 않는다.
+#[test]
+fn clickhouse_connections_are_read() {
+    let ch = |name: &str, driver: &str, config: &str| {
+        let provider = if name == "generic" {
+            "generic"
+        } else {
+            "clickhouse"
+        };
+        format!(
+            r#"{{"provider": "{provider}", "driver": "{driver}", "name": "{name}", "configuration": {{{config}}}}}"#
+        )
+    };
+    let ssl = |properties: &str| {
+        format!(
+            r#""host": "h", "port": "8443", "handlers": {{"clickhouse-ssl": {{"enabled": true, "properties": {{{properties}}}}}}}"#
+        )
+    };
+    let plan = plan(
+        &source(&[
+            (
+                "a",
+                &ch(
+                    "new",
+                    "com_clickhouse",
+                    r#""host": "h", "port": "8124", "database": "shop", "user": "dev", "type": "prod""#,
+                ),
+            ),
+            ("b", &ch("old", "yandex_clickhouse", r#""host": "h""#)),
+            ("c", &ch("generic", "yandex_clickhouse", r#""host": "h""#)),
+            (
+                "d",
+                &ch(
+                    "url",
+                    "com_clickhouse",
+                    r#""configurationType": "URL", "url": "jdbc:clickhouse:https://h:8443/shop?compress=1""#,
+                ),
+            ),
+            ("e", &ch("strict", "com_clickhouse", &ssl(""))),
+            (
+                "f",
+                &ch(
+                    "inside",
+                    "com_clickhouse",
+                    &ssl(r#""ssl.mode": "STRICT", "ssl.ca.cert.value": "-----BEGIN""#),
+                ),
+            ),
+            (
+                "g",
+                &ch("none", "com_clickhouse", &ssl(r#""ssl.mode": "NONE""#)),
+            ),
+        ]),
+        None,
+    );
+
+    for (name, port, user, database) in [
+        ("new", 8124, "dev", "shop"),
+        ("old", 8123, "default", ""),
+        ("generic", 8123, "default", ""),
+        ("url", 8443, "default", "shop"),
+    ] {
+        let profile = profile(&plan, name);
+        assert_eq!(profile.driver, "clickhouse");
+        assert_eq!(profile.commit, CommitMode::Auto, "{name}");
+        let network = profile.network().unwrap();
+        assert_eq!(
+            (
+                &*network.host,
+                network.port,
+                &*network.user,
+                &*network.database
+            ),
+            ("h", port, user, database),
+            "{name}"
+        );
+        assert_eq!(network.tls, TlsMode::Prefer, "{name}");
+        assert_eq!(item(&plan, name).db, "ClickHouse");
+    }
+    assert_eq!(profile(&plan, "new").tag, ConnectionTag::Production);
+    let tls = |name: &str| profile(&plan, name).network().unwrap().tls.clone();
+    let verified = TlsMode::VerifyFull { ca_file: None };
+    assert_eq!(
+        (tls("strict"), tls("inside"), tls("none")),
+        (verified.clone(), verified, TlsMode::Require)
+    );
+    let missed = |name: &str| {
+        let notes = &item(&plan, name).notes;
+        notes.iter().any(|note| note == CERT_NOT_MOVED_NOTE.get())
+    };
+    assert_eq!((missed("strict"), missed("inside")), (false, true));
 }
 
 /// Windows 계정을 받지 않는 OS나 인스턴스를 찾지 않는 드라이버면 지금처럼 알린다.

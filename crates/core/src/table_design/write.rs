@@ -197,9 +197,10 @@ pub(super) fn ident(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
 pub(super) fn text_literal(text: &str, dialect: SqlDialect) -> String {
     let escapes = match dialect {
         SqlDialect::MySql => Escapes::Export,
-        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::SqlServer => {
-            Escapes::ModeIndependent
-        }
+        SqlDialect::Postgres
+        | SqlDialect::Sqlite
+        | SqlDialect::SqlServer
+        | SqlDialect::ClickHouse => Escapes::ModeIndependent,
     };
     let mut out = String::new();
     write_text_literal(&mut out, text, dialect, escapes);

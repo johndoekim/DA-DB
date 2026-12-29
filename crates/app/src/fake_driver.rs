@@ -1249,6 +1249,7 @@ impl Connection for FakeConnection {
     fn session_tools(&self) -> SessionTools {
         match self.state.dialect.get() {
             Some(SqlDialect::Sqlite) => SessionTools::None,
+            Some(SqlDialect::ClickHouse) => SessionTools::Cancel,
             Some(SqlDialect::SqlServer) => SessionTools::End,
             _ => SessionTools::CancelAndEnd,
         }
@@ -2006,7 +2007,9 @@ fn rereads_fake_items(sql: &str) -> bool {
 /// 방언은 새 행을 `RETURNING`으로 읽어 이런 `SELECT`가 견줄 때뿐이다.
 pub fn reads_current_item(sql: &str, dialect: SqlDialect) -> bool {
     match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite => rereads_fake_items(sql),
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
+            rereads_fake_items(sql)
+        }
         SqlDialect::MySql => rereads_fake_items(sql) && sql.ends_with(" FOR UPDATE"),
         SqlDialect::SqlServer => sql.contains(" FROM public.fake_items WITH (REPEATABLEREAD) "),
     }

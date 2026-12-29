@@ -133,8 +133,8 @@ pub(super) fn tls_settings(
 }
 
 /// 켜진 TLS 처리기의 방식. PostgreSQL 처리기는 libpq 이름의 `sslMode`를 쓰고, MySQL 처리기는 `ssl.verify.server`
-/// (없으면 켜짐)로 서버 인증서를 검증한다. SQL Server 처리기는 연결의 "서버 인증서 신뢰"가 꺼져 있으면 검증한다. 모르는 꼴이면
-/// `필수`다.
+/// (없으면 켜짐)로 서버 인증서를 검증한다. SQL Server 처리기는 연결의 "서버 인증서 신뢰"가 꺼져 있으면 검증하고, ClickHouse
+/// 처리기는 `ssl.mode`가 `NONE`이 아니면 검증한다. 모르는 꼴이면 `필수`다.
 ///
 /// 호스트 이름을 보지 않던 연결(`verify-ca`, MySQL)은 CA 파일을 옮길 수 있으면(`has_ca`) 그대로 `인증서 검증(CA만)`이다. CA 파일
 /// 없이는 그 방식을 쓸 수 없어 `인증서 검증(전체)`(OS 인증서 저장소)로 옮긴다. 검증을 끈 채 옮기면 가로채기를 막지 못하고 알아채기도
@@ -152,6 +152,12 @@ fn tls_kind(source: &SourceConnection, handler: &Handler, has_ca: bool) -> TlsKi
             "verify-ca" => ca_only,
             "verify-full" => TlsKind::VerifyFull,
             _ => TlsKind::Require,
+        };
+    }
+    if handler.id == "clickhouse-ssl" {
+        return match handler.text("ssl.mode") {
+            Some(mode) if mode.eq_ignore_ascii_case("NONE") => TlsKind::Require,
+            _ => ca_only,
         };
     }
     if handler.id == "mssql_ssl" {

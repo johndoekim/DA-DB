@@ -19,11 +19,12 @@ pub(crate) use print::{LINE_WIDTH, width};
 use print::{Place, print};
 
 /// 연결이 없을 때 모두 맞춰 볼 방언.
-const DIALECTS: [SqlDialect; 4] = [
+const DIALECTS: [SqlDialect; 5] = [
     SqlDialect::Postgres,
     SqlDialect::MySql,
     SqlDialect::Sqlite,
     SqlDialect::SqlServer,
+    SqlDialect::ClickHouse,
 ];
 
 /// 정리한 글. 위치는 모두 바이트다.
@@ -65,8 +66,8 @@ pub enum FormatGap {
 ///
 /// - 문장의 일부만 골랐으면 고른 낱말까지만 정리한다. 낱말의 중간에서 자르지 않는다.
 /// - `case`가 있으면 예약어의 대소문자를 맞춘다.
-/// - `dialect`를 모르면(연결이 없으면) `PostgreSQL`로 정리하고, 네 방언 모두에서 뜻이 같을 때만 바꾼다. 대소문자도 네 방언
-///   모두의 예약어만 맞춘다. 한 방언의 예약어가 다른 방언에서는 테이블 이름일 수 있다.
+/// - `dialect`를 모르면(연결이 없으면) `PostgreSQL`로 정리하고, 모든 방언에서 뜻이 같을 때만 바꾼다. 대소문자도 모든 방언의
+///   예약어만 맞춘다. 한 방언의 예약어가 다른 방언에서는 테이블 이름일 수 있다.
 /// - `selection`이 `sql` 밖이거나 글자 경계가 아니면 [`FormatGap::Empty`]다.
 ///
 /// [`statements_to_run`]: crate::statements_to_run

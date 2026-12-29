@@ -22,7 +22,6 @@ mod maintenance;
 mod outline;
 mod packet;
 mod status;
-mod stream;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

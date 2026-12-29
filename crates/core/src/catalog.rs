@@ -293,6 +293,8 @@ pub enum NameScope {
     Schema,
     /// 관계 안에서 하나다. 관계를 정하는 문장 안에서 이름만 쓴다.
     Relation,
+    /// 서버 전체에서 하나다. 스키마에 들지 않아 이름만 쓴다(`ClickHouse`의 함수).
+    Server,
 }
 
 /// DDL을 볼 대상.
@@ -348,9 +350,10 @@ impl Ddl {
     ) -> Self {
         let (end, between): (fn(&str, SqlDialect) -> String, _) = match dialect {
             SqlDialect::SqlServer => (|statement, _| statement.to_owned(), "\nGO\n\n"),
-            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => {
-                (ended_statement, "\n\n")
-            }
+            SqlDialect::Postgres
+            | SqlDialect::MySql
+            | SqlDialect::Sqlite
+            | SqlDialect::ClickHouse => (ended_statement, "\n\n"),
         };
         let statements: Vec<String> = statements
             .into_iter()
@@ -401,7 +404,8 @@ pub struct RelationDetails {
     pub estimated_rows: Option<u64>,
     /// 크기. DB가 알려 주지 않거나 크기가 없는 관계(뷰)는 `None`이다.
     pub sizes: Option<RelationSizes>,
-    /// 저장 방식(PostgreSQL 접근 방식 `heap`, MySQL 엔진 `InnoDB` 등). 없으면 `None`이다.
+    /// 저장 방식(PostgreSQL 접근 방식 `heap`, MySQL 엔진 `InnoDB` 등). 없으면 `None`이다. `ClickHouse`는 엔진 뒤에 파티션과 정렬
+    /// 키 같은 설정을 붙인다.
     pub storage: Option<Box<str>>,
     /// 관계 주석. 없으면 `None`이다.
     pub comment: Option<Box<str>>,

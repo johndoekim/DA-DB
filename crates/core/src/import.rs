@@ -7,15 +7,17 @@ mod convert;
 mod copy;
 mod csv;
 mod guess;
+mod limit;
 mod target;
 mod value;
 
 pub use batch::{
     EmptyFields, FileEncoding, FirstLine, IdentityValues, ImportBatch, ImportColumn, ImportPlan,
-    ImportWriter, RowError, RowProblem,
+    ImportWriter, RowError, RowProblem, TextInBinary,
 };
 pub use convert::{CopyBlock, CopyFit, CopyValueError, copy_value, kind_fit};
 pub use copy::{CopyColumns, CopyField, copy_select};
 pub use csv::{CsvError, CsvField, CsvReader, CsvRecord, Quoting, csv_sample};
 pub use guess::{guess_header, guess_separator, match_fields, match_names};
-pub use target::{ImportTarget, TargetColumn, TargetValue, UndoSupport};
+pub use limit::{OutOfRange, ValueLimit};
+pub use target::{ImportTarget, TargetColumn, TargetNull, TargetValue, UndoSupport};

@@ -9,7 +9,9 @@ use std::borrow::Cow;
 
 use crate::catalog::NameScope;
 use crate::sql_check::SqlDialect;
-use keywords::{MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED, SQLSERVER_RESERVED};
+use keywords::{
+    CLICKHOUSE_RESERVED, MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED, SQLSERVER_RESERVED,
+};
 
 /// `SELECT` 미리 보기가 가져오는 행 수.
 pub const PREVIEW_ROWS: u32 = 200;
@@ -28,6 +30,8 @@ pub const PREVIEW_ROWS: u32 = 200;
 ///
 /// SQL Server 규칙: 그대로 쓰는 글자는 MySQL 규칙과 같고, 아니면 `[ ]`로 감싸고 안의 `]`는 `]]`로 쓴다. `"`와 달리
 /// `QUOTED_IDENTIFIER` 설정과 상관없다.
+///
+/// ClickHouse 규칙: 그대로 쓰는 글자는 MySQL 규칙과 같고, 아니면 백틱으로 감싸고 안의 `\`와 백틱 앞에 `\`를 붙인다.
 #[must_use]
 pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
     match dialect {
@@ -59,6 +63,14 @@ pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
                 Cow::Owned(format!("[{}]", name.replace(']', "]]")))
             }
         }
+        SqlDialect::ClickHouse => {
+            if is_bare_any_case(name, CLICKHOUSE_RESERVED) {
+                Cow::Borrowed(name)
+            } else {
+                let escaped = name.replace('\\', "\\\\").replace('`', "\\`");
+                Cow::Owned(format!("`{escaped}`"))
+            }
+        }
     }
 }
 
@@ -76,13 +88,13 @@ pub fn qualified_name(schema: &str, relation: &str, dialect: SqlDialect) -> Stri
     )
 }
 
-/// 객체 이름을 SQL에 넣을 글자. 스키마 안의 이름([`NameScope::Schema`])은 `스키마.이름`, 관계 안의 이름은
-/// 이름만이다. 둘 다 [`quote_identifier`]를 거친다.
+/// 객체 이름을 SQL에 넣을 글자. 스키마 안의 이름([`NameScope::Schema`])은 `스키마.이름`, 관계 안의 이름과 서버 전체의
+/// 이름은 이름만이다. 둘 다 [`quote_identifier`]를 거친다.
 #[must_use]
 pub fn scoped_name(scope: NameScope, schema: &str, name: &str, dialect: SqlDialect) -> String {
     match scope {
         NameScope::Schema => qualified_name(schema, name, dialect),
-        NameScope::Relation => quote_identifier(name, dialect).into_owned(),
+        NameScope::Relation | NameScope::Server => quote_identifier(name, dialect).into_owned(),
     }
 }
 
@@ -90,10 +102,12 @@ pub fn scoped_name(scope: NameScope, schema: &str, name: &str, dialect: SqlDiale
 #[must_use]
 pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
     match dialect {
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => format!(
-            "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
-            qualified_name(schema, relation, dialect)
-        ),
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
+            format!(
+                "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
+                qualified_name(schema, relation, dialect)
+            )
+        }
         SqlDialect::SqlServer => format!(
             "SELECT TOP ({PREVIEW_ROWS}) * FROM {};",
             qualified_name(schema, relation, dialect)
@@ -144,6 +158,7 @@ pub(crate) fn is_quoted_keyword(word: &str, dialect: SqlDialect) -> bool {
         SqlDialect::MySql => MYSQL_RESERVED.binary_search(&word).is_ok(),
         SqlDialect::Sqlite => SQLITE_RESERVED.binary_search(&word).is_ok(),
         SqlDialect::SqlServer => SQLSERVER_RESERVED.binary_search(&word).is_ok(),
+        SqlDialect::ClickHouse => CLICKHOUSE_RESERVED.binary_search(&word).is_ok(),
     }
 }
 
@@ -385,6 +400,51 @@ mod tests {
         );
         assert!(
             SQLITE_RESERVED
+                .iter()
+                .all(|word| word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
+            "소문자와 _만 있어야 한다"
+        );
+    }
+
+    #[test]
+    fn clickhouse_names() {
+        const CH: SqlDialect = SqlDialect::ClickHouse;
+        let cases = [
+            ("events", "events"),
+            ("eventTime", "eventTime"),
+            ("Events", "Events"),
+            ("user", "user"),
+            ("select", "`select`"),
+            ("FROM", "`FROM`"),
+            // 열이 있어도 수로 읽는다.
+            ("nan", "`nan`"),
+            ("1st", "`1st`"),
+            ("a.b", "`a.b`"),
+            ("가격", "`가격`"),
+            ("a`b", "`a\\`b`"),
+            ("a\\b", "`a\\\\b`"),
+            ("a\"b", "`a\"b`"),
+            ("", "``"),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(quote_identifier(name, CH), expected, "{name}");
+        }
+        assert_eq!(
+            preview_select("default", "my events", CH),
+            "SELECT * FROM default.`my events` LIMIT 200;"
+        );
+    }
+
+    #[test]
+    fn clickhouse_reserved_list_is_sorted_lowercase() {
+        use super::keywords::CLICKHOUSE_RESERVED;
+
+        assert!(
+            CLICKHOUSE_RESERVED.windows(2).all(|pair| pair[0] < pair[1]),
+            "정렬되어 있고 겹치지 않아야 한다"
+        );
+        assert!(
+            CLICKHOUSE_RESERVED
                 .iter()
                 .all(|word| word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
             "소문자와 _만 있어야 한다"

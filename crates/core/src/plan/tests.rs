@@ -716,6 +716,15 @@ fn gaps_say_why_a_plan_cannot_be_asked() {
         ("select 1", pg, Measure, None),
         ("with a as (select 1) select * from a", pg, Measure, None),
         ("select 1", SqlDialect::Sqlite, Estimate, None),
+        // ClickHouse는 조회의 계획만 준다.
+        ("from t select a", SqlDialect::ClickHouse, Estimate, None),
+        ("select 1", SqlDialect::ClickHouse, Measure, None),
+        (
+            "insert into t select 1",
+            SqlDialect::ClickHouse,
+            Estimate,
+            Some(PlanGap::NoPlan),
+        ),
         (
             "select 1",
             SqlDialect::Sqlite,

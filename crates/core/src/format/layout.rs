@@ -23,6 +23,11 @@ const JOIN_WORDS: [&str; 11] = [
     "REMOTE",
 ];
 
+/// `ClickHouse`에서 `JOIN` 앞에 더 올 수 있는 단어.
+const CLICKHOUSE_JOIN_WORDS: [&str; 8] = [
+    "ALL", "ANTI", "ANY", "ARRAY", "ASOF", "GLOBAL", "PASTE", "SEMI",
+];
+
 /// 예약어가 아닌데 정해진 자리에서는 키워드인 단어. 그 자리에서만 대소문자를 맞춘다.
 const PLACED_WORDS: [&str; 27] = [
     "CONFLICT",
@@ -288,8 +293,23 @@ impl Layout<'_> {
         let first = [
             "SELECT", "WITH", "VALUES", "INSERT", "REPLACE", "UPDATE", "DELETE", "MERGE", "EXPLAIN",
         ];
-        let known = self.is_any(0, &first) || (self.is_open(0) && self.starts_query(all.clone()));
-        known.then(|| self.block(all, Scope::Statement))
+        let known = self.is_any(0, &first)
+            || (self.is_open(0) && self.starts_query(all.clone()))
+            || (self.dialect == SqlDialect::ClickHouse && self.is(0, "FROM"));
+        (known && !self.carries_data()).then(|| self.block(all, Scope::Statement))
+    }
+
+    /// `ClickHouse`의 `INSERT INTO t FORMAT CSV`처럼 뒤에 SQL이 아닌 자료가 붙은 문장인지. 자료에서는 줄바꿈도 값이다.
+    fn carries_data(&self) -> bool {
+        self.dialect == SqlDialect::ClickHouse
+            && self.is(0, "INSERT")
+            && self.elements(0..self.atoms.len()).any(|index| {
+                self.is(index, "FORMAT")
+                    && self
+                        .atoms
+                        .get(index + 2)
+                        .is_some_and(|after| after.kind != Kind::Semicolon)
+            })
     }
 
     /// `CREATE TABLE`과 `CREATE VIEW … AS`.
@@ -396,6 +416,7 @@ impl Layout<'_> {
         let after = |words: &[&str]| before.is_some_and(|before| self.is_any(before, words));
         let at = |end, shape, tag| Some(Head { end, shape, tag });
         let next = index + 1;
+        let clickhouse = self.dialect == SqlDialect::ClickHouse;
         let word = self.text(index).to_ascii_uppercase();
         match word.as_str() {
             "EXPLAIN" if index == range.start => at(next, Shape::Inline, Tag::Prefix),
@@ -403,8 +424,17 @@ impl Layout<'_> {
                 at(self.skip(next, &["RECURSIVE"]), Shape::Ctes, Tag::With)
             }
             "SELECT" => at(self.select_head(next), Shape::List, Tag::Select),
+            // `ORDER BY a WITH FILL FROM 1 TO 9`의 `FROM`은 절이 아니다.
+            "FROM" if after(&["FILL"]) && index >= 2 && self.is(index - 2, "WITH") => None,
             "FROM" if !after(&["DISTINCT"]) => at(next, Shape::Tables, Tag::Rest),
             "WHERE" | "HAVING" => at(next, Shape::Conditions, Tag::Rest),
+            "PREWHERE" | "QUALIFY" if clickhouse => at(next, Shape::Conditions, Tag::Rest),
+            "SETTINGS" if clickhouse && self.is_symbol(next + 1, "=") => {
+                at(next, Shape::List, Tag::Rest)
+            }
+            "FORMAT" if clickhouse && self.names_format(next, range.end) => {
+                at(next, Shape::Inline, Tag::Rest)
+            }
             "GROUP" | "ORDER" if self.is(next, "BY") => {
                 self.placed[next] = true;
                 at(next + 1, Shape::List, Tag::Rest)
@@ -555,7 +585,11 @@ impl Layout<'_> {
         if walk.tag == Tag::Select {
             return None;
         }
-        let join = self.skip(index, &JOIN_WORDS);
+        let mut join = self.skip(index, &JOIN_WORDS);
+        if self.dialect == SqlDialect::ClickHouse {
+            let words = [&JOIN_WORDS[..], &CLICKHOUSE_JOIN_WORDS].concat();
+            join = self.skip(index, &words);
+        }
         self.is_any(join, &["JOIN", "APPLY", "STRAIGHT_JOIN"])
             .then_some(Head {
                 end: join + 1,
@@ -612,6 +646,23 @@ impl Layout<'_> {
             }
         }
         end
+    }
+
+    fn is_symbol(&self, index: usize, symbol: &str) -> bool {
+        self.atoms
+            .get(index)
+            .is_some_and(|atom| atom.kind == Kind::Symbol)
+            && self.text(index) == symbol
+    }
+
+    /// `FORMAT` 뒤가 형식 이름 하나이고 그 뒤에 `SETTINGS`나 문장 끝만 오는지. 함수(`format(…)`)와 열 이름을 가린다.
+    fn names_format(&self, index: usize, end: usize) -> bool {
+        self.atoms
+            .get(index)
+            .is_some_and(|atom| atom.kind == Kind::Word)
+            && (index + 1 >= end
+                || self.atoms[index + 1].kind == Kind::Semicolon
+                || self.is(index + 1, "SETTINGS"))
     }
 
     /// `index`가 행 수의 시작(숫자, 매개변수, 변수, 괄호)인지. 열 이름으로 쓴 `offset`을 가린다.

@@ -1861,6 +1861,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "dadb-driver-clickhouse"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "dadb-core",
+ "dadb-driver-net",
+ "dadb-ssh",
+ "rcgen",
+ "rustls",
+ "tempfile",
+ "testcontainers-modules",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "dadb-driver-mysql"
 version = "0.1.0-beta.1"
 dependencies = [
@@ -1891,6 +1908,7 @@ dependencies = [
  "rustls-platform-verifier",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 
@@ -1950,6 +1968,7 @@ name = "dadb-drivers"
 version = "0.1.0-beta.1"
 dependencies = [
  "dadb-core",
+ "dadb-driver-clickhouse",
  "dadb-driver-mysql",
  "dadb-driver-postgres",
  "dadb-driver-sqlite",

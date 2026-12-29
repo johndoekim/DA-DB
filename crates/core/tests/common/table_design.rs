@@ -36,7 +36,9 @@ impl Place<'_> {
     async fn apply(&mut self, statements: &[String]) -> Result<(), String> {
         let whole = supports(self.dialect, DesignFeature::Transaction);
         if whole {
-            let begin = EditTransaction::new(self.dialect, CommitMode::Auto).begin;
+            let begin = EditTransaction::new(self.dialect, CommitMode::Auto)
+                .expect("트랜잭션이 있는 DB다")
+                .begin;
             self.command(begin).await.expect("트랜잭션을 연다");
         }
         for sql in statements {

@@ -103,9 +103,11 @@ async fn blocked(
     }
     let running = spawn(waiter, sql.wait);
     // MySQL은 트랜잭션 목록을 0.1초 동안 다시 만들지 않아, 막 연 트랜잭션이 락보다 늦게 보인다.
+    // SQL Server는 세션을 락보다 먼저 읽어, 그 사이에 막히면 세션이 아직 기다린다고 보이지 않는다.
     let seen = until(viewer, "락 대기가 보여야 한다", |seen| {
         !seen.waits.is_empty()
             && find(seen, holder_id).is_some_and(|holding| holding.transaction.is_some())
+            && find(seen, waiter_id).is_some_and(|waiting| waiting.waiting.is_some())
     })
     .await;
 
