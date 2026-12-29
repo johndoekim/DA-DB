@@ -171,7 +171,7 @@ gpui_kit::actions!(
         FindOnServer,
         /// 설정 창을 연다(#84).
         OpenSettings,
-        /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver와 같은 F7).
+        /// 결과 표 오른쪽의 값 패널을 열고 닫는다(#66, DBeaver 기본 키와 같은 F7).
         ToggleValuePanel,
         /// 값 패널의 `행` 탭(레코드 보기)을 열고 닫는다(#66, Shift+F7).
         ToggleRecordView,

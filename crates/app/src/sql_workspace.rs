@@ -2230,7 +2230,7 @@ mod tests {
 
     /// 걸린 저장을 보내고 끝날 때까지 기다린다.
     fn flush(cx: &mut TestAppContext, workspace: &Entity<SqlWorkspace>) {
-        let mut flush = Box::pin(cx.update(|cx| workspace.update(cx, SqlWorkspace::flush)));
+        let mut flush = std::pin::pin!(cx.update(|cx| workspace.update(cx, SqlWorkspace::flush)));
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         let start = Instant::now();
         while flush.as_mut().poll(&mut poll).is_pending() {
@@ -2269,7 +2269,7 @@ mod tests {
         settle(cx, &workspace);
         type_text(cx, handle, &workspace, "SELECT 'quit';");
 
-        let mut flush = Box::pin(cx.update(|cx| workspace.update(cx, SqlWorkspace::flush)));
+        let mut flush = std::pin::pin!(cx.update(|cx| workspace.update(cx, SqlWorkspace::flush)));
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         let start = Instant::now();
         while flush.as_mut().poll(&mut poll).is_pending() {
@@ -3181,7 +3181,7 @@ mod tests {
         ));
         let release = hold(&io);
 
-        let mut flush = Box::pin(cx.update(|cx| workspace.update(cx, SqlWorkspace::flush)));
+        let mut flush = std::pin::pin!(cx.update(|cx| workspace.update(cx, SqlWorkspace::flush)));
         let mut poll = std::task::Context::from_waker(std::task::Waker::noop());
         std::thread::sleep(Duration::from_millis(50));
         assert!(flush.as_mut().poll(&mut poll).is_pending());
