@@ -35,7 +35,7 @@
 | `cargo clippy --workspace --all-targets -- -D warnings` | 통과(`frame-probe` 기능을 켠 것도) | 통과 |
 | `cargo test --workspace`(드라이버 통합 시험 포함) | 3,645개 통과, 0개 실패, 79개 건너뜀 | 3,633개 통과, 0개 실패, 78개 건너뜀 |
 
-CI는 GitHub 결제 문제로 시작하지 못해 위 결과로 대신한다(2026-12-23 지시).
+결제 문제로 시작하지 못하던 GitHub CI가 이번 PR(#223)에서는 실제로 돌았다. 결과는 PR에 남는다.
 
 Linux에서는 PostgreSQL의 `table_design` 시험 하나가 멈춰 그 대상만 따로 다시 돌렸고, 3개 모두 통과했다(위 수에 들어 있다). 시험용 관찰 연결은 Docker가 연 포트에 붙은 채 답을 기다렸는데, PostgreSQL에는 그 연결이 닿은 흔적이 없었다. Docker의 포트 중계가 연결을 잃은 것으로 보인다. 이 브랜치는 PostgreSQL 드라이버를 바꾸지 않았고, 앱의 드라이버에는 연결 시간 제한이 있다. 시험 도우미 `observer`에는 시간 제한이 없어 같은 일이 생기면 또 멈춘다.
 
