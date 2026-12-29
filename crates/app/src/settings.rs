@@ -10,6 +10,7 @@
 //! 화면의 설정은 그 파일을 읽지 못해 쓴 기본값에서 나온 것이라, 고쳐진 파일의 값을 덮기 때문이다.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,6 +66,14 @@ impl AppSettings {
         cx.try_global::<Self>()
             .and_then(|current| current.settings.snippets.as_deref())
             .map_or_else(|| Cow::Owned(builtin_snippets()), Cow::Borrowed)
+    }
+
+    /// 사용자가 바꾼 단축키(#188).
+    pub fn shortcuts(cx: &App) -> BTreeMap<String, Vec<String>> {
+        cx.try_global::<Self>()
+            .map_or_else(Default::default, |current| {
+                current.settings.shortcuts.clone()
+            })
     }
 
     /// 내보내기 창의 처음 값.

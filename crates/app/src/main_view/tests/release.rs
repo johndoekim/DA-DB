@@ -6,7 +6,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WeakEnt
 
 use super::several_results::select_tab;
 use super::{click, connected, open_form, press, render, run_sql, settle, wait_shown};
-use crate::main_view::{HISTORY_KEY, MainView, SETTINGS_KEY};
+use crate::main_view::MainView;
 use crate::result_budget::ResultBudget;
 
 /// 다시 그리면(앞 프레임의 요소가 풀린다) `entity`가 풀린다.
@@ -97,14 +97,14 @@ fn closed_dialogs_are_released(cx: &mut TestAppContext) {
     close_dialog(cx, handle);
     assert_released(cx, handle, &form, "연결 창");
 
-    press(cx, handle, HISTORY_KEY.0);
+    press(cx, handle, "ctrl-shift-h");
     settle(cx, |cx| dialog_open(cx, handle));
     let history = cx.update(|cx| view.read(cx).history_view.as_ref().unwrap().0.clone());
     assert!(history.upgrade().is_some());
     close_dialog(cx, handle);
     assert_released(cx, handle, &history, "실행 기록 창");
 
-    press(cx, handle, SETTINGS_KEY.0);
+    press(cx, handle, "ctrl-,");
     settle(cx, |cx| dialog_open(cx, handle));
     let settings = cx.update(|cx| view.read(cx).settings_form.clone().unwrap());
     assert!(settings.upgrade().is_some());

@@ -62,6 +62,7 @@ use crate::panel_rows::{
 };
 use crate::query_state::COPY_TO_LABEL;
 use crate::server_search::data::DataStart;
+use crate::shortcuts::{Command, with_key};
 use crate::single_line::single_line_input;
 use crate::table_dialog::DesignRequest;
 use crate::theme::danger_text;
@@ -82,21 +83,6 @@ pub fn panel_min_width() -> Pixels {
 pub const PANEL_MAX_WIDTH: Pixels = px(640.);
 /// 목록 키를 묶는 문맥.
 const KEY_CONTEXT: &str = "ConnectionPanel";
-/// 연결 패널 접기 단축키와 그 화면 문구(#85). 다른 편집기의 옆 막대 키와 같다. 창 전체 문맥에 묶는다(`MainView`).
-#[cfg(target_os = "macos")]
-pub const PANEL_KEY: (&str, &str) = ("cmd-b", "Cmd+B");
-#[cfg(not(target_os = "macos"))]
-pub const PANEL_KEY: (&str, &str) = ("ctrl-b", "Ctrl+B");
-#[cfg(target_os = "macos")]
-const COLLAPSE_TOOLTIP: Text = Text::new(
-    "연결 패널 접기 (Cmd+B)",
-    "Collapse connection panel (Cmd+B)",
-);
-#[cfg(not(target_os = "macos"))]
-const COLLAPSE_TOOLTIP: Text = Text::new(
-    "연결 패널 접기 (Ctrl+B)",
-    "Collapse connection panel (Ctrl+B)",
-);
 /// 접기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
 const COLLAPSE_LABEL: Text = Text::new("연결 패널 접기", "Collapse connection panel");
 /// 목록의 접근성 이름.
@@ -3663,7 +3649,7 @@ fn render_header(ready: bool, cx: &mut Context<ConnectionPanel>) -> AnyElement {
                         .accessibility_label(COLLAPSE_LABEL.get())
                         .ghost()
                         .small()
-                        .tooltip(COLLAPSE_TOOLTIP.get())
+                        .tooltip(with_key(COLLAPSE_LABEL.get(), Command::ConnectionPanel, cx))
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Collapse))),
                 )
                 .child(Label::new(tr!("연결", "Connections")).id("conn-panel-title")),

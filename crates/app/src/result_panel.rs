@@ -16,7 +16,7 @@ use dadb_config::ExportSettings;
 use dadb_core::{
     ColumnInfo, ColumnKind, FilterError, FilterOp, ResultChunk, ResultRows, RowFilter,
     SortDirection, SqlDialect, TextTable, UtcOffsetSource, Value, filter_order, is_read_only_sql,
-    source_relation, tr, tr_format, write_field, write_name,
+    source_relation, tr, write_field, write_name,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -69,6 +69,7 @@ use crate::result_filter::{ColumnChoice, ColumnItem, FilterBar, FilterBarEvent, 
 use crate::row_view::RowView;
 use crate::session::{EarlierResult, RunId, SessionEvent, SessionHandle};
 use crate::settings::AppSettings;
+use crate::shortcuts::{Command, with_key};
 use crate::skim::{SKIM_SETTLE, SkimDetector, SkimState};
 use crate::sql_editor::RunRequested;
 use crate::tab_item::tab_item;
@@ -760,16 +761,20 @@ impl ResultTableDelegate {
     }
 
     /// 행이 없을 때 표 자리에 보일 글(#146). 상태 줄이 이미 까닭을 말하는 상태(실행 중, 오류, 취소)에는 없다.
-    fn empty_text(&self) -> Option<String> {
+    fn empty_text(&self, cx: &App) -> Option<String> {
         if !self.filters.is_empty() && self.rows.row_count() > 0 {
             return Some(
                 tr!("필터 조건에 맞는 행이 없습니다", "No rows match the filter").to_owned(),
             );
         }
         match self.state {
-            QueryState::Idle => Some(tr_format!(
-                "SQL을 쓰고 {RUN_KEY_TEXT}를 누르면 결과가 여기에 나옵니다",
-                "Write SQL and press {RUN_KEY_TEXT} to see results here"
+            QueryState::Idle => Some(with_key(
+                tr!(
+                    "SQL을 쓰고 실행하면 결과가 여기에 나옵니다",
+                    "Write SQL and run it to see results here"
+                ),
+                Command::Run,
+                cx,
             )),
             QueryState::Done { .. } => {
                 Some(tr!("조회한 행이 없습니다", "The query returned no rows").to_owned())
@@ -1042,7 +1047,7 @@ impl TableDelegate for ResultTableDelegate {
             .justify_center()
             .p_4()
             .text_sm()
-            .children(self.empty_text().map(|text| {
+            .children(self.empty_text(cx).map(|text| {
                 Label::new(text)
                     .id("result-empty")
                     .text_center()
@@ -1665,14 +1670,9 @@ struct OpenMenu {
 }
 
 /// 결과 패널의 키 문맥. 결과 표와 탭 줄이 이 안에 있다.
-const KEY_CONTEXT: &str = "ResultPanel";
+pub const KEY_CONTEXT: &str = "ResultPanel";
 
-/// 실행·복사 단축키. `secondary-`는 키맵 파일에서만 OS를 알아 풀리므로 직접 나눈다(GPUI Kit과 같다).
-#[cfg(target_os = "macos")]
-const RUN_KEY: &str = "cmd-enter";
-/// [`RUN_KEY`]의 화면 문구.
-#[cfg(target_os = "macos")]
-pub const RUN_KEY_TEXT: &str = "Cmd+Enter";
+/// 고정한 키. `secondary-`는 키맵 파일에서만 OS를 알아 풀리므로 직접 나눈다(GPUI Kit과 같다).
 #[cfg(target_os = "macos")]
 const COPY_KEY: &str = "cmd-c";
 #[cfg(target_os = "macos")]
@@ -1682,20 +1682,9 @@ const FIRST_ROW_KEY: &str = "cmd-up";
 #[cfg(target_os = "macos")]
 const LAST_ROW_KEY: &str = "cmd-down";
 #[cfg(target_os = "macos")]
-const FILTER_KEY: &str = "cmd-f";
-#[cfg(target_os = "macos")]
 const EXTEND_FIRST_KEY: &str = "cmd-shift-up";
 #[cfg(target_os = "macos")]
 const EXTEND_LAST_KEY: &str = "cmd-shift-down";
-#[cfg(target_os = "macos")]
-const SAVE_KEY: &str = "cmd-s";
-#[cfg(not(target_os = "macos"))]
-const SAVE_KEY: &str = "ctrl-s";
-#[cfg(not(target_os = "macos"))]
-const RUN_KEY: &str = "ctrl-enter";
-/// [`RUN_KEY`]의 화면 문구.
-#[cfg(not(target_os = "macos"))]
-pub const RUN_KEY_TEXT: &str = "Ctrl+Enter";
 #[cfg(not(target_os = "macos"))]
 const COPY_KEY: &str = "ctrl-c";
 #[cfg(not(target_os = "macos"))]
@@ -1705,40 +1694,26 @@ const FIRST_ROW_KEY: &str = "ctrl-home";
 #[cfg(not(target_os = "macos"))]
 const LAST_ROW_KEY: &str = "ctrl-end";
 #[cfg(not(target_os = "macos"))]
-const FILTER_KEY: &str = "ctrl-f";
-#[cfg(not(target_os = "macos"))]
 const EXTEND_FIRST_KEY: &str = "ctrl-shift-home";
 #[cfg(not(target_os = "macos"))]
 const EXTEND_LAST_KEY: &str = "ctrl-shift-end";
 
-/// 결과 패널의 단축키를 묶는다. Ctrl+Enter는 에디터처럼 실행하고, Ctrl+C는 고른 것을 복사한다. Alt+↑·Alt+↓는
-/// 값 패널이 열려 있을 때 앞뒤 행으로 옮긴다. Ctrl+Home·Ctrl+End는 같은 열의 첫·마지막 행으로 간다. End·Home은
-/// GPUI Kit이 셀 선택에서 그 행의 끝·첫 열로 묶었다(표 계산기와 같다). Ctrl+F는 거르기 줄을 연다. Shift+방향키와
-/// Ctrl+Shift+End·Home은 범위를 넓히고 줄인다(#82).
+/// 결과 패널의 고정한 키를 묶는다. Ctrl+C는 고른 것을 복사한다. Ctrl+Home·Ctrl+End는 같은 열의 첫·마지막 행으로 간다.
+/// End·Home은 GPUI Kit이 셀 선택에서 그 행의 끝·첫 열로 묶었다(표 계산기와 같다). Shift+방향키와 Ctrl+Shift+End·Home은
+/// 범위를 넓히고 줄인다(#82). 명령의 키(실행, 필터, 셀 편집 등)는 바꿀 수 있어 [`crate::shortcuts`]가 묶는다.
 pub fn bind_keys(cx: &mut App) {
+    crate::shortcuts::install(cx);
     cx.bind_keys([
-        KeyBinding::new(RUN_KEY, RunFromResults, Some(KEY_CONTEXT)),
         KeyBinding::new(COPY_KEY, CopySelection, Some(KEY_CONTEXT)),
-        KeyBinding::new("alt-up", PreviousRow, Some(KEY_CONTEXT)),
-        KeyBinding::new("alt-down", NextRow, Some(KEY_CONTEXT)),
         KeyBinding::new(FIRST_ROW_KEY, FirstRow, Some(KEY_CONTEXT)),
         KeyBinding::new(LAST_ROW_KEY, LastRow, Some(KEY_CONTEXT)),
-        KeyBinding::new(FILTER_KEY, OpenFilter, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-up", ExtendUp, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-down", ExtendDown, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-left", ExtendLeft, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-right", ExtendRight, Some(KEY_CONTEXT)),
         KeyBinding::new(EXTEND_FIRST_KEY, ExtendToFirstRow, Some(KEY_CONTEXT)),
         KeyBinding::new(EXTEND_LAST_KEY, ExtendToLastRow, Some(KEY_CONTEXT)),
-        KeyBinding::new("f2", EditCell, Some(KEY_CONTEXT)),
-        KeyBinding::new("f4", OpenLinkedRows, Some(KEY_CONTEXT)),
-        KeyBinding::new("alt-shift-h", HideColumns, Some(KEY_CONTEXT)),
-        KeyBinding::new("delete", MarkRowsDeleted, Some(KEY_CONTEXT)),
-        KeyBinding::new("alt-insert", AddRow, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-alt-insert", DuplicateRows, Some(KEY_CONTEXT)),
         KeyBinding::new(PASTE_KEY, PasteCells, Some(KEY_CONTEXT)),
-        // 결과 표에 포커스가 있으면 Ctrl+S가 변경 저장이다. 변경이 없으면 화면의 SQL 파일 저장으로 넘긴다.
-        KeyBinding::new(SAVE_KEY, SaveEdits, Some(KEY_CONTEXT)),
         // 칸 안 입력란의 Esc는 입력란이 받아 넘기고, 위·아래는 한 줄 입력란이 처리하지 않아 표가 받는다. 여기서 먼저
         // 받아 Esc는 취소, 위·아래는 적용한 뒤 옮긴다(적용하지 못하면 옮기지 않는다). 같은 깊이의 묶음은 나중에 묶은
         // 것이 먼저라 입력란보다 먼저 받는다.
@@ -4262,9 +4237,13 @@ fn with_table_actions(root: Div, cx: &mut Context<ResultPanel>) -> Div {
 fn add_row_button(cx: &mut Context<ResultPanel>) -> Button {
     Button::new("edit-add-row")
         .label(ADD_ROW_LABEL.get())
-        .tooltip(tr!(
-            "표 끝에 새 행을 추가합니다(Alt+Insert)",
-            "Adds a new row at the end of the grid (Alt+Insert)"
+        .tooltip(with_key(
+            tr!(
+                "표 끝에 새 행을 추가합니다",
+                "Adds a new row at the end of the grid"
+            ),
+            Command::AddRow,
+            cx,
         ))
         .on_click(cx.listener(|this, _, window, cx| {
             this.add_row_requested(window, cx);
@@ -4397,9 +4376,10 @@ impl ResultPanel {
                 tools.child(
                     Button::new("filter-open")
                         .label(tr!("필터", "Filter"))
-                        .tooltip(tr!(
-                            "받은 행에 필터를 적용합니다(Ctrl+F)",
-                            "Filters the fetched rows (Ctrl+F)"
+                        .tooltip(with_key(
+                            tr!("받은 행에 필터를 적용합니다", "Filters the fetched rows"),
+                            Command::Filter,
+                            cx,
                         ))
                         .on_click(cx.listener(|this, _, window, cx| this.open_filter(window, cx))),
                 )
@@ -4498,7 +4478,7 @@ impl Render for ResultPanel {
 mod tests {
     use dadb_core::{ColumnKind, FilterOp, ResultRows, RowFilter};
     use gpui_kit::component::table::{ColumnSort, TableSelection};
-    use gpui_kit::{Bounds, TextAlign, point, px, size};
+    use gpui_kit::{Bounds, TestAppContext, TextAlign, point, px, size};
 
     use super::{CELL_TEXT_MAX_CHARS, ResultTableDelegate, chars_for_width, skim_bar};
     use crate::fake_result::{fake_chunk, fake_columns};
@@ -4701,21 +4681,24 @@ mod tests {
     }
 
     /// 받은 행이 있는데 모두 걸러졌으면 조회한 행이 없는 것과 가린다.
-    #[test]
-    fn empty_text_tells_filtered_from_no_rows() {
+    #[gpui_kit::test]
+    fn empty_text_tells_filtered_from_no_rows(cx: &mut TestAppContext) {
         let mut delegate = loaded_delegate();
         delegate.state = QueryState::Done { rows: 10 };
         delegate.apply_filters(vec![id_filter(FilterOp::Greater, "100")]);
         assert_eq!(delegate.visible_rows(), 0);
         assert_eq!(
-            delegate.empty_text().as_deref(),
+            cx.read(|cx| delegate.empty_text(cx)).as_deref(),
             Some("필터 조건에 맞는 행이 없습니다")
         );
 
         let mut none = ResultTableDelegate::new();
         none.set_rows(ResultRows::new(fake_columns()));
         none.state = QueryState::Done { rows: 0 };
-        assert_eq!(none.empty_text().as_deref(), Some("조회한 행이 없습니다"));
+        assert_eq!(
+            cx.read(|cx| none.empty_text(cx)).as_deref(),
+            Some("조회한 행이 없습니다")
+        );
     }
 
     #[test]

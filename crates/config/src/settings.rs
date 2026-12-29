@@ -1,7 +1,8 @@
 //! 앱 설정 파일(`settings.toml`, #84).
 //!
 //! 묶음마다 표 하나를 둔다(`[completion]`, 형식 2의 `[export]`, 형식 3의 `[update]`, 형식 4의 `[ui]`, 형식 5의
-//! `[tool_folders]`, 형식 6의 `[[snippets]]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은 설정이 생기기 전의 동작이다.
+//! `[tool_folders]`, 형식 6의 `[[snippets]]`, 형식 7의 `[shortcuts]`). 묶음을 더하면 표를 더한다. 없는 칸은 기본값이고, 기본값은
+//! 설정이 생기기 전의 동작이다.
 //!
 //! 호환 규칙은 연결 목록과 같다. 칸을 더할 때마다 [`SETTINGS_VERSION`]을 올린다. 더 높은 버전이나 모르는 칸이 있는
 //! 파일, 문법이 틀린 파일, 읽지 못한 파일은 기본값으로 쓰고 덮어쓰지 않는다([`LoadedSettings::problem`]). 옛 빌드가
@@ -20,7 +21,7 @@ use crate::workspace::replace_file;
 /// 설정 파일 이름(설정 폴더 바로 아래).
 pub const SETTINGS_FILE: &str = "settings.toml";
 /// 이 빌드가 쓰는 설정 파일 형식 버전.
-pub const SETTINGS_VERSION: u32 = 6;
+pub const SETTINGS_VERSION: u32 = 7;
 
 /// 앱 설정.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -37,6 +38,9 @@ pub struct Settings {
     pub tool_folders: BTreeMap<String, PathBuf>,
     /// SQL 템플릿(형식 6). `None`이면 앱의 기본 템플릿이고 파일에 적지 않는다. 모두 지웠으면 빈 목록이다.
     pub snippets: Option<Vec<Snippet>>,
+    /// 사용자가 바꾼 단축키(형식 7). 명령의 이름마다 키 목록이다. 빈 목록은 키를 지운 것이고, 바꾸지 않은 명령은 없다.
+    /// 앱이 모르는 이름과 읽을 수 없는 키도 그대로 두었다가 다시 적는다.
+    pub shortcuts: BTreeMap<String, Vec<String>>,
 }
 
 /// 화면 글의 언어 설정(#152). 앱을 켤 때 읽어 켜져 있는 동안 쓴다.
@@ -157,6 +161,9 @@ struct SettingsFile {
     /// 형식 5까지는 없다.
     #[serde(skip_serializing_if = "Option::is_none")]
     snippets: Option<Vec<SnippetFile>>,
+    /// 형식 6까지는 없다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shortcuts: Option<BTreeMap<String, Vec<String>>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -411,6 +418,7 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
         || (version < 4 && file.ui.is_some())
         || (version < 5 && file.tool_folders.is_some())
         || (version < 6 && file.snippets.is_some())
+        || (version < 7 && file.shortcuts.is_some())
     {
         return Err(SettingsProblem::Invalid);
     }
@@ -423,6 +431,7 @@ fn parse_settings(text: &str) -> Result<Settings, SettingsProblem> {
         snippets: file
             .snippets
             .map(|snippets| snippets.into_iter().map(Snippet::from).collect()),
+        shortcuts: file.shortcuts.unwrap_or_default(),
     })
 }
 
@@ -471,6 +480,7 @@ pub fn write_settings(config_dir: &Path, settings: &Settings) -> io::Result<()> 
             .snippets
             .as_ref()
             .map(|snippets| snippets.iter().cloned().map(SnippetFile::from).collect()),
+        shortcuts: (!settings.shortcuts.is_empty()).then(|| settings.shortcuts.clone()),
     })
     .map_err(io::Error::other)?;
     replace_file(&config_dir.join(SETTINGS_FILE), text.as_bytes())
@@ -514,6 +524,11 @@ mod tests {
                 snippet("sf", "모든 열", "SELECT *\nFROM ${테이블};"),
                 snippet("quote", "", "SELECT '''\"\"\"\\n\t'"),
             ]),
+            shortcuts: [
+                ("sql.run".to_owned(), vec!["ctrl-r".to_owned()]),
+                ("tab.close".to_owned(), Vec::new()),
+            ]
+            .into(),
         }
     }
 
@@ -545,7 +560,7 @@ mod tests {
         assert_eq!(loaded.settings, changed());
         assert!(loaded.writable());
         let text = fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
-        assert!(text.starts_with("version = 6\n"), "{text}");
+        assert!(text.starts_with("version = 7\n"), "{text}");
         assert!(text.contains("keyword_case = \"lower\""), "{text}");
 
         write_settings(dir.path(), &Settings::default()).unwrap();
@@ -665,6 +680,34 @@ mod tests {
         assert_eq!(old.settings.snippets, None);
     }
 
+    /// 바꾸지 않았으면 적지 않는다. 이 빌드가 모르는 이름과 키도 다시 적을 때 남는다. 형식 6은 앞의 값을 지킨다.
+    #[test]
+    fn shortcuts_keep_what_this_build_does_not_know() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        write_settings(dir.path(), &Settings::default()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("shortcuts"), "{text}");
+
+        fs::write(
+            &path,
+            "version = 7\n[shortcuts]\n\"later.thing\" = [\"hyper-q\"]\n\"tab.close\" = []\n",
+        )
+        .unwrap();
+        let loaded = read_settings(dir.path());
+        assert!(loaded.writable());
+        write_settings(dir.path(), &loaded.settings).unwrap();
+        let again = read_settings(dir.path()).settings;
+        assert_eq!(again.shortcuts["later.thing"], ["hyper-q"]);
+        assert_eq!(again.shortcuts["tab.close"].len(), 0);
+
+        fs::write(&path, "version = 6\n[ui]\nlanguage = \"en\"\n").unwrap();
+        let old = read_settings(dir.path());
+        assert!(old.writable());
+        assert_eq!(old.settings.language, LanguageSetting::English);
+        assert_eq!(old.settings.shortcuts.len(), 0);
+    }
+
     /// 형식 4는 앞의 값을 지키고 백업 도구의 폴더는 비어 있다.
     #[test]
     fn version_4_file_keeps_values() {
@@ -724,8 +767,8 @@ mod tests {
         let path = dir.path().join(SETTINGS_FILE);
         let cases = [
             (
-                "version = 7\n[completion]\nauto_popup = false\nnew_thing = 1\n",
-                SettingsProblem::NewerVersion { found: 7 },
+                "version = 8\n[completion]\nauto_popup = false\nnew_thing = 1\n",
+                SettingsProblem::NewerVersion { found: 8 },
             ),
             (
                 "version = 5\n[[snippets]]\nname = \"a\"\nbody = \"b\"\n",
@@ -733,6 +776,14 @@ mod tests {
             ),
             (
                 "version = 6\n[[snippets]]\nname = \"a\"\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 6\n[shortcuts]\n\"sql.run\" = [\"ctrl-r\"]\n",
+                SettingsProblem::Invalid,
+            ),
+            (
+                "version = 7\n[shortcuts]\n\"sql.run\" = \"ctrl-r\"\n",
                 SettingsProblem::Invalid,
             ),
             (
