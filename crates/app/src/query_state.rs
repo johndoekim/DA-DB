@@ -132,6 +132,12 @@ fn save_failure_text(failure: &crate::session::SaveFailure) -> String {
             "Not saved because the transaction is in a failed state. Roll back first"
         )
         .to_owned(),
+        SaveFailure::NoSavepoint => tr!(
+            "열린 트랜잭션이 있어 저장하지 않았습니다. 이 데이터베이스는 실패한 저장만 되돌릴 수 없으므로 먼저 커밋하거나 롤백하세요",
+            "Not saved because a transaction is open. This database cannot undo only a failed save, so \
+             commit or roll back first"
+        )
+        .to_owned(),
         SaveFailure::Cancelled => tr!("저장을 취소했습니다", "Saving was canceled").to_owned(),
         SaveFailure::Wrap(error) => {
             tr_format!(

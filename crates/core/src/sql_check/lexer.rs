@@ -6,6 +6,7 @@
 //! 바이트 단위로 읽지만 ASCII 문자에서만 자르므로 토큰 범위는 늘 UTF-8 글자 경계에 있다.
 
 mod clickhouse;
+mod duckdb;
 mod mysql;
 mod sqlite;
 mod sqlserver;
@@ -21,9 +22,9 @@ pub(crate) enum TokenKind {
     /// 키워드나 따옴표 없는 식별자.
     Word,
     /// 따옴표 식별자. PostgreSQL 방언은 `"…"`, MySQL 방언은 `` `…` ``, SQLite 방언은 `"…"`, `` `…` ``, `[…]`, SQL Server
-    /// 방언은 `[…]`, `"…"`, ClickHouse 방언은 `` `…` ``, `"…"`.
+    /// 방언은 `[…]`, `"…"`, ClickHouse 방언은 `` `…` ``, `"…"`, DuckDB 방언은 `"…"`, `` `…` ``.
     QuotedIdent,
-    /// 문자열. PostgreSQL 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`, SQLite 방언은 `'…'`, SQL Server
+    /// 문자열. `PostgreSQL`과 `DuckDB` 방언은 `'…'`, `E'…'`, 달러 따옴표, MySQL 방언은 `'…'`, `"…"`, SQLite 방언은 `'…'`, SQL Server
     /// 방언은 `'…'`, `N'…'`, ClickHouse 방언은 `'…'`, `x'…'`, 달러 따옴표.
     /// `body`는 따옴표 안쪽 범위다.
     Str {
@@ -90,11 +91,8 @@ fn last_flat_comment_open(sql: &[u8], comments: &[Range<usize>]) -> bool {
 /// SQL을 토큰으로 나누고 주석 범위도 남긴다.
 pub(crate) fn lex(sql: &str, dialect: SqlDialect) -> Lexed {
     match dialect {
-        SqlDialect::Postgres => Lexer {
-            sql: sql.as_bytes(),
-            pos: 0,
-        }
-        .run(),
+        SqlDialect::Postgres => Lexer::new(sql, Flavor::Postgres).run(),
+        SqlDialect::DuckDb => Lexer::new(sql, Flavor::DuckDb).run(),
         SqlDialect::MySql => mysql::lex_mysql(sql),
         SqlDialect::Sqlite => sqlite::lex_sqlite(sql),
         SqlDialect::SqlServer => sqlserver::lex_sqlserver(sql),
@@ -144,23 +142,41 @@ fn starts_parameter(sql: &[u8], pos: usize, tokens: &[Token]) -> bool {
     !subscript
 }
 
+/// [`Lexer`]가 나누는 글. `DuckDB`의 토큰은 `PostgreSQL`에서 왔고 몇 가지만 다르다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flavor {
+    Postgres,
+    /// 유니코드 공백([`duckdb::blank`]), `` `…` `` 이름, `$이름` 매개변수가 더 있다.
+    DuckDb,
+}
+
 struct Lexer<'a> {
     sql: &'a [u8],
     pos: usize,
+    flavor: Flavor,
 }
 
-impl Lexer<'_> {
+impl<'a> Lexer<'a> {
+    fn new(sql: &'a str, flavor: Flavor) -> Self {
+        Self {
+            sql: sql.as_bytes(),
+            pos: 0,
+            flavor,
+        }
+    }
+
     fn run(mut self) -> Lexed {
         let mut tokens = Vec::new();
         let mut comments = Vec::new();
         let mut open_comment = false;
         while let Some(&byte) = self.sql.get(self.pos) {
             let start = self.pos;
+            let blank = self.blank();
+            if blank > 0 {
+                self.pos += blank;
+                continue;
+            }
             let kind = match byte {
-                b' ' | b'\t' | b'\n' | b'\r' | 0x0c => {
-                    self.pos += 1;
-                    continue;
-                }
                 b'-' if self.peek(1) == Some(b'-') => {
                     self.skip_line_comment();
                     comments.push(start..self.pos);
@@ -174,7 +190,8 @@ impl Lexer<'_> {
                 }
                 b'\'' => self.string(start + 1, false),
                 b'E' | b'e' if self.peek(1) == Some(b'\'') => self.string(start + 2, true),
-                b'"' => self.quoted_ident(),
+                b'"' => self.quoted_ident(b'"'),
+                b'`' if self.flavor == Flavor::DuckDb => self.quoted_ident(b'`'),
                 b'$' => self.dollar(),
                 b'(' => self.single(TokenKind::LParen),
                 b')' => self.single(TokenKind::RParen),
@@ -183,12 +200,11 @@ impl Lexer<'_> {
                 b'.' => self.single(TokenKind::Dot),
                 b':' if starts_parameter(self.sql, start, &tokens) => {
                     self.pos += 1;
-                    self.skip_while(is_word_continue);
+                    self.skip_word();
                     TokenKind::Other
                 }
                 byte if is_word_start(byte) => {
-                    self.pos += 1;
-                    self.skip_while(is_word_continue);
+                    self.skip_word();
                     TokenKind::Word
                 }
                 byte if byte.is_ascii_digit() => {
@@ -211,6 +227,24 @@ impl Lexer<'_> {
 
     fn peek(&self, ahead: usize) -> Option<u8> {
         self.sql.get(self.pos + ahead).copied()
+    }
+
+    /// 지금 자리의 공백 글자의 길이. 공백이 아니면 0이다.
+    fn blank(&self) -> usize {
+        match self.flavor {
+            Flavor::Postgres => usize::from(matches!(
+                self.sql.get(self.pos),
+                Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+            )),
+            Flavor::DuckDb => duckdb::blank(&self.sql[self.pos..]),
+        }
+    }
+
+    /// 단어의 나머지를 지난다. 유니코드 공백도 단어의 글자(0x80부터)로 시작하므로 거기서 멈춘다.
+    fn skip_word(&mut self) {
+        while self.sql.get(self.pos).is_some_and(|&b| is_word_continue(b)) && self.blank() == 0 {
+            self.pos += 1;
+        }
     }
 
     fn single(&mut self, kind: TokenKind) -> TokenKind {
@@ -271,14 +305,17 @@ impl Lexer<'_> {
         }
     }
 
-    /// `"…"`. `""`는 따옴표 하나다.
-    fn quoted_ident(&mut self) -> TokenKind {
+    /// `"…"`이나 `` `…` ``. 겹친 따옴표는 따옴표 하나다.
+    fn quoted_ident(&mut self, quote: u8) -> TokenKind {
         self.pos += 1;
         loop {
             match self.sql.get(self.pos) {
                 None => break,
-                Some(b'"') if self.peek(1) == Some(b'"') => self.pos += 2,
-                Some(b'"') => {
+                Some(&byte) if byte == quote => {
+                    if self.peek(1) == Some(quote) {
+                        self.pos += 2;
+                        continue;
+                    }
                     self.pos += 1;
                     break;
                 }
@@ -304,7 +341,10 @@ impl Lexer<'_> {
         }
         if self.sql.get(end) != Some(&b'$') {
             self.pos += 1;
-            self.skip_while(|b| b.is_ascii_digit());
+            match self.flavor {
+                Flavor::Postgres => self.skip_while(|b| b.is_ascii_digit()),
+                Flavor::DuckDb => self.skip_word(),
+            }
             return TokenKind::Other;
         }
         let tag = &self.sql[start..=end];
@@ -379,7 +419,8 @@ pub(crate) fn identifier_name(sql: &str, token: &Token, dialect: SqlDialect) -> 
             SqlDialect::MySql
             | SqlDialect::Sqlite
             | SqlDialect::SqlServer
-            | SqlDialect::ClickHouse => text.into(),
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb => text.into(),
         }
     }
 }

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dadb_core::{
-    CommitMode, ConnectionConfig, QueryError, ResultRows, SqlDialect, TransactionStatus, Value,
+    CommitMode, ConnectionConfig, EditTransaction, QueryError, ResultRows, SqlDialect,
+    TransactionStatus, Value,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -107,24 +108,47 @@ pub(super) async fn begin(session: &Session, events: &mut UnboundedReceiver<Sess
 
 #[test]
 fn save_wrap_follows_status_and_mode() {
-    assert_eq!(
-        save_wrap(TransactionStatus::Idle, CommitMode::Auto).unwrap(),
-        SaveWrap::Transaction { commit: true }
-    );
-    assert_eq!(
-        save_wrap(TransactionStatus::Idle, CommitMode::Manual).unwrap(),
-        SaveWrap::Transaction { commit: false }
-    );
-    for mode in [CommitMode::Auto, CommitMode::Manual] {
+    for dialect in [SqlDialect::Postgres, SqlDialect::DuckDb] {
+        let wrap = |status, mode| {
+            let sql = EditTransaction::new(dialect, mode).expect("트랜잭션이 있는 DB다");
+            save_wrap(status, mode, sql)
+        };
         assert_eq!(
-            save_wrap(TransactionStatus::InTransaction, mode).unwrap(),
-            SaveWrap::Savepoint
+            wrap(TransactionStatus::Idle, CommitMode::Auto).unwrap(),
+            SaveWrap::Transaction { commit: true }
         );
-        assert!(matches!(
-            save_wrap(TransactionStatus::Failed, mode),
-            Err(SaveFailure::TransactionFailed)
-        ));
+        assert_eq!(
+            wrap(TransactionStatus::Idle, CommitMode::Manual).unwrap(),
+            SaveWrap::Transaction { commit: false }
+        );
+        for mode in [CommitMode::Auto, CommitMode::Manual] {
+            let open = wrap(TransactionStatus::InTransaction, mode);
+            if dialect.has_savepoints() {
+                assert!(matches!(open, Ok(SaveWrap::Savepoint(_))));
+            } else {
+                assert!(matches!(open, Err(SaveFailure::NoSavepoint)));
+            }
+            assert!(matches!(
+                wrap(TransactionStatus::Failed, mode),
+                Err(SaveFailure::TransactionFailed)
+            ));
+        }
     }
+}
+
+/// 저장점이 없는 DB에서는 열린 트랜잭션 안에서 저장하지 않는다. 실패하면 앞서 실행한 문장까지 잃기 때문이다(#186).
+#[tokio::test]
+async fn save_without_savepoints_leaves_open_transaction_alone() {
+    let (session, mut events, state) = connected_in(SqlDialect::DuckDb, CommitMode::Auto).await;
+    begin(&session, &mut events).await;
+
+    session.handle().save(SAVE, edit_job(2));
+
+    let error = saved(&mut events).await.unwrap_err();
+    assert!(matches!(error.failure, SaveFailure::NoSavepoint));
+    assert!(matches!(error.undo, Undo::Nothing));
+    assert_eq!(executed(&state), ["begin"]);
+    assert_eq!(session.transaction(), TransactionStatus::InTransaction);
 }
 
 /// 자동 커밋이면 새 트랜잭션으로 감싸고 커밋한다.

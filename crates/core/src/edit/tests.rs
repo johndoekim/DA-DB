@@ -480,3 +480,25 @@ fn clickhouse_results_are_never_edited() {
         );
     }
 }
+
+/// `DuckDB`에는 저장점이 없어, 열린 트랜잭션 안에서 실패한 저장은 앞서 실행한 문장까지 못 쓰게 만든다(#186).
+#[test]
+fn only_dialects_with_savepoints_save_inside_an_open_transaction() {
+    use crate::transaction::{CommitMode, EditTransaction};
+    for dialect in [
+        SqlDialect::Postgres,
+        SqlDialect::MySql,
+        SqlDialect::Sqlite,
+        SqlDialect::SqlServer,
+        SqlDialect::ClickHouse,
+        SqlDialect::DuckDb,
+    ] {
+        let wrap = EditTransaction::new(dialect, CommitMode::Auto);
+        assert_eq!(wrap.is_some(), dialect.has_transactions(), "{dialect:?}");
+        assert_eq!(
+            wrap.is_some_and(|wrap| wrap.savepoint.is_some()),
+            dialect.has_savepoints(),
+            "{dialect:?}"
+        );
+    }
+}

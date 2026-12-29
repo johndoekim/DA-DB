@@ -124,6 +124,11 @@ fn columns(place: &Place) -> &'static str {
              ok Nullable(Bool), bin Nullable(String), moment Nullable(DateTime('Asia/Seoul')),
              code Nullable(UUID), doc Nullable(String)"
         }
+        SqlDialect::DuckDb => {
+            "id INTEGER PRIMARY KEY, name VARCHAR, big BIGINT, price DECIMAL(10, 2), ratio DOUBLE,
+             made DATE, at TIMESTAMP, seen TIME, ok BOOLEAN, bin BLOB, moment TIMESTAMPTZ,
+             code UUID, doc JSON"
+        }
     }
 }
 
@@ -133,6 +138,7 @@ fn rows(place: &Place) -> String {
         SqlDialect::Postgres => ("", ["'\\x00ff'", "'\\x'"], "true", "false"),
         SqlDialect::SqlServer => ("N", ["0x00ff", "0x"], "1", "0"),
         SqlDialect::MySql | SqlDialect::Sqlite => ("", ["X'00ff'", "X''"], "1", "0"),
+        SqlDialect::DuckDb => ("", ["X'00ff'", "X''"], "true", "false"),
         SqlDialect::ClickHouse => ("", ["x'00ff'", "x''"], "true", "false"),
     };
     // `MySQL`과 `ClickHouse`의 글은 역슬래시를 두 번 쓴다. 시점은 `MySQL`은 세션의, `ClickHouse`는 열의 시간대로 쓴다.
@@ -141,7 +147,7 @@ fn rows(place: &Place) -> String {
             ("\\\\", ["2026-01-05 09:30:00", "2026-01-01 00:00:00"])
         }
         (SqlDialect::MySql, _) => ("\\\\", ["2026-01-05 00:30:00", "2025-12-31 15:00:00"]),
-        (SqlDialect::Postgres | SqlDialect::Sqlite, _) => {
+        (SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::DuckDb, _) => {
             ("\\", ["2026-01-05 09:30:00+09", "2026-01-01 00:00:00+09"])
         }
         (SqlDialect::SqlServer, _) => (

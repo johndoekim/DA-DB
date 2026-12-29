@@ -192,7 +192,7 @@ pub fn without_home<'a>(text: &'a str, home: &str, dialect: SqlDialect) -> Cow<'
         format!("{open}{}{close}.", home.replace(close, &doubled))
     };
     let mut forms = match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite => vec![quoted('"', '"')],
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::DuckDb => vec![quoted('"', '"')],
         SqlDialect::MySql | SqlDialect::ClickHouse => vec![quoted('`', '`')],
         SqlDialect::SqlServer => vec![quoted('[', ']'), quoted('"', '"')],
     };

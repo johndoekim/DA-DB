@@ -6,7 +6,7 @@
 //! SQL만 보므로 함수나 프로시저 안에서 바꾸는 것은 가리지 못한다.
 
 use super::lexer::tokenize;
-use super::{SqlDialect, Statement, code_tokens, statements};
+use super::{SqlDialect, Statement, code_tokens, duckdb, statements};
 
 /// 다른 연결에서는 보이지 않는 세션 상태를 바꾸는 문장이 있으면 `true`다.
 ///
@@ -15,6 +15,7 @@ use super::{SqlDialect, Statement, code_tokens, statements};
 /// - MySQL: `USE`, `SET`(`SET TRANSACTION`은 뺀다), 변수에 넣는 `:=`·`INTO @변수`
 /// - SQLite: `ATTACH`, `DETACH`, 값을 주는 `PRAGMA`
 /// - ClickHouse: `USE`, `SET`
+/// - DuckDB: `USE`, `SET`, `RESET`, `ATTACH`, `DETACH`, 조회가 아닌 `PRAGMA`
 /// - T-SQL: `USE`, `SET`(`SET NOCOUNT`와 지역 변수는 뺀다), `EXECUTE AS`, `REVERT`, 세션 값을 정하는 시스템 프로시저
 #[must_use]
 pub fn changes_session(sql: &str, dialect: SqlDialect) -> bool {
@@ -44,6 +45,11 @@ impl Statement<'_> {
                             && (self.has_text("=") || self.mentions(&["CASE_SENSITIVE_LIKE"])))
                 }
                 SqlDialect::ClickHouse => self.is_any(0, &["USE", "SET"]),
+                SqlDialect::DuckDb => {
+                    self.is_any(0, &["USE", "SET", "RESET", "ATTACH", "DETACH"])
+                        || (self.is(0, "PRAGMA")
+                            && !duckdb::pragma_reads(self, 1, self.tokens.len()))
+                }
                 SqlDialect::SqlServer => {
                     self.is_any(0, &["REVERT", "SETUSER"])
                         || (self.is(0, "SET") && !self.is(1, "NOCOUNT") && !self.names_variable(1))

@@ -159,7 +159,7 @@ fn not_column_words(dialect: SqlDialect) -> &'static [&'static str] {
             "system",
             "like",
         ],
-        SqlDialect::Sqlite => &[],
+        SqlDialect::Sqlite | SqlDialect::DuckDb => &[],
         // `PERIOD FOR SYSTEM_TIME`, 테이블 안의 인덱스
         SqlDialect::SqlServer => &["index", "period"],
         SqlDialect::ClickHouse => &["index", "projection", "statistics"],
@@ -461,10 +461,13 @@ fn update_starts(sql: &str, tokens: &[Token], index: usize, dialect: SqlDialect)
 /// - MySQL 방언은 `STRAIGHT_JOIN` 뒤(별칭을 붙인다)와 문장을 시작하는 `DESCRIBE`·`DESC` 뒤(붙이지 않는다)도 관계
 ///   자리다. 문장 중간의 `DESC`는 정렬 방향이다.
 /// - T-SQL은 [`tsql_slot`]도 본다.
-/// - `ClickHouse`의 쿼리는 `FROM`으로 시작할 수 있고(`(FROM t SELECT a)`), `ARRAY JOIN` 뒤는 관계가 아니라 배열 열이다.
+/// - `ClickHouse`와 `DuckDB`의 쿼리는 `FROM`으로 시작할 수 있다(`(FROM t SELECT a)`). `ClickHouse`의 `ARRAY JOIN` 뒤는 관계가
+///   아니라 배열 열이다.
+/// - `DuckDB`는 `SUMMARIZE`, `PIVOT`, `UNPIVOT` 뒤도 관계 자리다.
 pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Slots {
     let mysql = dialect == SqlDialect::MySql;
     let clickhouse = dialect == SqlDialect::ClickHouse;
+    let duckdb = dialect == SqlDialect::DuckDb;
     let mut frames = vec![Frame {
         clause: None,
         query: true,
@@ -503,15 +506,12 @@ pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -
                 };
                 let from = token.is_word(sql, "from");
                 let update = token.is_word(sql, "update");
-                let describes = (mysql || clickhouse)
+                let describes = (mysql || clickhouse || duckdb)
                     && index == 0
                     && (token.is_word(sql, "describe") || token.is_word(sql, "desc"));
                 // `IS [NOT] DISTINCT FROM`은 비교다. `SELECT DISTINCT FROM`(목록을 나중에 채움)은 관계 자리다.
-                let distinct_from = after("distinct")
-                    && index.checked_sub(2).is_some_and(|at| {
-                        tokens[at].is_word(sql, "is") || tokens[at].is_word(sql, "not")
-                    });
-                let starts_query = clickhouse
+                let distinct_from = after("distinct") && compares(sql, tokens, index);
+                let starts_query = (clickhouse || duckdb)
                     && index
                         .checked_sub(1)
                         .is_some_and(|before| tokens[before].kind == TokenKind::LParen);
@@ -527,7 +527,11 @@ pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -
                     Some(RelationPlace::WithAlias)
                 } else if update {
                     update_starts(sql, tokens, index, dialect).then_some(RelationPlace::Plain)
-                } else if describes || token.is_word(sql, "into") || token.is_word(sql, "table") {
+                } else if describes
+                    || token.is_word(sql, "into")
+                    || token.is_word(sql, "table")
+                    || (duckdb && reads_whole_relation(sql, token))
+                {
                     Some(RelationPlace::Plain)
                 } else if dialect == SqlDialect::SqlServer {
                     tsql_slot(sql, token)
@@ -563,6 +567,19 @@ pub(super) fn relation_slots(sql: &str, tokens: &[Token], dialect: SqlDialect) -
         relation,
         column_alias,
     }
+}
+
+/// `at`의 `FROM`이 `IS [NOT] DISTINCT FROM`의 것인지. 바로 앞이 `DISTINCT`일 때 묻는다.
+fn compares(sql: &str, tokens: &[Token], at: usize) -> bool {
+    at.checked_sub(2)
+        .is_some_and(|at| tokens[at].is_word(sql, "is") || tokens[at].is_word(sql, "not"))
+}
+
+/// 뒤에 온 관계를 통째로 읽는 `DuckDB`의 낱말인지: `SUMMARIZE t`, `PIVOT t ON …`, `UNPIVOT t ON …`.
+fn reads_whole_relation(sql: &str, token: &Token) -> bool {
+    ["summarize", "pivot", "unpivot"]
+        .iter()
+        .any(|word| token.is_word(sql, word))
 }
 
 /// T-SQL에만 있는 관계 자리. `MERGE [INTO] t USING s`, `INTO`·`FROM` 없는 `INSERT t`·`DELETE t`, `APPLY (…) 별칭`이다.
@@ -716,8 +733,10 @@ fn type_slot(sql: &str, tokens: &[Token], last: usize, dialect: SqlDialect) -> O
     }
     if token.kind == TokenKind::Other {
         // `::`. 토크나이저는 `:`를 하나씩 낸다. 붙어 있어야 한다.
-        let cast = matches!(dialect, SqlDialect::Postgres | SqlDialect::ClickHouse)
-            && &sql[token.span.clone()] == ":"
+        let cast = matches!(
+            dialect,
+            SqlDialect::Postgres | SqlDialect::ClickHouse | SqlDialect::DuckDb
+        ) && &sql[token.span.clone()] == ":"
             && last.checked_sub(1).is_some_and(|at| {
                 let colon = &tokens[at];
                 colon.kind == TokenKind::Other
@@ -952,7 +971,7 @@ pub(super) fn is_alias(sql: &str, token: &Token, dialect: SqlDialect) -> bool {
     let not_aliases = match dialect {
         SqlDialect::SqlServer => TSQL_NOT_ALIASES,
         SqlDialect::ClickHouse => CLICKHOUSE_NOT_ALIASES,
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => &[],
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::DuckDb => &[],
     };
     is_identifier(sql, token, dialect) && !is_any(NOT_ALIASES) && !is_any(not_aliases)
 }

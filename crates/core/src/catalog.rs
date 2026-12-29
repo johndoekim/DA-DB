@@ -353,7 +353,8 @@ impl Ddl {
             SqlDialect::Postgres
             | SqlDialect::MySql
             | SqlDialect::Sqlite
-            | SqlDialect::ClickHouse => (ended_statement, "\n\n"),
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb => (ended_statement, "\n\n"),
         };
         let statements: Vec<String> = statements
             .into_iter()

@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use super::lexer::{TokenKind, tokenize};
-use super::{SqlDialect, Statement, byte_span, clickhouse, code_tokens, statements};
+use super::{SqlDialect, Statement, byte_span, clickhouse, code_tokens, duckdb, statements};
 use crate::edit::{edit_value, write_compared};
 use crate::filter::{FilterOp, RowFilter};
 use crate::ident::quote_identifier;
@@ -92,7 +92,8 @@ pub enum ServerViewGap {
 /// T-SQL은 `SELECT`만 감싼다. 감싼 조회 안에 쓸 수 없는 절(`TOP` 없는 `ORDER BY`, `FOR XML`, `OPTION`)이 있거나 이름 없는
 /// 열, 겹친 이름이 있으면 감싸지 않는다.
 ///
-/// `ClickHouse`는 `FROM`으로 시작하는 문장도 감싼다. 맨 바깥에만 쓸 수 있는 `FORMAT`이 있으면 감싸지 않는다.
+/// `ClickHouse`와 `DuckDB`는 `FROM`으로 시작하는 문장도 감싼다. `DuckDB`는 `PIVOT`과 `UNPIVOT`도 감싼다. `ClickHouse`는 맨
+/// 바깥에만 쓸 수 있는 `FORMAT`이 있으면 감싸지 않는다.
 #[must_use]
 pub fn can_query_on_server(statement: &str, dialect: SqlDialect, columns: &[ColumnInfo]) -> bool {
     wrapped_body(statement, dialect, columns).is_some()
@@ -151,9 +152,11 @@ pub fn server_count_sql(
     let count = match dialect {
         // `COUNT`는 `int`라 21억 행을 넘으면 실패한다.
         SqlDialect::SqlServer => "COUNT_BIG(*)",
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
-            "COUNT(*)"
-        }
+        SqlDialect::Postgres
+        | SqlDialect::MySql
+        | SqlDialect::Sqlite
+        | SqlDialect::ClickHouse
+        | SqlDialect::DuckDb => "COUNT(*)",
     };
     wrapped(count, body, filters, columns, dialect, zone).map(|server| server.sql)
 }
@@ -211,7 +214,10 @@ fn wrapped_body<'s>(
     columns: &[ColumnInfo],
 ) -> Option<&'s str> {
     let named = match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse => true,
+        // DuckDB는 겹친 이름에 번호를 붙인다(`a`, `a_1`).
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse | SqlDialect::DuckDb => {
+            true
+        }
         SqlDialect::MySql => !has_duplicate_names(columns),
         SqlDialect::SqlServer => {
             !has_duplicate_names(columns) && columns.iter().all(|column| !column.name.is_empty())
@@ -350,7 +356,9 @@ fn condition_on(
     let operand = literal(&Value::Text(operand.into()), dialect, zone);
     if searches {
         let found = match dialect {
-            SqlDialect::Postgres => format!("STRPOS(LOWER({text}), LOWER({operand}))"),
+            SqlDialect::Postgres | SqlDialect::DuckDb => {
+                format!("STRPOS(LOWER({text}), LOWER({operand}))")
+            }
             // `latin1`처럼 이 글자를 쓸 수 없는 열이면 서버가 거절한다. 열의 문자 집합은 결과에 오지 않아, 영문이 아니면
             // 늘 바꾼다.
             SqlDialect::MySql
@@ -396,7 +404,10 @@ fn number_comparison(
     Some(match (column.kind, dialect) {
         (
             ColumnKind::Float,
-            SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse,
+            SqlDialect::Postgres
+            | SqlDialect::SqlServer
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb,
         ) => (name.to_owned(), format!("'{number}'")),
         (ColumnKind::Float, SqlDialect::MySql) if column.db_type.starts_with("float") => {
             (format!("(CAST({name} AS CHAR) + 0)"), number)
@@ -421,7 +432,7 @@ fn shown_float(operand: &str, dialect: SqlDialect) -> Option<String> {
     }
     // ClickHouse는 `NaN`이 자기와도 같지 않다.
     let reads = match dialect {
-        SqlDialect::Postgres => true,
+        SqlDialect::Postgres | SqlDialect::DuckDb => true,
         SqlDialect::ClickHouse => !value.is_nan(),
         SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => value.is_finite(),
     };
@@ -512,6 +523,11 @@ fn text_follows_session(column: &ColumnInfo, dialect: SqlDialect) -> bool {
                     .iter()
                     .any(|zoned| column.db_type.contains(zoned))
         }
+        // `TIMESTAMP WITH TIME ZONE[]`처럼 안에 든 것도 세션의 시간대로 쓴다.
+        SqlDialect::DuckDb => {
+            column.kind == ColumnKind::TimestampTz
+                || column.db_type.contains("TIMESTAMP WITH TIME ZONE")
+        }
         SqlDialect::ClickHouse => column.kind == ColumnKind::TimestampTz,
         SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => false,
     }
@@ -562,6 +578,18 @@ fn text_of(column: &ColumnInfo, name: &str, dialect: SqlDialect) -> String {
             format!("CASE WHEN {name} IS NOT NULL THEN '\\x' || LOWER(HEX({name})) END")
         }
         (SqlDialect::Sqlite, _) => format!("CAST({name} AS TEXT)"),
+        // 서버는 글자로 읽히는 바이트를 글자로 쓴다(`A\\xFF`).
+        (SqlDialect::DuckDb, ColumnKind::Bytes) => format!("('\\x' || LOWER(HEX({name})))"),
+        // 서버는 `1.0`으로, 화면은 `1`로 쓴다.
+        (SqlDialect::DuckDb, ColumnKind::Float) => {
+            format!("REGEXP_REPLACE(CAST({name} AS VARCHAR), '\\.0$', '')")
+        }
+        // 서버의 `2 months`를 화면은 `2 mons`로, `-1 day`는 `-1 days`로 쓴다.
+        (SqlDialect::DuckDb, ColumnKind::Interval) => format!(
+            "REPLACE(REGEXP_REPLACE(CAST({name} AS VARCHAR), '-1 (year|month|day)\\b', '-1 \\1s', 'g'), \
+             'month', 'mon')"
+        ),
+        (SqlDialect::DuckDb, _) => format!("CAST({name} AS VARCHAR)"),
         (SqlDialect::SqlServer, ColumnKind::Bool) => {
             format!("CASE {name} WHEN 1 THEN 'true' WHEN 0 THEN 'false' END")
         }
@@ -598,7 +626,10 @@ impl Statement<'_> {
         } else {
             0
         };
-        self.is_any(main, &["SELECT", "VALUES", "TABLE"]) && self.is_read() && !self.locks_rows()
+        let wrapped = self.is_any(main, &["SELECT", "VALUES", "TABLE"])
+            || (self.dialect == SqlDialect::DuckDb
+                && self.is_any(main, &duckdb::MAIN_STATEMENT_WORDS));
+        wrapped && self.is_read() && !self.locks_rows()
     }
 
     /// T-SQL의 `SELECT`가 괄호 안에 들어갈 수 있는지. `ORDER BY`는 `TOP`이나 `OFFSET`과 함께만 쓸 수 있고, `FOR XML`·

@@ -1,4 +1,4 @@
-//! 네 방언이 함께 쓰는 것: 처음과 달라진 것 모으기, 제약의 글, 이름 바꾸는 차례.
+//! 방언들이 함께 쓰는 것: 처음과 달라진 것 모으기, 제약의 글, 이름 바꾸는 차례.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -200,7 +200,8 @@ pub(super) fn text_literal(text: &str, dialect: SqlDialect) -> String {
         SqlDialect::Postgres
         | SqlDialect::Sqlite
         | SqlDialect::SqlServer
-        | SqlDialect::ClickHouse => Escapes::ModeIndependent,
+        | SqlDialect::ClickHouse
+        | SqlDialect::DuckDb => Escapes::ModeIndependent,
     };
     let mut out = String::new();
     write_text_literal(&mut out, text, dialect, escapes);

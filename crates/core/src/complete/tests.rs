@@ -1342,6 +1342,7 @@ fn builtin_lists_are_sorted_uppercase() {
         SqlDialect::MySql,
         SqlDialect::Sqlite,
         SqlDialect::SqlServer,
+        SqlDialect::DuckDb,
     ] {
         let functions = builtin_functions(dialect);
         assert!(functions.len() > 50, "{dialect:?}: {}", functions.len());
@@ -1769,4 +1770,61 @@ fn clickhouse_statement_relations() {
         relations("SELECT | FROM db.events e ASOF LEFT JOIN db.users AS u USING (id)"),
         [named("db.events", Some("e")), named("db.users", Some("u"))]
     );
+}
+
+fn duckdb_site(marked: &str) -> CompletionSite {
+    let cursor = marked.find('|').expect("커서 표시 `|`가 있어야 한다");
+    let sql = marked.replacen('|', "", 1);
+    completion_site(&sql, cursor, SqlDialect::DuckDb)
+}
+
+#[test]
+fn duckdb_keywords_are_sorted_and_complete() {
+    let keywords = completion_keywords(SqlDialect::DuckDb);
+    assert!(keywords.windows(2).all(|pair| pair[0] < pair[1]));
+    for word in [
+        "SELECT",
+        "FROM",
+        "QUALIFY",
+        "PIVOT",
+        "SUMMARIZE",
+        "ATTACH",
+        "PRAGMA",
+    ] {
+        assert!(keywords.binary_search(&word).is_ok(), "{word}");
+    }
+}
+
+/// `DuckDB`의 자리(#186). `FROM`으로 시작해도 고르는 열은 그 테이블의 것이고, `SUMMARIZE`와 `PIVOT` 뒤에는 관계가 온다.
+#[test]
+fn duckdb_places() {
+    let place = |marked: &str| duckdb_site(marked).place;
+    for marked in [
+        "SUMMARIZE |",
+        "DESCRIBE |",
+        "PIVOT |",
+        "FROM |",
+        "FROM t JOIN |",
+    ] {
+        assert!(matches!(place(marked), Place::Relation(_)), "{marked}");
+    }
+    for marked in [
+        "SELECT x::|",
+        "SELECT CAST(x AS |",
+        "SELECT TRY_CAST(x AS |",
+    ] {
+        assert_eq!(place(marked), Place::Type(TypeSlot::Conversion), "{marked}");
+    }
+    assert_eq!(place("CREATE TABLE t (a |"), Place::Type(TypeSlot::Column));
+    for marked in [
+        "FROM shop.orders o SELECT |",
+        "SELECT | FROM shop.orders AS o QUALIFY 1 = 1",
+        "SELECT a FROM shop.orders o WHERE |",
+    ] {
+        let relations = duckdb_site(marked).relations;
+        assert_eq!(relations.len(), 1, "{marked}");
+        assert_eq!(relations[0].schema.as_deref(), Some("shop"), "{marked}");
+        assert_eq!(&*relations[0].name, "orders", "{marked}");
+        assert_eq!(relations[0].alias.as_deref(), Some("o"), "{marked}");
+    }
 }

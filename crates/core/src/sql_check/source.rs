@@ -17,6 +17,12 @@ const CLICKHOUSE_CLAUSES: &[&str] = &[
     "LIMIT", "OFFSET", "FETCH", "SETTINGS", "FORMAT",
 ];
 
+/// `DuckDB`에서 관계 이름 뒤에 와도 되는 절의 첫 낱말. `FROM t SELECT a`처럼 `SELECT`가 뒤에 올 수 있고, `USING SAMPLE`은 행을
+/// 고르기만 한다.
+const DUCKDB_CLAUSES: &[&str] = &[
+    "SELECT", "WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "USING", "ORDER", "LIMIT", "OFFSET",
+];
+
 /// 관계를 더 잇는 낱말. 있으면 관계가 하나가 아니다.
 const JOINS: &[&str] = &[
     "JOIN",
@@ -36,6 +42,17 @@ const CLICKHOUSE_JOINS: &[&str] = &[
     "ALL", "ANTI", "ANY", "ARRAY", "ASOF", "GLOBAL", "PASTE", "SEMI",
 ];
 
+/// `DuckDB`에서 관계를 더 잇거나, 행을 바꾸거나(`PIVOT`), 지난 행을 읽는(`AT (VERSION => 1)`) 낱말. 다른 DB에서는 별칭일 수 있다.
+const DUCKDB_JOINS: &[&str] = &[
+    "ANTI",
+    "ASOF",
+    "AT",
+    "PIVOT",
+    "POSITIONAL",
+    "SEMI",
+    "UNPIVOT",
+];
+
 /// 결과를 여러 조회에서 모으는 낱말.
 const SET_OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT", "MINUS"];
 
@@ -43,7 +60,7 @@ const SET_OPERATORS: &[&str] = &["UNION", "INTERSECT", "EXCEPT", "MINUS"];
 ///
 /// 읽는 문장은 `SELECT … FROM <이름> [[AS] 별칭] [WHERE …]`와 `TABLE <이름>`이다. 조인·쉼표·서브쿼리·함수(`FROM f()`)·
 /// `UNION`·`WITH`·`VALUES`·`FROM` 없는 `SELECT`·여러 문장이면 `None`이다. T-SQL의 힌트(`WITH (NOLOCK)`, `OPTION (…)`)는 있어도
-/// 된다.
+/// 된다. `DuckDB`에서는 `FROM <이름> [SELECT …]`도 읽는다.
 #[must_use]
 pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
     let tokens = tokenize(statement, dialect);
@@ -58,7 +75,7 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
     let end = code.len();
     let start = if parsed.is(0, "TABLE") {
         1
-    } else if parsed.is(0, "SELECT") {
+    } else if parsed.is(0, "SELECT") || starts_with_from(&parsed) {
         let mut top = parsed.same_depth(0, end);
         if top.any(|index| parsed.is_any(index, SET_OPERATORS)) {
             return None;
@@ -77,8 +94,15 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
         TSQL_CLAUSES
     } else if dialect == SqlDialect::ClickHouse {
         CLICKHOUSE_CLAUSES
+    } else if dialect == SqlDialect::DuckDb {
+        DUCKDB_CLAUSES
     } else {
         CLAUSES
+    };
+    let joins = match dialect {
+        SqlDialect::ClickHouse => CLICKHOUSE_JOINS,
+        SqlDialect::DuckDb => DUCKDB_JOINS,
+        _ => &[],
     };
     // 시스템 버전 테이블의 지난 행(`FOR SYSTEM_TIME AS OF …`)은 지금 테이블의 행이 아니다.
     if dialect == SqlDialect::SqlServer
@@ -91,12 +115,7 @@ pub fn source_relation(statement: &str, dialect: SqlDialect) -> Option<&str> {
     let clean = match rest.first() {
         None => true,
         Some(&first) if parsed.is_any(first, clauses) => true,
-        Some(&first) if parsed.is_any(first, JOINS) => false,
-        Some(&first)
-            if dialect == SqlDialect::ClickHouse && parsed.is_any(first, CLICKHOUSE_JOINS) =>
-        {
-            false
-        }
+        Some(&first) if parsed.is_any(first, JOINS) || parsed.is_any(first, joins) => false,
         Some(&first) if parsed.is(first, "AS") => {
             code.get(first + 1).is_some_and(Token::is_name)
                 && ends_clean_after(&parsed, &rest, 2, clauses)
@@ -140,7 +159,13 @@ pub(crate) fn source_relation_name(
     }
 }
 
-/// 문장 하나의 맨 바깥 `FROM` 앞(`SELECT`의 결과 열 자리)에 `SELECT`가 또 있는지.
+/// `FROM t SELECT a`나 `FROM t`처럼 `FROM`으로 시작하는 `DuckDB`의 조회인지.
+fn starts_with_from(parsed: &Statement<'_>) -> bool {
+    parsed.dialect == SqlDialect::DuckDb && parsed.is(0, "FROM")
+}
+
+/// 문장 하나의 결과 열 자리에 `SELECT`가 또 있는지. 그 자리는 맨 바깥 `FROM` 앞이고, `FROM`으로 시작하는 문장이면 `SELECT`부터 다음
+/// 절까지다.
 fn select_list_has_subquery(statement: &str, dialect: SqlDialect) -> bool {
     let tokens = tokenize(statement, dialect);
     let [raw] = statements(statement, &tokens, dialect)[..] else {
@@ -149,11 +174,19 @@ fn select_list_has_subquery(statement: &str, dialect: SqlDialect) -> bool {
     let code = code_tokens(raw);
     let parsed = Statement::new(statement, &code, dialect);
     let end = code.len();
-    let from = parsed
-        .same_depth(0, end)
-        .find(|&index| parsed.is(index, "FROM"))
-        .unwrap_or(end);
-    (1..from).any(|index| parsed.is(index, "SELECT"))
+    let next = |start: usize, words: &[&str]| {
+        parsed
+            .same_depth(start, end)
+            .find(|&index| parsed.is_any(index, words))
+            .unwrap_or(end)
+    };
+    let list = if starts_with_from(&parsed) {
+        let start = (next(0, &["SELECT"]) + 1).min(end);
+        start..next(start, DUCKDB_CLAUSES)
+    } else {
+        1..next(0, &["FROM"])
+    };
+    list.into_iter().any(|index| parsed.is(index, "SELECT"))
 }
 
 /// 이름(과 별칭) 바로 뒤의 T-SQL 잠금 힌트(`WITH (…)`)를 뺀다.

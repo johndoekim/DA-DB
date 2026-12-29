@@ -1036,3 +1036,70 @@ fn clickhouse_tables_are_only_renamed_and_dropped() {
         Some("DROP FUNCTION plusOne")
     );
 }
+
+/// `DuckDB`(#186)의 `ALTER TABLE`은 한 문장에 하나씩 바꾸고, 인덱스 이름에는 스키마를 붙이지 않는다.
+#[test]
+fn duckdb_tables() {
+    const DUCK: SqlDialect = SqlDialect::DuckDb;
+    let mut draft = TableDraft::new("Orders");
+    let id = add(&mut draft, "id", "BIGINT");
+    draft.column_mut(id).expect("id").key = ColumnKey::Primary;
+    let state = add(&mut draft, "state", "VARCHAR");
+    let column = draft.column_mut(state).expect("state");
+    (column.default, column.comment) = ("'new'".into(), "It's".into());
+    column.nullability = Nullability::NotNull;
+    draft.comment = "주문".into();
+    draft.keys = vec![KeyDraft {
+        name: "by_state".into(),
+        spec: KeySpec::Index {
+            columns: vec![state],
+            kind: IndexKind::Plain,
+        },
+    }];
+    assert_eq!(
+        create_table_sql("shop", &draft, DUCK)
+            .expect("만들 수 있다")
+            .statements,
+        [
+            "CREATE TABLE shop.Orders (\n    id BIGINT NOT NULL,\n    state VARCHAR DEFAULT 'new' NOT NULL,\n    PRIMARY KEY (id)\n)",
+            "COMMENT ON TABLE shop.Orders IS '주문'",
+            "COMMENT ON COLUMN shop.Orders.state IS 'It''s'",
+            "CREATE INDEX by_state ON shop.Orders (state)",
+        ]
+    );
+    draft.column_mut(id).expect("id").numbering = Numbering::Auto;
+    assert_eq!(
+        create_table_sql("shop", &draft, DUCK),
+        Err(DraftProblem::NoAutoNumber)
+    );
+
+    let design = items();
+    let mut changed = design.draft();
+    changed.name = "things".into();
+    changed.columns[1].name = "title".into();
+    add(&mut changed, "note", "VARCHAR");
+    let statements = alter_table_sql(&design, &changed, DUCK)
+        .expect("고칠 수 있다")
+        .statements;
+    assert!(
+        statements
+            .iter()
+            .all(|sql| sql.matches("ALTER TABLE").count() <= 1 && !sql.contains(",\n")),
+        "{statements:#?}"
+    );
+    assert!(
+        statements
+            .last()
+            .is_some_and(|sql| sql.ends_with("RENAME TO things")),
+        "{statements:#?}"
+    );
+
+    assert!(supports(DUCK, DesignFeature::Tables));
+    assert!(supports(DUCK, DesignFeature::Transaction));
+    assert!(!supports(DUCK, DesignFeature::ChangeConstraints));
+    assert!(!supports(DUCK, DesignFeature::Cascade));
+    assert_eq!(
+        ReferentialAction::offered(DUCK),
+        [ReferentialAction::NoAction, ReferentialAction::Restrict]
+    );
+}

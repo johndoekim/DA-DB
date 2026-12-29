@@ -143,7 +143,13 @@ impl EditTarget {
             (SqlDialect::Postgres, RowChange::Update) => out.push_str(" FOR NO KEY UPDATE"),
             (SqlDialect::MySql, _) => out.push_str(" FOR UPDATE"),
             (SqlDialect::Postgres, RowChange::Delete)
-            | (SqlDialect::Sqlite | SqlDialect::SqlServer | SqlDialect::ClickHouse, _) => {}
+            | (
+                SqlDialect::Sqlite
+                | SqlDialect::SqlServer
+                | SqlDialect::ClickHouse
+                | SqlDialect::DuckDb,
+                _,
+            ) => {}
         }
         Ok(out)
     }
@@ -185,7 +191,7 @@ impl EditTarget {
             .collect::<Vec<_>>()
             .join(", ");
         let reread = match dialect {
-            SqlDialect::Postgres | SqlDialect::Sqlite => {
+            SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::DuckDb => {
                 insert.push_str(" RETURNING ");
                 insert.push_str(&list);
                 Reread::Returning
@@ -473,7 +479,8 @@ pub(crate) fn default_row_sql(table: &str, dialect: SqlDialect) -> String {
         SqlDialect::Postgres
         | SqlDialect::Sqlite
         | SqlDialect::SqlServer
-        | SqlDialect::ClickHouse => format!("INSERT INTO {table} DEFAULT VALUES"),
+        | SqlDialect::ClickHouse
+        | SqlDialect::DuckDb => format!("INSERT INTO {table} DEFAULT VALUES"),
     }
 }
 
@@ -538,7 +545,10 @@ pub(crate) fn write_compared(
     write_literal(out, value, dialect, zone, Escapes::ModeIndependent);
     match (dialect, value) {
         (
-            SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse,
+            SqlDialect::Postgres
+            | SqlDialect::SqlServer
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb,
             Value::Float(value),
         ) if value.is_finite() => {
             out.insert(start, '\'');

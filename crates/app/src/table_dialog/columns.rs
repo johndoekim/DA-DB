@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use dadb_core::{
     ColumnDraft, ColumnId, ColumnKey, DesignFeature, DraftProblem, FragmentPlace, MoveStep,
-    Nullability, Numbering, SqlDialect, TableDraft, Text, common_types, tr, tr_format,
+    Nullability, Numbering, SqlDialect, TableDraft, Text, common_types, supports, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -228,7 +228,9 @@ impl TableForm {
             // 이미 있는 열의 자동 번호는 바꿀 수 없다. SQLite의 자동 번호는 기본 키라야 한다.
             (
                 Lock::Numbering,
-                shape.is_some() || self.constraints_locked(),
+                shape.is_some()
+                    || self.constraints_locked()
+                    || !supports(dialect, DesignFeature::AutoNumber),
             ),
         ];
         let locked = locked.into_iter().filter(|(_, locked)| *locked);
@@ -626,6 +628,10 @@ const LITE_NUMBERING_TEXT: Text = Text::new(
     "자동 번호는 타입이 INTEGER이고 혼자 기본 키인 열에만 쓸 수 있습니다",
     "Auto-numbering needs an INTEGER column that is the only primary key column",
 );
+const NO_NUMBERING_TEXT: Text = Text::new(
+    "이 데이터베이스에는 자동 번호가 없습니다",
+    "This database has no auto-numbering",
+);
 const FIXED_NUMBERING_TEXT: Text = Text::new(
     "이미 있는 열의 자동 번호는 바꿀 수 없습니다",
     "Auto-numbering of an existing column cannot be changed",
@@ -644,6 +650,8 @@ fn lock_notes(locks: &[Lock], column: &ColumnDraft, dialect: SqlDialect) -> Vec<
     }
     if locks.contains(&Lock::Key) {
         notes.push(FIXED_KEY_TEXT);
+    } else if !supports(dialect, DesignFeature::AutoNumber) {
+        notes.push(NO_NUMBERING_TEXT);
     } else if column.origin.is_some() {
         notes.push(FIXED_NUMBERING_TEXT);
     } else if lite && column.numbering == Numbering::Auto {

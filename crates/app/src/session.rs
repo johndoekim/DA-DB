@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ColumnInfo, CommandOutcome, CommitMode, ConnectError, Connection,
-    ConnectionConfig, ConnectionPurpose, DatabaseWatch, Driver, EditTransaction, Execution,
-    MessageTail, PlanMode, ProductVersion, QueryError, ResultChunk, ResultRows, ResultStream,
-    SqlDialect, SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel, Value, tr,
+    ConnectionConfig, ConnectionPurpose, DatabaseWatch, Driver, EditSavepoint, EditTransaction,
+    Execution, MessageTail, PlanMode, ProductVersion, QueryError, ResultChunk, ResultRows,
+    ResultStream, SqlDialect, SshFailure, TransactionStatus, TransactionWatch, Transport, Tunnel,
+    Value, tr,
 };
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -212,6 +213,7 @@ impl SaveError {
             | SaveFailure::Statement { error, .. }
             | SaveFailure::Commit(error) => lost(error),
             SaveFailure::TransactionFailed
+            | SaveFailure::NoSavepoint
             | SaveFailure::Cancelled
             | SaveFailure::Conflict(_)
             | SaveFailure::RowsAffected { .. }
@@ -227,6 +229,8 @@ impl SaveError {
 pub enum SaveFailure {
     /// 실패한 트랜잭션 안이라 저장하지 않았다.
     TransactionFailed,
+    /// 열린 트랜잭션이 있는데 저장점이 없는 DB라 저장하지 않았다(#186).
+    NoSavepoint,
     /// 사용자가 취소했다.
     Cancelled,
     /// 트랜잭션이나 저장점을 열지 못했다.
@@ -1190,8 +1194,8 @@ async fn finish(
     result
 }
 
-/// 저장을 감싸는 방법과 그 문장. 트랜잭션이 없는 DB(ClickHouse, #185)는 감싸지 않아 `None`이고, 문장마다 바로 저장된다.
-type Wrap = Option<(SaveWrap, EditTransaction)>;
+/// 저장을 감싸는 방법. 트랜잭션이 없는 DB(ClickHouse, #185)는 감싸지 않아 `None`이고, 문장마다 바로 저장된다.
+type Wrap = Option<SaveWrap>;
 
 /// 저장을 감싸는 방법(#71).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1199,16 +1203,24 @@ enum SaveWrap {
     /// 새 트랜잭션. `commit`이면 끝에 커밋한다(자동 커밋). 아니면 트랜잭션을 열어 둔다(수동 커밋).
     Transaction { commit: bool },
     /// 이미 열린 트랜잭션 안의 저장점. 실패하면 저장점까지만 되돌린다.
-    Savepoint,
+    Savepoint(EditSavepoint),
 }
 
 /// 지금 트랜잭션 상태와 커밋 방식으로 저장을 감싸는 방법. 실패한 트랜잭션에서는 저장하지 않는다(서버가 문장을 거절한다).
-fn save_wrap(status: TransactionStatus, mode: CommitMode) -> Result<SaveWrap, SaveFailure> {
+/// 저장점이 없는 DB(DuckDB, #186)는 열린 트랜잭션 안에서도 저장하지 않는다. 실패하면 앞서 실행한 문장까지 잃는다.
+fn save_wrap(
+    status: TransactionStatus,
+    mode: CommitMode,
+    sql: EditTransaction,
+) -> Result<SaveWrap, SaveFailure> {
     match status {
         TransactionStatus::Idle => Ok(SaveWrap::Transaction {
             commit: mode == CommitMode::Auto,
         }),
-        TransactionStatus::InTransaction => Ok(SaveWrap::Savepoint),
+        TransactionStatus::InTransaction => sql
+            .savepoint
+            .map(SaveWrap::Savepoint)
+            .ok_or(SaveFailure::NoSavepoint),
         TransactionStatus::Failed => Err(SaveFailure::TransactionFailed),
     }
 }
@@ -1217,23 +1229,23 @@ impl SaveWrap {
     fn open(self, sql: EditTransaction) -> &'static str {
         match self {
             Self::Transaction { .. } => sql.begin,
-            Self::Savepoint => sql.savepoint,
+            Self::Savepoint(savepoint) => savepoint.open,
         }
     }
 
     /// 저장 문장이 모두 맞았을 때 보낼 문장. 수동 커밋의 새 트랜잭션은 열어 둔다.
-    fn close(self, sql: EditTransaction) -> Option<&'static str> {
+    fn close(self) -> Option<&'static str> {
         match self {
             Self::Transaction { commit: true } => Some("COMMIT"),
             Self::Transaction { commit: false } => None,
-            Self::Savepoint => sql.release,
+            Self::Savepoint(savepoint) => savepoint.release,
         }
     }
 
     fn outcome(self) -> SaveOutcome {
         match self {
             Self::Transaction { commit: true } => SaveOutcome::Committed,
-            Self::Transaction { commit: false } | Self::Savepoint => SaveOutcome::InTransaction,
+            Self::Transaction { commit: false } | Self::Savepoint(_) => SaveOutcome::InTransaction,
         }
     }
 }
@@ -1363,16 +1375,16 @@ async fn open_wrap(
         })
     };
     let mode = connection.commit_mode();
-    let Some(wrap_sql) = EditTransaction::new(exchange.close_rule.dialect, mode) else {
+    let Some(sql) = EditTransaction::new(exchange.close_rule.dialect, mode) else {
         return Ok(None);
     };
-    let wrap = save_wrap(exchange.close_rule.transaction.get(), mode).map_err(nothing)?;
-    let open = wrap.open(wrap_sql);
+    let wrap = save_wrap(exchange.close_rule.transaction.get(), mode, sql).map_err(nothing)?;
+    let open = wrap.open(sql);
     match send_save_sql(connection, (run, open), SaveStep::Forward, exchange).await {
         Ok(Ok(_)) => {}
         Ok(Err(error)) => {
             // 저장점을 여는 문장이 실패하면(PostgreSQL에서 취소 등) 앞서 열린 트랜잭션이 실패 상태가 될 수 있다.
-            let undo = if matches!(wrap, SaveWrap::Savepoint)
+            let undo = if matches!(wrap, SaveWrap::Savepoint(_))
                 && exchange.close_rule.transaction.get() == TransactionStatus::Failed
             {
                 Undo::LeftFailed
@@ -1387,7 +1399,7 @@ async fn open_wrap(
         Err(NotSent::Cancelled) => return Err(nothing(SaveFailure::Cancelled)),
         Err(NotSent::Closed) => return Err(nothing(SaveFailure::Wrap(session_closed()))),
     }
-    Ok(Some((wrap, wrap_sql)))
+    Ok(Some(wrap))
 }
 
 /// 문장이 모두 맞았다. [`open_wrap`]이 연 것을 닫는다(자동 커밋이면 커밋). 실패하면 부른 쪽이 되돌린다.
@@ -1397,10 +1409,10 @@ async fn close_wrap(
     wrap: Wrap,
     exchange: &Exchange<'_>,
 ) -> Result<SaveOutcome, SaveFailure> {
-    let Some((wrap, wrap_sql)) = wrap else {
+    let Some(wrap) = wrap else {
         return Ok(SaveOutcome::Committed);
     };
-    let Some(close) = wrap.close(wrap_sql) else {
+    let Some(close) = wrap.close() else {
         return Ok(wrap.outcome());
     };
     match send_save_sql(connection, (run, close), SaveStep::Forward, exchange).await {
@@ -1520,7 +1532,7 @@ async fn undo_save(
     wrap: Wrap,
     exchange: &Exchange<'_>,
 ) -> Undo {
-    let Some((wrap, wrap_sql)) = wrap else {
+    let Some(wrap) = wrap else {
         return Undo::NoTransaction;
     };
     let gone = || exchange.close_rule.transaction.get() == TransactionStatus::Idle;
@@ -1539,11 +1551,11 @@ async fn undo_save(
     match wrap {
         SaveWrap::Transaction { .. } if gone() => Undo::RolledBack,
         SaveWrap::Transaction { .. } => rollback(connection, Undo::RolledBack).await,
-        SaveWrap::Savepoint if gone() => Undo::WholeTransaction,
-        SaveWrap::Savepoint => {
+        SaveWrap::Savepoint(_) if gone() => Undo::WholeTransaction,
+        SaveWrap::Savepoint(savepoint) => {
             match send_save_sql(
                 connection,
-                (run, wrap_sql.rollback_to),
+                (run, savepoint.rollback),
                 SaveStep::Undo,
                 exchange,
             )
@@ -1551,7 +1563,7 @@ async fn undo_save(
             {
                 Ok(Ok(_)) => {
                     // 되돌린 뒤에도 저장점은 남는다. 지우지 못해도 값은 되돌렸다.
-                    if let Some(release) = wrap_sql.release {
+                    if let Some(release) = savepoint.release {
                         let _ = send_save_sql(connection, (run, release), SaveStep::Undo, exchange)
                             .await;
                     }

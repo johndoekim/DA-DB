@@ -35,7 +35,10 @@ pub(super) fn source(source: &ColumnSource, dialect: SqlDialect) -> String {
         (ColumnSource::Identity(IdentityKind::AutoIncrement), dialect) => match dialect {
             SqlDialect::SqlServer => "IDENTITY",
             SqlDialect::Sqlite => "AUTOINCREMENT",
-            SqlDialect::MySql | SqlDialect::Postgres | SqlDialect::ClickHouse => "AUTO_INCREMENT",
+            SqlDialect::MySql
+            | SqlDialect::Postgres
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb => "AUTO_INCREMENT",
         }
         .into(),
         // 이 서버의 식은 괄호로 감싸여 있다.

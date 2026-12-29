@@ -78,12 +78,20 @@ impl StrictMode {
 pub struct EditTransaction {
     /// 트랜잭션 밖에서 새 트랜잭션을 연다.
     pub begin: &'static str,
-    /// 이미 열린 트랜잭션 안에 저장점을 만든다.
-    pub savepoint: &'static str,
+    /// 이미 열린 트랜잭션 안에서 쓸 저장점. 저장점이 없는 DB([`SqlDialect::has_savepoints`])는 `None`이다. 그때는 열린
+    /// 트랜잭션 안에서 저장하지 않는다.
+    pub savepoint: Option<EditSavepoint>,
+}
+
+/// 열린 트랜잭션 안의 저장 하나를 감싸는 저장점의 문장들.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditSavepoint {
+    /// 저장점을 만든다.
+    pub open: &'static str,
     /// 저장점을 지운다. 지우는 문장이 없는 DB(SQL Server)는 `None`이다. 남은 저장점은 트랜잭션이 끝날 때 사라진다.
     pub release: Option<&'static str>,
     /// 저장점까지 되돌린다.
-    pub rollback_to: &'static str,
+    pub rollback: &'static str,
 }
 
 impl EditTransaction {
@@ -99,9 +107,15 @@ impl EditTransaction {
             SqlDialect::ClickHouse => None,
             SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => Some(Self {
                 begin: "BEGIN",
-                savepoint: "SAVEPOINT dadb_edit",
-                release: Some("RELEASE SAVEPOINT dadb_edit"),
-                rollback_to: "ROLLBACK TO SAVEPOINT dadb_edit",
+                savepoint: Some(EditSavepoint {
+                    open: "SAVEPOINT dadb_edit",
+                    release: Some("RELEASE SAVEPOINT dadb_edit"),
+                    rollback: "ROLLBACK TO SAVEPOINT dadb_edit",
+                }),
+            }),
+            SqlDialect::DuckDb => Some(Self {
+                begin: "BEGIN",
+                savepoint: None,
             }),
             SqlDialect::SqlServer => Some(Self {
                 begin: match mode {
@@ -111,9 +125,11 @@ impl EditTransaction {
                          SET IMPLICIT_TRANSACTIONS ON"
                     }
                 },
-                savepoint: "SET NOCOUNT OFF; SAVE TRAN dadb_edit",
-                release: None,
-                rollback_to: "ROLLBACK TRAN dadb_edit",
+                savepoint: Some(EditSavepoint {
+                    open: "SET NOCOUNT OFF; SAVE TRAN dadb_edit",
+                    release: None,
+                    rollback: "ROLLBACK TRAN dadb_edit",
+                }),
             }),
         }
     }
@@ -121,7 +137,8 @@ impl EditTransaction {
 
 /// 문장 하나를 감싸, 실패해도 트랜잭션을 이어 갈 수 있게 하는 저장점의 문장들(#169).
 ///
-/// `PostgreSQL`은 문장 하나가 실패하면 트랜잭션 전체가 멈춘다. 다른 DB는 실패한 문장만 되돌리므로 필요 없다.
+/// `PostgreSQL`은 문장 하나가 실패하면 트랜잭션 전체가 멈춘다. `DuckDB`도 그렇지만 저장점이 없다. 다른 DB는 실패한 문장만
+/// 되돌리므로 필요 없다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatementGuard {
     /// 문장 앞에 저장점을 만든다.
@@ -145,7 +162,8 @@ impl StatementGuard {
             SqlDialect::MySql
             | SqlDialect::Sqlite
             | SqlDialect::SqlServer
-            | SqlDialect::ClickHouse => None,
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb => None,
         }
     }
 }

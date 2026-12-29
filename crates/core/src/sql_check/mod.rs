@@ -31,6 +31,7 @@
 mod clickhouse;
 mod copy;
 mod ddl;
+mod duckdb;
 pub(crate) mod lexer;
 mod module_name;
 mod secrets;
@@ -42,8 +43,8 @@ mod undo;
 
 pub(crate) use ddl::create_table_items;
 pub use ddl::{
-    ColumnClauses, TableClauses, create_index_condition, create_index_terms, create_table_clauses,
-    create_table_columns, create_trigger_shape, created_body,
+    ColumnClauses, TableClauses, create_index_condition, create_index_terms, create_table_by_line,
+    create_table_clauses, create_table_columns, create_trigger_shape, created_body,
 };
 pub use module_name::{module_body, rename_module};
 pub use secrets::{MASKED_VALUE, mask_secrets};
@@ -77,6 +78,8 @@ pub enum SqlDialect {
     SqlServer,
     /// ClickHouse.
     ClickHouse,
+    /// DuckDB.
+    DuckDb,
 }
 
 impl SqlDialect {
@@ -89,6 +92,7 @@ impl SqlDialect {
             Self::Sqlite => "SQLite",
             Self::SqlServer => "SQL Server",
             Self::ClickHouse => "ClickHouse",
+            Self::DuckDb => "DuckDB",
         }
     }
 
@@ -97,6 +101,13 @@ impl SqlDialect {
     #[must_use]
     pub const fn has_transactions(self) -> bool {
         !matches!(self, Self::ClickHouse)
+    }
+
+    /// 열린 트랜잭션 안에 저장점을 찍을 수 있는지(#186). 없으면 문장 하나의 실패가 앞서 실행한 문장까지 못 쓰게 만든다. 그래서
+    /// 열린 트랜잭션 안에서는 셀을 저장하지 않는다.
+    #[must_use]
+    pub const fn has_savepoints(self) -> bool {
+        self.has_transactions() && !matches!(self, Self::DuckDb)
     }
 }
 
@@ -498,7 +509,8 @@ fn statement_ranges(sql: &str, tokens: &[Token], dialect: SqlDialect) -> Vec<Ran
     let mut start = 0;
     for batch in tokens.split(|token| token.kind == TokenKind::Separator) {
         let ranges = match dialect {
-            SqlDialect::Postgres => postgres_statement_ranges(sql, batch),
+            // `DuckDB`에는 `;`가 든 본문이 없다. 트리거의 본문도 문장 하나다.
+            SqlDialect::Postgres | SqlDialect::DuckDb => postgres_statement_ranges(sql, batch),
             SqlDialect::MySql => mysql_statement_ranges(sql, batch),
             SqlDialect::Sqlite => sqlite_statement_ranges(sql, batch),
             SqlDialect::SqlServer => tsql::batch_ranges(sql, batch),
@@ -819,7 +831,7 @@ const MYSQL_NOT_COLUMN_DROP: [&str; 8] = [
     "PERIOD",
 ];
 
-/// SQLite 방언에서 `ALTER TABLE … DROP` 뒤에 오면 열 삭제가 아닌 단어. 다른 방언의 단어(`IDENTITY` 등)는 이 방언에서 열
+/// `SQLite`와 `DuckDB` 방언에서 `ALTER TABLE … DROP` 뒤에 오면 열 삭제가 아닌 단어. 다른 방언의 단어(`IDENTITY` 등)는 이 방언에서 열
 /// 이름이 될 수 있어 따로 둔다. 셋 다 예약어라 따옴표 없는 열 이름이 될 수 없다.
 const SQLITE_NOT_COLUMN_DROP: [&str; 3] = ["CONSTRAINT", "DEFAULT", "NOT"];
 
@@ -959,7 +971,8 @@ impl<'a> Statement<'a> {
             // `ATTACH`·`DETACH`와 `PRAGMA journal_mode`는 트랜잭션 안에서 에러가 나고, `PRAGMA foreign_keys`는 아무 일도
             // 하지 않는다(최종 검토). 그래서 `PRAGMA`는 모두 트랜잭션 없이 실행한다.
             SqlDialect::Sqlite => !self.is_any(0, &["VACUUM", "ATTACH", "DETACH", "PRAGMA"]),
-            SqlDialect::MySql | SqlDialect::SqlServer => true,
+            // `DuckDB`는 `CHECKPOINT`, `VACUUM`, `ATTACH`, `PRAGMA`도 트랜잭션 안에서 된다.
+            SqlDialect::MySql | SqlDialect::SqlServer | SqlDialect::DuckDb => true,
             SqlDialect::ClickHouse => false,
         }
     }
@@ -1002,7 +1015,7 @@ impl<'a> Statement<'a> {
     /// 커밋 문장인지([`is_commit`]). MySQL 서버에서 문장 처음의 `END`는 저장 프로그램 본문 밖에서 쓸 수 없다.
     fn is_commit(&self) -> bool {
         let end = match self.dialect {
-            SqlDialect::Postgres | SqlDialect::Sqlite => self.is(0, "END"),
+            SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::DuckDb => self.is(0, "END"),
             SqlDialect::MySql | SqlDialect::SqlServer | SqlDialect::ClickHouse => false,
         };
         end || (self.is(0, "COMMIT") && !self.is(1, "PREPARED"))
@@ -1042,11 +1055,12 @@ impl<'a> Statement<'a> {
         let found = match self.dialect {
             SqlDialect::SqlServer => tsql::risks(self),
             SqlDialect::ClickHouse => clickhouse::risks(self),
-            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => self
-                .starts()
-                .into_iter()
-                .filter_map(|(start, end)| self.risk_at(start, end))
-                .collect(),
+            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::DuckDb => {
+                self.starts()
+                    .into_iter()
+                    .filter_map(|(start, end)| self.risk_at(start, end))
+                    .collect()
+            }
         };
         found
             .into_iter()
@@ -1079,7 +1093,10 @@ impl<'a> Statement<'a> {
                 return None;
             }
             let modifiers = match self.dialect {
-                SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse => 0,
+                SqlDialect::Postgres
+                | SqlDialect::SqlServer
+                | SqlDialect::ClickHouse
+                | SqlDialect::DuckDb => 0,
                 SqlDialect::MySql => (start + 1..end)
                     .take_while(|&index| self.is_any(index, &MYSQL_DML_MODIFIERS))
                     .count(),
@@ -1113,10 +1130,7 @@ impl<'a> Statement<'a> {
                 return None;
             }
             let skipped = (start + 1..end)
-                .take_while(|&index| {
-                    self.is_any(index, &DROP_KIND_WORDS)
-                        || (mysql && self.is_any(index, &MYSQL_DROP_KIND_WORDS))
-                })
+                .take_while(|&index| self.is_drop_kind(index))
                 .count();
             let target = (skipped > 0)
                 .then(|| self.name_at(start + 1 + skipped))
@@ -1166,6 +1180,16 @@ impl<'a> Statement<'a> {
         None
     }
 
+    /// `DROP` 뒤에서 이름 앞에 오는 단어인지.
+    fn is_drop_kind(&self, index: usize) -> bool {
+        let own: &[&str] = match self.dialect {
+            SqlDialect::MySql => &MYSQL_DROP_KIND_WORDS,
+            SqlDialect::DuckDb => &duckdb::DROP_KIND_WORDS,
+            _ => &[],
+        };
+        self.is_any(index, &DROP_KIND_WORDS) || self.is_any(index, own)
+    }
+
     /// 앞에 붙은 `WITH`, `EXPLAIN ANALYZE`, `PREPARE … AS`를 건너뛴 실제 문장의 시작. `EXPLAIN`이
     /// 실행하지 않으면(`ANALYZE` 없음) `None`이다.
     fn effective_start(&self, start: usize, end: usize) -> Option<usize> {
@@ -1186,7 +1210,9 @@ impl<'a> Statement<'a> {
                 None
             };
         }
-        if self.dialect == SqlDialect::Postgres && self.is(start, "PREPARE") {
+        if matches!(self.dialect, SqlDialect::Postgres | SqlDialect::DuckDb)
+            && self.is(start, "PREPARE")
+        {
             let as_at = self
                 .same_depth(start + 1, end)
                 .find(|&index| self.is(index, "AS"))?;
@@ -1207,7 +1233,12 @@ impl<'a> Statement<'a> {
             let kind = &self.tokens[index].kind;
             if *kind == TokenKind::LParen {
                 seen_group = true;
-            } else if seen_group && !after_comma && self.is_any(index, &MAIN_STATEMENT_WORDS) {
+            } else if seen_group
+                && !after_comma
+                && (self.is_any(index, &MAIN_STATEMENT_WORDS)
+                    || (self.dialect == SqlDialect::DuckDb
+                        && self.is_any(index, &duckdb::MAIN_STATEMENT_WORDS)))
+            {
                 return Some(index);
             }
             after_comma = *kind == TokenKind::Comma;
@@ -1223,7 +1254,8 @@ impl<'a> Statement<'a> {
     }
 
     /// `EXPLAIN` 옵션을 읽고 (실행하는지, 옵션 다음 위치)를 돌려준다. `ANALYZE false`·`off`·`0`은 실행하지
-    /// 않는다. SQLite `EXPLAIN`에는 실행하는 옵션이 없다(`EXPLAIN ANALYZE t`는 `ANALYZE t`의 설명이다).
+    /// 않는다. SQLite `EXPLAIN`에는 실행하는 옵션이 없다(`EXPLAIN ANALYZE t`는 `ANALYZE t`의 설명이다). `DuckDB`는 `ANALYZE false`도
+    /// 실행한다.
     fn explain_options(&self, from: usize, end: usize) -> (bool, usize) {
         if self.dialect == SqlDialect::Sqlite {
             return (false, from);
@@ -1247,8 +1279,9 @@ impl<'a> Statement<'a> {
                 let close = self.close[index];
                 analyze |= (index + 1..close).any(|at| {
                     self.is_any(at, &ANALYZE_WORDS)
-                        && !self.is_any(at + 1, &["FALSE", "OFF"])
-                        && self.tokens.get(at + 1).is_none_or(|t| self.text(t) != "0")
+                        && (self.dialect == SqlDialect::DuckDb
+                            || (!self.is_any(at + 1, &["FALSE", "OFF"])
+                                && self.tokens.get(at + 1).is_none_or(|t| self.text(t) != "0")))
                 });
                 index = close + 1;
             } else {
@@ -1307,7 +1340,7 @@ impl<'a> Statement<'a> {
             SqlDialect::MySql => {
                 self.is_any(index, &NOT_COLUMN_DROP) || self.is_any(index, &MYSQL_NOT_COLUMN_DROP)
             }
-            SqlDialect::Sqlite => self.is_any(index, &SQLITE_NOT_COLUMN_DROP),
+            SqlDialect::Sqlite | SqlDialect::DuckDb => self.is_any(index, &SQLITE_NOT_COLUMN_DROP),
         };
         // SQLite 문법은 이름 자리에 작은따옴표 문자열도 받는다.
         let is_name = |token: &Token| {
@@ -1388,6 +1421,11 @@ impl<'a> Statement<'a> {
             let (analyze, next) = self.explain_options(start + 1, end);
             return !analyze || self.is_read_at(next, end);
         }
+        if self.dialect == SqlDialect::DuckDb
+            && let Some(reads) = duckdb::reads_at(self, start, end)
+        {
+            return reads;
+        }
         if self.is(start, "SELECT") {
             return !self
                 .same_depth(start + 1, end)
@@ -1425,7 +1463,10 @@ impl<'a> Statement<'a> {
             return tsql::lifts(self);
         }
         // SQLite는 파일을 읽기 전용으로 열고 ClickHouse는 요청마다 읽기 전용을 걸어서 SQL로 풀 길이 없다.
-        if matches!(self.dialect, SqlDialect::Sqlite | SqlDialect::ClickHouse) || self.is(0, "SHOW")
+        if matches!(
+            self.dialect,
+            SqlDialect::Sqlite | SqlDialect::ClickHouse | SqlDialect::DuckDb
+        ) || self.is(0, "SHOW")
         {
             return false;
         }
@@ -1501,6 +1542,8 @@ mod sqlserver_tests;
 
 #[cfg(test)]
 mod clickhouse_tests;
+#[cfg(test)]
+mod duckdb_tests;
 
 #[cfg(test)]
 mod copy_tests;

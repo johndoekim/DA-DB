@@ -158,10 +158,11 @@ pub use sql_check::{
     ClientCopy, ColumnClauses, CountScope, MASKED_VALUE, Risk, RiskKind, ServerMatching, ServerSql,
     ServerView, ServerViewGap, SqlDialect, StatementInsertion, TableClauses, begins_implicitly,
     can_query_on_server, changes_session, client_copy, copy_layout, copy_source_query,
-    create_index_condition, create_index_terms, create_table_clauses, create_table_columns,
-    create_trigger_shape, created_body, find_risks, insert_after_statement, is_commit,
-    is_read_only_sql, is_undoable_read, lifts_read_only, mask_secrets, module_body, rename_module,
-    server_count_sql, server_view_sql, source_relation, split_statements, statements_to_run,
+    create_index_condition, create_index_terms, create_table_by_line, create_table_clauses,
+    create_table_columns, create_trigger_shape, created_body, find_risks, insert_after_statement,
+    is_commit, is_read_only_sql, is_undoable_read, lifts_read_only, mask_secrets, module_body,
+    rename_module, server_count_sql, server_view_sql, source_relation, split_statements,
+    statements_to_run,
 };
 pub use stats::{CellStats, NumberStats, StatsBuilder};
 pub use table_design::{
@@ -172,7 +173,8 @@ pub use table_design::{
     common_types, create_table_sql, drop_sql, rename_relation_sql, shown_columns, supports,
 };
 pub use transaction::{
-    CommitMode, EditTransaction, StatementGuard, StrictMode, TransactionStatus, TransactionWatch,
+    CommitMode, EditSavepoint, EditTransaction, StatementGuard, StrictMode, TransactionStatus,
+    TransactionWatch,
 };
 pub use tunnel::{
     AgentProblem, HostKey, KeyFileProblem, SshAuth, SshConfig, SshFailure, SshServer, Tunnel,

@@ -146,11 +146,14 @@ fn place_of(token: &Token, text: &str, dialect: SqlDialect) -> Option<PlaceName>
         (':', _) | ('@' | '$', SqlDialect::Sqlite) => {
             (!rest.is_empty()).then_some(PlaceName::Named)
         }
-        ('?', SqlDialect::MySql | SqlDialect::SqlServer | SqlDialect::Sqlite)
-            if rest.is_empty() =>
-        {
-            Some(PlaceName::Next)
+        // `DuckDB`는 `$이름`과 `$1`을 함께 쓴다.
+        ('$', SqlDialect::DuckDb) if !rest.is_empty() => {
+            Some(rest.parse().map_or(PlaceName::Named, PlaceName::Numbered))
         }
+        (
+            '?',
+            SqlDialect::MySql | SqlDialect::SqlServer | SqlDialect::Sqlite | SqlDialect::DuckDb,
+        ) if rest.is_empty() => Some(PlaceName::Next),
         ('$', SqlDialect::Postgres) | ('?', SqlDialect::Sqlite) => {
             rest.parse().ok().map(PlaceName::Numbered)
         }

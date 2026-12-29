@@ -71,8 +71,12 @@ const SQLSERVER_SECRET_WORDS: [&str; 7] = [
 /// 수 있다. `SECRET = '…'`, `sp_password`, `PWDENCRYPT`도 여기에 걸린다.
 const SQLSERVER_SECRET_PARTS: [&str; 4] = ["password", "passwd", "pwd", "secret"];
 
+/// `DuckDB`의 이름에 들면 비밀값으로 보는 낱말: `SECRET`, `KEY_ID`, `s3_secret_access_key`, `ENCRYPTION_KEY`,
+/// `motherduck_token`, `PASSWORD`.
+const DUCKDB_SECRET_PARTS: [&str; 6] = ["password", "passwd", "secret", "token", "key_id", "_key"];
+
 /// 비밀값이 들 수 있는 글에만 있는 조각. 하나도 없으면 낱말을 나누지 않고 그대로 돌려준다(큰 SQL의 빠른 길).
-const HINTS: [&str; 10] = [
+const HINTS: [&str; 11] = [
     "password",
     "passwd",
     "identified",
@@ -83,6 +87,7 @@ const HINTS: [&str; 10] = [
     "approle",
     "login",
     "passphrase",
+    "token",
 ];
 
 /// `sql`에서 비밀값일 수 있는 문자열 값을 `'***'`로 바꾼다. 바꿀 것이 없으면 그대로 빌려 준다.
@@ -101,7 +106,7 @@ pub fn mask_secrets(sql: &str, dialect: SqlDialect) -> Cow<'_, str> {
         tokens.split(|token| matches!(token.kind, TokenKind::Semicolon | TokenKind::Separator))
     {
         let secret = has_secret_word(sql, statement, dialect);
-        for token in statement {
+        for (index, token) in statement.iter().enumerate() {
             match &token.kind {
                 TokenKind::Str { body } => {
                     let value = &sql[body.clone()];
@@ -123,6 +128,14 @@ pub fn mask_secrets(sql: &str, dialect: SqlDialect) -> Cow<'_, str> {
                 }
                 // SQLite 키 문장의 큰따옴표 값(SQLCipher 원시 키 `"x'…'"`).
                 TokenKind::QuotedIdent if secret && dialect == SqlDialect::Sqlite => {
+                    replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
+                }
+                // 값에 따옴표를 붙이지 않아도 된다: `CREATE SECRET (TYPE s3, SECRET abc)`, `SET s3_secret_access_key = abc`.
+                TokenKind::Word | TokenKind::QuotedIdent
+                    if secret
+                        && dialect == SqlDialect::DuckDb
+                        && follows_duckdb_secret(sql, statement, index) =>
+                {
                     replaced.push((token.span.clone(), Cow::Borrowed(MASKED_VALUE)));
                 }
                 // T-SQL `PASSWORD = 0x… HASHED`
@@ -205,8 +218,47 @@ fn has_secret_word(sql: &str, statement: &[Token], dialect: SqlDialect) -> bool 
                 && words().any(|word| word.eq_ignore_ascii_case("KEY"));
             pragma_key || attach_key
         }
+        SqlDialect::DuckDb => {
+            let starts = |word| first.is_some_and(|token| token.is_word(sql, word));
+            // `CREATE OR REPLACE PERSISTENT SECRET s (…)`. 테이블의 이름이 `secret`인 것은 아니다.
+            let kind = words().skip(1).find(|word| {
+                !["OR", "REPLACE", "PERSISTENT", "TEMPORARY"]
+                    .iter()
+                    .any(|before| word.eq_ignore_ascii_case(before))
+            });
+            let creates =
+                starts("CREATE") && kind.is_some_and(|word| word.eq_ignore_ascii_case("SECRET"));
+            let sets = ["ATTACH", "SET", "PRAGMA", "COPY"].into_iter().any(starts)
+                && statement.iter().any(|token| is_duckdb_secret(sql, token));
+            // `ATTACH 'md:shop?motherduck_token=…'`
+            let attaches_with_token = starts("ATTACH")
+                && statement.iter().any(|token| {
+                    matches!(token.kind, TokenKind::Str { .. })
+                        && contains_ignore_ascii_case(&sql[token.span.clone()], "token=")
+                });
+            creates || sets || attaches_with_token
+        }
         SqlDialect::Postgres | SqlDialect::SqlServer => false,
     }
+}
+
+/// 비밀값을 받는 이름인지.
+fn is_duckdb_secret(sql: &str, token: &Token) -> bool {
+    token.kind == TokenKind::Word
+        && DUCKDB_SECRET_PARTS
+            .iter()
+            .any(|part| contains_ignore_ascii_case(&sql[token.span.clone()], part))
+}
+
+/// `statement[index]`가 비밀값을 받는 이름의 값인지: `(SECRET 값`, `, KEY_ID 값`, `이름 = 값`, `이름 TO 값`.
+fn follows_duckdb_secret(sql: &str, statement: &[Token], index: usize) -> bool {
+    let before = |distance: usize| index.checked_sub(distance).map(|at| &statement[at]);
+    let (Some(last), Some(second)) = (before(1), before(2)) else {
+        return false;
+    };
+    let assigns = &sql[last.span.clone()] == "=" || last.is_word(sql, "TO");
+    let in_list = matches!(second.kind, TokenKind::LParen | TokenKind::Comma);
+    (assigns && is_duckdb_secret(sql, second)) || (in_list && is_duckdb_secret(sql, last))
 }
 
 /// 비밀값을 받는 이름인지. 변수(`@…`)와 따옴표 이름(`[sp_addlogin]`)도 본다.
@@ -228,11 +280,11 @@ fn is_sqlserver_secret(sql: &str, token: &Token) -> bool {
             .any(|part| contains_ignore_ascii_case(&name, part))
 }
 
-/// 문자열 값이 비밀번호가 든 연결 문자열처럼 보이는지: `password=`·`pwd=`(사이 공백 허용)이 들었거나
+/// 문자열 값이 비밀번호가 든 연결 문자열처럼 보이는지: `password=`·`passwd=`·`pwd=`(사이 공백 허용)이 들었거나
 /// `scheme://user:secret@host` 꼴이다.
 fn looks_like_credentials(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    let assigned = ["password", "pwd"].iter().any(|key| {
+    let assigned = ["password", "passwd", "pwd"].iter().any(|key| {
         lower
             .match_indices(key)
             .any(|(at, _)| lower[at + key.len()..].trim_start().starts_with('='))

@@ -2007,7 +2007,7 @@ fn rereads_fake_items(sql: &str) -> bool {
 /// 방언은 새 행을 `RETURNING`으로 읽어 이런 `SELECT`가 견줄 때뿐이다.
 pub fn reads_current_item(sql: &str, dialect: SqlDialect) -> bool {
     match dialect {
-        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
+        SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse | SqlDialect::DuckDb => {
             rereads_fake_items(sql)
         }
         SqlDialect::MySql => rereads_fake_items(sql) && sql.ends_with(" FOR UPDATE"),
