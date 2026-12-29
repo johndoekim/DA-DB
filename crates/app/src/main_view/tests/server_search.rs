@@ -13,7 +13,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use super::{
     Fixture, add_marked_connection, calls, click, connect_item, connect_with, edit_sql,
     editor_focused, editor_text, executed, exists, menu_named, open_main_view, press, set_catalog,
-    settle, shown,
+    settle, shown, wait_tree,
 };
 use crate::fake_driver::{FakeCatalog, FakeState};
 use crate::main_view::MainView;
@@ -189,6 +189,8 @@ fn data_of_a_found_column_opens_in_a_tab(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn stopping_and_closing_cancel_the_query(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = opened_with(cx, catalog());
+    // 트리의 첫 조회가 아래 설정에 걸려 멈추지 않게 먼저 끝낸다.
+    wait_tree(cx, handle, &view);
     // 취소할 때까지 끝나지 않는 조회다.
     *state.catalog_delay.lock().unwrap() = Duration::MAX;
     press(cx, handle, KEY);

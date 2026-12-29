@@ -161,11 +161,15 @@ async fn formatted_sql_gives_the_same_rows(conn: &mut dyn Connection) {
         "from fmt_t select id,quantile(0.5)(amount)over(order by id)order by id",
     ];
     for (before, after) in format_samples::pairs(DIALECT, &extra) {
-        assert_eq!(
-            all_rows(conn, &after).await,
-            all_rows(conn, &before).await,
-            "{after}"
-        );
+        let [mut formatted, mut original] =
+            [all_rows(conn, &after).await, all_rows(conn, &before).await];
+        // 이 서버의 `ORDER BY`는 `UNION ALL`의 마지막 `SELECT`에만 걸린다. 조각 사이의 순서는 돌릴 때마다 다를 수 있다.
+        if after.contains("UNION ALL") {
+            for rows in [&mut formatted, &mut original] {
+                rows.sort_by_key(|row| format!("{row:?}"));
+            }
+        }
+        assert_eq!(formatted, original, "{after}");
     }
     command(conn, "DROP TABLE fmt_t").await;
     command(conn, "DROP TABLE fmt_u").await;

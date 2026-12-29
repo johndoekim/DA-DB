@@ -218,8 +218,7 @@ fn table_is_made(cx: &mut TestAppContext) {
             "COMMIT"
         ]
     );
-    let_settle(cx);
-    assert_eq!(calls(&screen.state, "relations:public"), 2);
+    settle(cx, |_| calls(&screen.state, "relations:public") == 2);
 }
 
 /// 열을 고치고, 지우고, 더한다. 잃는 것을 알리고 확인한 문장만 실행한다.

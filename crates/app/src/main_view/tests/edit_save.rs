@@ -258,7 +258,7 @@ fn saved_delete_keeps_order_and_clears_selection(cx: &mut TestAppContext) {
     });
     select_cell(cx, handle, &view, 1, ID);
     press(cx, handle, "delete");
-    assert!(row_deleted(cx, &view, 1));
+    settle(cx, |cx| row_deleted(cx, &view, 1));
     open_save(cx, handle);
 
     confirm_save(cx, handle, &view);
@@ -714,6 +714,8 @@ fn key_moved_onto_other_touched_row_is_refused(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = items(cx);
     select_cell(cx, handle, &view, 2, ID);
     press(cx, handle, "delete");
+    // 고칠 대상을 확인하는 사이에 다른 칸을 고치면 지우기를 잊는다.
+    settle(cx, |cx| row_deleted(cx, &view, 2));
     edit(cx, handle, &view, (0, ID), "3");
     assert_eq!(edit_count(cx, &view), 2);
     let before = executed(&state).len();

@@ -210,6 +210,7 @@ fn deleted_row_with_changed_cell_asks(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = items(cx);
     select_cell(cx, handle, &view, 2, ID);
     press(cx, handle, "delete");
+    settle(cx, |cx| row_deleted(cx, &view, 2));
     change_name(&state, 3, "남이 고침");
     save_into_conflict(cx, handle, &view);
     assert_eq!(

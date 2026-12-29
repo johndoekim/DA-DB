@@ -9655,7 +9655,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn closing_while_idle_closes_at_once(cx: &mut TestAppContext) {
-        let (handle, _view, state, _fx) = connected(cx);
+        let (handle, view, state, _fx) = connected(cx);
+        // 탭이 연결을 쓰기 시작한 것을 작업 공간에 쓰는 동안은 바로 닫지 않는다(#50).
+        settle(cx, |cx| {
+            cx.update(|cx| !view.read(cx).workspace.read(cx).has_unsaved())
+        });
 
         assert!(request_close(cx, handle));
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);

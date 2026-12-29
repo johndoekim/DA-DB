@@ -409,7 +409,7 @@ fn refresh_runs_only_while_shown(cx: &mut TestAppContext) {
     );
     assert_eq!(screen.reads(), 1);
     wait(cx, 6);
-    assert_eq!(screen.reads(), 2);
+    settle(cx, |_| screen.reads() == 2);
 
     click_tab(cx, handle, 0);
     wait(cx, 60);
@@ -426,7 +426,7 @@ fn refresh_runs_only_while_shown(cx: &mut TestAppContext) {
 
     screen.choose_interval(cx, 1, "2초마다");
     wait(cx, 3);
-    assert_eq!(screen.reads(), 5);
+    settle(cx, |_| screen.reads() == 5);
     screen.choose_interval(cx, 1, "자동 새로고침 끔");
     wait(cx, 60);
     assert_eq!(screen.reads(), 5);
