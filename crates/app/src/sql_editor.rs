@@ -52,32 +52,15 @@ gpui_kit::actions!(
 );
 
 /// 자동완성 단축키가 듣는 키 문맥. GPUI Kit 에디터 입력란의 문맥이고, 앱에서 에디터 모드 입력란은 SQL 에디터뿐이다.
-const KEY_CONTEXT: &str = "Input && mode == editor";
+pub const KEY_CONTEXT: &str = "Input && mode == editor";
 
-// DBeaver와 같은 키다. macOS도 Ctrl+Space다(Cmd+Space는 Spotlight).
-const TRIGGER_KEY: &str = "ctrl-space";
-
-// DBeaver와 같은 키다.
-#[cfg(target_os = "macos")]
-const COMMENT_KEY: &str = "cmd-/";
-#[cfg(not(target_os = "macos"))]
-const COMMENT_KEY: &str = "ctrl-/";
-
-// DBeaver와 같은 키다. macOS의 Cmd+Shift+F는 GPUI Kit의 바꾸기라 모든 OS에서 Ctrl이다.
-pub const FORMAT_KEY: &str = "ctrl-shift-f";
-
-// DBeaver와 같은 키다.
-pub const DEFINITION_KEY: &str = "f4";
-
+/// 에디터의 고정한 키를 묶는다. 명령의 키(자동완성, 줄 주석 등)는 바꿀 수 있어 [`crate::shortcuts`]가 묶는다.
 pub fn bind_keys(cx: &mut App) {
+    crate::shortcuts::install(cx);
     cx.bind_keys([
-        KeyBinding::new(TRIGGER_KEY, TriggerCompletion, Some(KEY_CONTEXT)),
         // GPUI Kit의 `tab`(들여쓰기)보다 나중에 묶어 먼저 받는다. 메뉴가 닫혀 있으면 넘겨 들여쓰기가 된다.
         KeyBinding::new("tab", AcceptCompletion, Some(KEY_CONTEXT)),
         KeyBinding::new("shift-tab", PreviousStop, Some(KEY_CONTEXT)),
-        KeyBinding::new(COMMENT_KEY, ToggleLineComment, Some(KEY_CONTEXT)),
-        KeyBinding::new(FORMAT_KEY, FormatSql, Some(KEY_CONTEXT)),
-        KeyBinding::new(DEFINITION_KEY, GoToDefinition, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -858,11 +841,11 @@ mod tests {
         editor.focus(cx);
         editor.set("SELECT 1;\nSELECT 2;", 13..13, cx);
 
-        editor.keys(super::COMMENT_KEY, cx);
+        editor.keys("ctrl-/", cx);
         assert_eq!(editor.text(cx), "SELECT 1;\n-- SELECT 2;");
         assert_eq!(editor.selections(cx), [(16..16, false)]);
 
-        editor.keys(super::COMMENT_KEY, cx);
+        editor.keys("ctrl-/", cx);
         assert_eq!(editor.text(cx), "SELECT 1;\nSELECT 2;");
         assert_eq!(editor.selections(cx), [(13..13, false)]);
     }
@@ -877,7 +860,7 @@ mod tests {
         // 아래에서 위로 끌어 고른 것처럼 커서가 앞에 있다.
         editor.select(vec![(0..12, true)], cx);
 
-        editor.keys(super::COMMENT_KEY, cx);
+        editor.keys("ctrl-/", cx);
         assert_eq!(editor.text(cx), "-- SELECT a,\n--   b\nFROM t;");
         assert_eq!(editor.selections(cx), [(0..18, true)]);
 
@@ -893,7 +876,7 @@ mod tests {
         editor.set("a\nb\nc", 0..0, cx);
         editor.select(vec![(5..5, false), (0..1, false)], cx);
 
-        editor.keys(super::COMMENT_KEY, cx);
+        editor.keys("ctrl-/", cx);
 
         assert_eq!(editor.text(cx), "-- a\nb\n-- c");
         assert_eq!(editor.selections(cx), [(11..11, false), (0..4, false)]);
@@ -906,7 +889,7 @@ mod tests {
         editor.commit("SELECT ", cx);
         editor.compose("한", cx);
 
-        editor.keys(super::COMMENT_KEY, cx);
+        editor.keys("ctrl-/", cx);
 
         assert_eq!(editor.text(cx), "-- SELECT 한");
         assert_eq!(editor.marked_range(cx), None);
@@ -924,7 +907,7 @@ mod tests {
         assert!(editor.menu_open(cx));
         let edits = editor.count_edits(cx);
 
-        editor.keys(super::COMMENT_KEY, cx);
+        editor.keys("ctrl-/", cx);
 
         assert_eq!(editor.text(cx), "-- sel");
         assert!(edits.get() > 0);
@@ -940,7 +923,7 @@ mod tests {
         cx.update(|cx| editor.view.update(cx, SqlEditor::lock));
         cx.run_until_parked();
 
-        editor.keys(super::COMMENT_KEY, cx);
+        editor.keys("ctrl-/", cx);
 
         assert_eq!(editor.text(cx), "SELECT 1");
         assert_eq!(editor.selections(cx), [(3..3, false)]);
@@ -980,7 +963,7 @@ mod tests {
         editor.set("select 1;\nselect a from users where id=", 39..39, cx);
         editor.type_text("1", cx);
 
-        editor.keys(super::FORMAT_KEY, cx);
+        editor.keys("ctrl-shift-f", cx);
         assert_eq!(
             editor.text(cx),
             "select 1;\nselect a\nfrom users\nwhere id = 1"
@@ -1000,7 +983,7 @@ mod tests {
         editor.focus(cx);
         editor.set("select a from t; select b from u;", 0..33, cx);
 
-        editor.keys(super::FORMAT_KEY, cx);
+        editor.keys("ctrl-shift-f", cx);
 
         let text = "select a\nfrom t;\nselect b\nfrom u;";
         assert_eq!(editor.text(cx), text);
@@ -1014,7 +997,7 @@ mod tests {
         editor.commit("select a  as ", cx);
         editor.compose("한", cx);
 
-        editor.keys(super::FORMAT_KEY, cx);
+        editor.keys("ctrl-shift-f", cx);
 
         assert_eq!(editor.text(cx), "select a as 한");
         assert_eq!(editor.marked_range(cx), None);
@@ -1030,12 +1013,12 @@ mod tests {
         editor.set("select a\nfrom t", 0..0, cx);
         let edits = editor.count_edits(cx);
 
-        editor.keys(super::FORMAT_KEY, cx);
+        editor.keys("ctrl-shift-f", cx);
         assert_eq!(edits.get(), 0);
         assert_eq!(editor.note(cx), None);
 
         editor.set("select a from t", 0..0, cx);
-        editor.keys(super::FORMAT_KEY, cx);
+        editor.keys("ctrl-shift-f", cx);
         assert!(edits.get() > 0);
     }
 
@@ -1052,8 +1035,8 @@ mod tests {
             ("", "정리할 문장이 없습니다"),
         ] {
             editor.set(sql, 0..0, cx);
-            editor.keys(super::FORMAT_KEY, cx);
-            editor.keys(super::FORMAT_KEY, cx);
+            editor.keys("ctrl-shift-f", cx);
+            editor.keys("ctrl-shift-f", cx);
             assert_eq!(editor.text(cx), sql);
             let note = editor.note(cx).unwrap_or_default();
             assert!(note.contains(said), "{sql}: {note}");
@@ -1068,7 +1051,7 @@ mod tests {
         cx.update(|cx| editor.view.update(cx, SqlEditor::lock));
         cx.run_until_parked();
 
-        editor.keys(super::FORMAT_KEY, cx);
+        editor.keys("ctrl-shift-f", cx);
 
         assert_eq!(editor.text(cx), "select a from t");
         assert_eq!(editor.note(cx), None);
@@ -1394,7 +1377,7 @@ mod tests {
                 let times = [(); 2].map(|()| {
                     let start = std::time::Instant::now();
                     cx.update_window(editor.handle, |_, window, cx| {
-                        window.press(super::COMMENT_KEY, cx);
+                        window.press("ctrl-/", cx);
                         window.render_frame(cx);
                     })
                     .unwrap();

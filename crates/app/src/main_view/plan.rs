@@ -12,12 +12,6 @@ use crate::note::note;
 use crate::session::Session;
 use crate::sql_editor::{MeasurePlan, ShowPlan, SqlEditor};
 
-/// 실행 계획 단축키. DBeaver와 같은 키다.
-#[cfg(target_os = "macos")]
-pub(super) const PLAN_KEY: &str = "cmd-shift-e";
-#[cfg(not(target_os = "macos"))]
-pub(super) const PLAN_KEY: &str = "ctrl-shift-e";
-
 /// 계획을 묻지 못했다는 알림을 하나만 띄우는 이름표.
 struct PlanNote;
 

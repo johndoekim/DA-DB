@@ -33,9 +33,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths,
-    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, WindowAppearance, WindowVisibility, div, px, relative,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
+    Window, WindowAppearance, WindowVisibility, div, px, relative,
 };
 
 use crate::cancel_probe::CancelProbe;
@@ -52,8 +52,8 @@ use crate::connection_dialog::{
     open_delete_confirm, open_secret_prompt,
 };
 use crate::connection_panel::{
-    ConnectionPanel, ConnectionStatus, MENU_IMPORT, PANEL_DEFAULT_WIDTH, PANEL_KEY,
-    PANEL_MAX_WIDTH, PanelEvent, connect_error_text, panel_min_width, production_band_text,
+    ConnectionPanel, ConnectionStatus, MENU_IMPORT, PANEL_DEFAULT_WIDTH, PANEL_MAX_WIDTH,
+    PanelEvent, connect_error_text, panel_min_width, production_band_text,
 };
 use crate::connection_store::{ConnectionStore, DbeaverDir, Duplicated, Imported, StoreState};
 use crate::diagnostics::{self, ErrorKind, Event, RunLog, Via};
@@ -82,7 +82,7 @@ use crate::query_state::{
     EDIT_SAVING_TEXT, QueryState, SESSION_ENDED_TEXT, cancel_report_text, commit_mode_text,
     finish_text, line_col,
 };
-use crate::result_panel::{EditAccess, FetchMode, RUN_KEY_TEXT, ResultPanel, SavePlan, Tone};
+use crate::result_panel::{EditAccess, FetchMode, ResultPanel, SavePlan, Tone};
 use crate::run_guard::{
     LosingWork, RiskLine, RunCheck, cancel_loses_transaction, check_run, losing_work,
     statements_to_check,
@@ -97,6 +97,7 @@ use crate::settings::{
     AppSettings, Saved, SettingsFile, SettingsStore, load_settings, save_settings,
 };
 use crate::settings_dialog::{OnSave, SettingsForm, open_settings_dialog};
+use crate::shortcuts::{self, Command, with_key};
 use crate::sql_editor::{MeasurePlan, ShowPlan, SqlEditor};
 use crate::sql_file::FileStamp;
 use crate::sql_tab::{ExternalChange, FileNote, TabKey};
@@ -132,7 +133,6 @@ mod transfer;
 mod update_note;
 
 use header::{HeaderContent, WorkHeader};
-use plan::PLAN_KEY;
 use tool_tabs::{ToolTabView, ToolTabs};
 
 /// 창을 옮기거나 크기를 바꾸는 것이 이만큼 멈추면 화면 배치 파일에 남긴다(#147).
@@ -180,83 +180,20 @@ gpui_kit::actions!(
     ]
 );
 
-/// 파일 단축키가 듣는 문맥. 창의 화면 전체(에디터, 결과 표, 연결 패널)다. 대화상자는 창 위 층이라 이 문맥
+/// 창 전체의 단축키가 듣는 문맥. 창의 화면 전체(에디터, 결과 표, 연결 패널)다. 대화상자는 창 위 층이라 이 문맥
 /// 밖이고, 그 안에서는 듣지 않는다.
-const KEY_CONTEXT: &str = "MainView";
-
-#[cfg(target_os = "macos")]
-const FILE_KEYS: [&str; 6] = ["cmd-n", "cmd-o", "cmd-s", "cmd-shift-s", "cmd-t", "cmd-w"];
-#[cfg(not(target_os = "macos"))]
-const FILE_KEYS: [&str; 6] = [
-    "ctrl-n",
-    "ctrl-o",
-    "ctrl-s",
-    "ctrl-shift-s",
-    "ctrl-t",
-    "ctrl-w",
-];
-
-/// 커밋·롤백 단축키(#63).
-#[cfg(target_os = "macos")]
-const TRANSACTION_KEYS: [&str; 2] = ["cmd-shift-c", "cmd-shift-r"];
-#[cfg(not(target_os = "macos"))]
-const TRANSACTION_KEYS: [&str; 2] = ["ctrl-shift-c", "ctrl-shift-r"];
-
-/// 실행 기록 창 단축키와 그 화면 문구(#64).
-#[cfg(target_os = "macos")]
-const HISTORY_KEY: (&str, &str) = ("cmd-shift-h", "Cmd+Shift+H");
-#[cfg(not(target_os = "macos"))]
-const HISTORY_KEY: (&str, &str) = ("ctrl-shift-h", "Ctrl+Shift+H");
-
-/// 서버에서 찾기 창 단축키(#168).
-#[cfg(target_os = "macos")]
-const FIND_KEY: &str = "cmd-p";
-#[cfg(not(target_os = "macos"))]
-const FIND_KEY: &str = "ctrl-p";
-
-/// 설정 창 단축키와 그 화면 문구(#84). 다른 편집기와 같은 키다.
-#[cfg(target_os = "macos")]
-const SETTINGS_KEY: (&str, &str) = ("cmd-,", "Cmd+,");
-#[cfg(not(target_os = "macos"))]
-const SETTINGS_KEY: (&str, &str) = ("ctrl-,", "Ctrl+,");
+pub const KEY_CONTEXT: &str = "MainView";
 
 /// 접은 연결 패널 자리에 남는 띠의 너비.
 const RAIL_WIDTH: Pixels = px(32.);
 /// 펴기 단추의 접근성 이름. 아이콘만 있는 단추라 따로 준다.
 const EXPAND_LABEL: Text = Text::new("연결 패널 펴기", "Expand connection panel");
 
-/// 파일·탭 단축키를 묶는다: 새 탭(두 키), 열기, 저장, 다른 이름으로, 탭 닫기, 탭 사이 이동과 옮기기, 커밋·롤백,
-/// 값 패널(F7, 레코드 보기 Shift+F7), 서버에서 찾기 창, 설정 창.
-/// 탭 이동은 macOS에서도 Ctrl이다(다른 편집기와 같다).
+/// 확인 창과 고르는 목록의 고정한 키, 사용자가 바꿀 수 있는 단축키를 묶는다.
 pub fn bind_keys(cx: &mut App) {
     crate::confirm_dialog::bind_keys(cx);
     crate::pick_list::bind_keys(cx);
-    let [new, open, save, save_as, new_tab, close_tab] = FILE_KEYS;
-    let [commit, rollback] = TRANSACTION_KEYS;
-    cx.bind_keys([
-        KeyBinding::new(new, NewSql, Some(KEY_CONTEXT)),
-        KeyBinding::new(new_tab, NewSql, Some(KEY_CONTEXT)),
-        KeyBinding::new(open, OpenSql, Some(KEY_CONTEXT)),
-        KeyBinding::new(save, SaveSql, Some(KEY_CONTEXT)),
-        KeyBinding::new(save_as, SaveSqlAs, Some(KEY_CONTEXT)),
-        KeyBinding::new(close_tab, CloseTab, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-tab", NextTab, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-pagedown", NextTab, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-pageup", PrevTab, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, Some(KEY_CONTEXT)),
-        KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, Some(KEY_CONTEXT)),
-        KeyBinding::new(commit, CommitTransaction, Some(KEY_CONTEXT)),
-        KeyBinding::new(rollback, RollbackTransaction, Some(KEY_CONTEXT)),
-        KeyBinding::new(HISTORY_KEY.0, OpenHistory, Some(KEY_CONTEXT)),
-        KeyBinding::new(FIND_KEY, FindOnServer, Some(KEY_CONTEXT)),
-        KeyBinding::new(SETTINGS_KEY.0, OpenSettings, Some(KEY_CONTEXT)),
-        KeyBinding::new("alt-x", RunScript, Some(KEY_CONTEXT)),
-        KeyBinding::new(PLAN_KEY, ShowPlan, Some(KEY_CONTEXT)),
-        KeyBinding::new("f7", ToggleValuePanel, Some(KEY_CONTEXT)),
-        KeyBinding::new("shift-f7", ToggleRecordView, Some(KEY_CONTEXT)),
-        KeyBinding::new(PANEL_KEY.0, TogglePanel, Some(KEY_CONTEXT)),
-    ]);
+    shortcuts::install(cx);
 }
 
 /// 다른 탭이 열어 둔 결과를 새 실행이 닫았을 때 그 탭 알림 줄의 문구.
@@ -933,11 +870,7 @@ impl MainView {
                     .icon(IconName::PanelLeftOpen)
                     .accessibility_label(EXPAND_LABEL.get())
                     .ghost()
-                    .tooltip(tr_format!(
-                        "연결 패널 펴기 ({})",
-                        "Expand connection panel ({})",
-                        PANEL_KEY.1
-                    ))
+                    .tooltip(with_key(EXPAND_LABEL.get(), Command::ConnectionPanel, cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_panel_fold(PanelFold::Open, cx);
                     })),
@@ -4631,7 +4564,7 @@ impl MainView {
             .child(
                 Button::new("history-open")
                     .label(tr!("기록", "History"))
-                    .tooltip(tr_format!("실행 기록({})", "History ({})", HISTORY_KEY.1))
+                    .tooltip(with_key(tr!("실행 기록", "History"), Command::History, cx))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_history(&OpenHistory, window, cx);
                     })),
@@ -4639,7 +4572,7 @@ impl MainView {
             .child(
                 Button::new("settings-open")
                     .label(tr!("설정", "Settings"))
-                    .tooltip(tr_format!("설정({})", "Settings ({})", SETTINGS_KEY.1))
+                    .tooltip(with_key(tr!("설정", "Settings"), Command::Settings, cx))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.open_settings(&OpenSettings, window, cx);
                     })),
@@ -4737,9 +4670,13 @@ impl MainView {
         let run = Button::new("run")
             .icon(IconName::Play)
             .label(tr!("실행", "Run"))
-            .tooltip(tr_format!(
-                "커서가 있는 문장이나 선택한 부분을 실행합니다({RUN_KEY_TEXT})",
-                "Runs the statement at the cursor or the selection ({RUN_KEY_TEXT})"
+            .tooltip(with_key(
+                tr!(
+                    "커서가 있는 문장이나 선택한 부분을 실행합니다",
+                    "Runs the statement at the cursor or the selection"
+                ),
+                Command::Run,
+                cx,
             ))
             .on_click(cx.listener(|view, _, _, cx| view.run_shown(cx)));
         let view = cx.entity().downgrade();
@@ -4956,7 +4893,6 @@ impl MainView {
                 ),
             ),
         };
-        let [commit_key, rollback_key] = TRANSACTION_KEY_TEXT;
         let mode = Button::new("commit-mode")
             .label(mode_label)
             .tooltip(mode_tip)
@@ -4970,9 +4906,10 @@ impl MainView {
             mode,
             Button::new("tx-commit")
                 .label(tr!("커밋", "Commit"))
-                .tooltip(tr_format!(
-                    "트랜잭션을 커밋합니다({commit_key})",
-                    "Commits the transaction ({commit_key})"
+                .tooltip(with_key(
+                    tr!("트랜잭션을 커밋합니다", "Commits the transaction"),
+                    Command::Commit,
+                    cx,
                 ))
                 .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -4980,9 +4917,10 @@ impl MainView {
                 })),
             Button::new("tx-rollback")
                 .label(tr!("롤백", "Roll back"))
-                .tooltip(tr_format!(
-                    "트랜잭션을 롤백합니다({rollback_key})",
-                    "Rolls back the transaction ({rollback_key})"
+                .tooltip(with_key(
+                    tr!("트랜잭션을 롤백합니다", "Rolls back the transaction"),
+                    Command::Rollback,
+                    cx,
                 ))
                 .disabled(off)
                 .on_click(cx.listener(|view, _, _, cx| {
@@ -4991,12 +4929,6 @@ impl MainView {
         ]
     }
 }
-
-/// 커밋·롤백 단축키의 화면 문구.
-#[cfg(target_os = "macos")]
-const TRANSACTION_KEY_TEXT: [&str; 2] = ["Cmd+Shift+C", "Cmd+Shift+R"];
-#[cfg(not(target_os = "macos"))]
-const TRANSACTION_KEY_TEXT: [&str; 2] = ["Ctrl+Shift+C", "Ctrl+Shift+R"];
 
 /// 기록 창 아래 줄. 지우기 확인을 기다리면 확인 줄을, 아니면 켜고 끄기·지우기·닫기·에디터에 넣기를 둔다.
 fn history_footer(view: &Entity<HistoryView>, cx: &App) -> DialogFooter {
@@ -5278,6 +5210,7 @@ mod tests {
     mod sessions;
     mod settings;
     mod several_results;
+    mod shortcuts;
     mod skim;
     mod ssh;
     mod ssh_form;

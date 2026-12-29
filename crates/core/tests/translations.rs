@@ -365,15 +365,16 @@ fn every_shown_text_has_both_languages() {
     for dir in ["app", "config", "core", "ssh"] {
         sources(&crates.join(dir).join("src"), &mut files);
     }
-    for dir in [
-        "mysql",
-        "net",
-        "postgres",
-        "registry",
-        "sqlite",
-        "sqlserver",
-    ] {
-        sources(&crates.join("drivers").join(dir).join("src"), &mut files);
+    // 드라이버를 더해도 빠지지 않게 폴더에서 읽는다.
+    let drivers = fs::read_dir(crates.join("drivers")).expect("드라이버 폴더를 읽는다");
+    for driver in drivers {
+        let src = driver
+            .expect("드라이버 폴더의 항목을 읽는다")
+            .path()
+            .join("src");
+        if src.is_dir() {
+            sources(&src, &mut files);
+        }
     }
     assert!(files.len() > 100, "소스를 찾지 못했다: {}개", files.len());
 

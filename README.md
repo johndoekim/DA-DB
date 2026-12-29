@@ -85,6 +85,8 @@ DBeaver를 쓰고 있다면 패널의 `⋯` → `DBeaver에서 가져오기…`�
 
 자주 쓰는 키: 새 탭 `Ctrl+T`, 열기 `Ctrl+O`, 저장 `Ctrl+S`, 자동완성 `Ctrl+Space`, 줄 주석 `Ctrl+/`, SQL 정리 `Ctrl+Shift+F`, 커서가 있는 테이블의 정의 열기 `F4`나 `Ctrl`+클릭, 실행 계획 `Ctrl+Shift+E`, 서버에서 이름이나 값 찾기 `Ctrl+P`, 결과 필터 `Ctrl+F`, 셀 편집 `F2`, 행 추가 `Alt+Insert`, 행 복제 `Ctrl+Alt+Insert`, 결과에서 연결된 행 열기 `F4`, 열 숨기기 `Alt+Shift+H`, 값 보기 `F7`, 실행 기록 `Ctrl+Shift+H`, 설정 `Ctrl+,`
 
+키는 설정의 `단축키`에서 바꿀 수 있습니다. 전체 목록도 거기에 있습니다.
+
 ## 앱이 저장하는 것
 
 모두 이 PC에만 둡니다.

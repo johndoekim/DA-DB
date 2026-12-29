@@ -1,5 +1,5 @@
 //! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 묶음은 `일반`(#152),
-//! `자동완성`, `SQL 템플릿`(#178), `정보`(#116)다. 묶음을 더하려면
+//! `자동완성`, `SQL 템플릿`(#178), `단축키`(#188), `정보`(#116)다. 묶음을 더하려면
 //! [`SettingsSection`]에 하나를 더하고 [`SettingsForm::render_section`]에 그 내용을 더한다.
 //!
 //! 창은 열 때의 설정을 처음 값으로 고친 것(`draft`)을 들고, [저장]을 누를 때만 전역 설정과 파일에 쓴다. [취소]와
@@ -34,12 +34,14 @@ use crate::language::width_by_language;
 use crate::settings::{AppSettings, SettingsFile};
 use crate::update::{NewVersion, Source};
 
+mod shortcuts;
 mod snippets;
 
+use shortcuts::ShortcutForm;
 use snippets::SnippetForm;
 
 /// 창의 너비와 왼쪽 묶음 목록의 너비.
-const DIALOG_WIDTH: Pixels = px(680.);
+const DIALOG_WIDTH: Pixels = px(760.);
 const SECTION_WIDTH: Pixels = px(140.);
 /// `정보`에서 이름(버전, 빌드, OS)의 너비.
 fn about_label_width() -> Pixels {
@@ -56,18 +58,26 @@ pub enum SettingsSection {
     General,
     Completion,
     Snippets,
+    Shortcuts,
     About,
 }
 
 impl SettingsSection {
     /// 목록 순서.
-    pub const ALL: [Self; 4] = [Self::General, Self::Completion, Self::Snippets, Self::About];
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Completion,
+        Self::Snippets,
+        Self::Shortcuts,
+        Self::About,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => tr!("일반", "General"),
             Self::Completion => tr!("자동완성", "Autocomplete"),
             Self::Snippets => tr!("SQL 템플릿", "SQL snippets"),
+            Self::Shortcuts => tr!("단축키", "Shortcuts"),
             Self::About => tr!("정보", "About"),
         }
     }
@@ -77,6 +87,7 @@ impl SettingsSection {
             Self::General => "settings-section-general",
             Self::Completion => "settings-section-completion",
             Self::Snippets => "settings-section-snippets",
+            Self::Shortcuts => "settings-section-shortcuts",
             Self::About => "settings-section-about",
         }
     }
@@ -97,8 +108,8 @@ const TOGGLES_BEFORE_CASE: [Toggle; 2] = [
         id: "settings-auto-popup",
         label: Text::new("입력할 때 자동으로 표시", "Show suggestions as you type"),
         help: Text::new(
-            "끄면 Ctrl+Space로만 띄웁니다. 띄운 메뉴는 이어 치는 글자로 좁힙니다",
-            "When off, suggestions open only with Ctrl+Space. Keep typing to narrow the list",
+            "끄면 자동완성 단축키로만 띄웁니다. 띄운 메뉴는 이어 치는 글자로 좁힙니다",
+            "When off, suggestions open only with the autocomplete shortcut. Keep typing to narrow the list",
         ),
         get: |settings| settings.completion.auto_popup,
         set: |settings, on| settings.completion.auto_popup = on,
@@ -106,8 +117,8 @@ const TOGGLES_BEFORE_CASE: [Toggle; 2] = [
     Toggle {
         id: "settings-single-insert",
         label: Text::new(
-            "후보가 하나면 Ctrl+Space로 바로 넣기",
-            "Insert a single match with Ctrl+Space",
+            "후보가 하나면 단축키로 바로 넣기",
+            "Insert a single match with the shortcut",
         ),
         help: Text::new(
             "끄면 후보가 하나여도 메뉴를 띄웁니다",
@@ -321,6 +332,7 @@ pub struct SettingsForm {
     keyword_case: Entity<LabelSelect>,
     language: Entity<LabelSelect>,
     snippets: Entity<SnippetForm>,
+    shortcuts: Entity<ShortcutForm>,
     /// 템플릿을 저장할 수 없는 이유. 다른 묶음을 보고 있어도 창 아래에 보인다.
     snippet_problem: Option<String>,
     /// 배포 위치. 없는 빌드에서는 새 버전 확인과 바깥 링크를 보이지 않는다.
@@ -400,6 +412,11 @@ impl SettingsForm {
             cx.notify();
         });
         let snippet_problem = snippets.read(cx).problem();
+        let shortcuts = cx.new(|cx| ShortcutForm::new(settings.shortcuts.clone(), window, cx));
+        let on_shortcuts = cx.observe(&shortcuts, |form, shortcuts, cx| {
+            form.draft.shortcuts.clone_from(shortcuts.read(cx).chosen());
+            cx.notify();
+        });
         let on_load = cx.observe_global_in::<AppSettings>(window, |form, window, cx| {
             let current = AppSettings::get(cx);
             if form.file == SettingsFile::Unread && current.file != SettingsFile::Unread {
@@ -415,11 +432,19 @@ impl SettingsForm {
             keyword_case,
             language,
             snippets,
+            shortcuts,
             snippet_problem,
             source: Source::configured(),
             saving: false,
             error: None,
-            _subscriptions: vec![on_case, on_language, on_snippets, on_load, on_version],
+            _subscriptions: vec![
+                on_case,
+                on_language,
+                on_snippets,
+                on_shortcuts,
+                on_load,
+                on_version,
+            ],
         }
     }
 
@@ -444,6 +469,8 @@ impl SettingsForm {
         self.snippets.update(cx, |form, cx| {
             form.set(settings.snippets.clone(), window, cx);
         });
+        self.shortcuts
+            .update(cx, |form, cx| form.set(settings.shortcuts.clone(), cx));
         self.draft = settings;
         cx.notify();
     }
@@ -652,6 +679,7 @@ impl SettingsForm {
                 .child(Label::new(LANGUAGE_HELP.get()).text_xs().text_color(muted)),
             SettingsSection::About => self.render_about(cx),
             SettingsSection::Snippets => v_flex().child(self.snippets.clone()),
+            SettingsSection::Shortcuts => v_flex().child(self.shortcuts.clone()),
             SettingsSection::Completion => v_flex()
                 .gap_3()
                 .children(self.render_toggles(&TOGGLES_BEFORE_CASE, cx))

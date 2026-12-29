@@ -60,6 +60,7 @@ use crate::query_state::{
 use crate::session::{
     RunId, SaveError, SaveFailure, SaveJob, SaveOutcome, Saved, SessionHandle, Undo,
 };
+use crate::shortcuts::{Command, with_key};
 use crate::single_line::single_line_input;
 use crate::value_panel::{CellEditing, ValuePanel};
 
@@ -1548,9 +1549,13 @@ impl ResultPanel {
                 Button::new("edit-save")
                     .primary()
                     .label(tr!("저장", "Save"))
-                    .tooltip(tr!(
-                        "변경을 DB에 저장합니다(Ctrl+S). 실행할 SQL을 먼저 보여 줍니다",
-                        "Saves the changes to the database (Ctrl+S). The SQL to run is shown first"
+                    .tooltip(with_key(
+                        tr!(
+                            "실행할 SQL을 먼저 보여 주고 변경을 DB에 저장합니다",
+                            "Shows the SQL to run, then saves the changes to the database"
+                        ),
+                        Command::SaveEdits,
+                        cx,
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.request_save(window, cx))),
             )

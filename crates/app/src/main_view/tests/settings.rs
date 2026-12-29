@@ -12,7 +12,7 @@ use super::{
     Fixture, click, disabled, edit_sql, editor_text, exists, has, let_settle, menu, open_with,
     press, settle, shown, type_keys,
 };
-use crate::main_view::{MainView, Probes, SETTINGS_KEY};
+use crate::main_view::{MainView, Probes};
 use crate::settings::{AppSettings, SettingsFile};
 use crate::settings_dialog::SettingsForm;
 
@@ -183,10 +183,10 @@ fn settings_dialog_opens_by_button_and_key(cx: &mut TestAppContext) {
     assert!(!exists(cx, handle, "settings-save"));
 
     edit_sql(cx, handle, &view, "", 0);
-    press(cx, handle, SETTINGS_KEY.0);
+    press(cx, handle, "ctrl-,");
     assert!(exists(cx, handle, "settings-save"), "단축키로 뜬다");
     let opened = form(cx, &view).entity_id();
-    press(cx, handle, SETTINGS_KEY.0);
+    press(cx, handle, "ctrl-,");
     assert_eq!(
         form(cx, &view).entity_id(),
         opened,

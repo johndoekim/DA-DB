@@ -82,6 +82,7 @@ mod session;
 mod sessions_view;
 mod settings;
 mod settings_dialog;
+mod shortcuts;
 mod single_line;
 mod skim;
 mod snippet_fill;
