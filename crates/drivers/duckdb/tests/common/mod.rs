@@ -3,7 +3,7 @@
 //! 엔진 라이브러리가 있어야 한다. `pwsh scripts/fetch_duckdb.ps1`로 받는다.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dadb_core::{
     AccessMode, ChunkLimit, ConnectError, Connection, ConnectionConfig, Driver, Execution,
@@ -83,6 +83,20 @@ pub async fn run(conn: &mut dyn Connection, sql: &str) -> Result<(), QueryError>
         while stream.next_chunk(CHUNK).await?.is_some() {}
     }
     Ok(())
+}
+
+/// `db`를 `name`으로 붙인다. `db`를 준비한 연결은 뒤의 스레드가 닫아서, 엔진이 파일을 놓을 때까지 다시 해 본다.
+pub async fn attach(conn: &mut dyn Connection, db: &Db, name: &str) {
+    let sql = format!("ATTACH '{}' AS {name}", db.path.display());
+    let started = Instant::now();
+    while let Err(err) = run(conn, &sql).await {
+        let still_open = err.to_string().contains("already attached by database");
+        assert!(
+            still_open && started.elapsed() < Duration::from_secs(10),
+            "붙어야 한다: {err}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// 여러 문장을 차례로 실행한다.

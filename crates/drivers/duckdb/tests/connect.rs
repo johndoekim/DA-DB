@@ -16,6 +16,8 @@ use common::{Db, ENDLESS, command, connect, file_config, rejection, run, single,
 
 /// 다른 프로그램 노릇을 하는 시험에 열 파일을 알려 주는 환경 변수.
 const HOLD: &str = "DADB_DUCKDB_HOLD";
+/// 끝나는 프로세스 노릇을 하는 시험에 열 파일을 알려 주는 환경 변수.
+const LEAVE: &str = "DADB_DUCKDB_LEAVE";
 
 #[test]
 fn driver_describes_itself() {
@@ -173,25 +175,36 @@ async fn one_file_is_not_opened_in_two_modes() {
     }
 }
 
-/// 다른 프로그램 노릇: 파일을 열고 표준 입력이 닫힐 때까지 둔다. 아래 시험이 이 실행 파일을 다시 띄워 부른다.
+/// 새 파일을 만들어 연다. 부르는 시험은 파일을 열지 않아, 앞의 연결이 닫히기를 기다릴 것이 없다.
+async fn open_new(path: std::ffi::OsString) -> Box<dyn dadb_core::Connection> {
+    DuckDbDriver
+        .create_file(path.as_ref())
+        .await
+        .expect("DB 파일을 만들어야 한다");
+    connect(&file_config(path, AccessMode::ReadWrite)).await
+}
+
+/// 다른 프로그램 노릇: 파일을 만들어 열고 표준 입력이 닫힐 때까지 둔다. 아래 시험이 이 실행 파일을 다시 띄워 부른다.
 #[tokio::test]
 #[ignore = "다른 시험이 부른다"]
 async fn hold_the_file() {
     let Some(path) = std::env::var_os(HOLD) else {
         return;
     };
-    let _conn = connect(&file_config(path, AccessMode::ReadWrite)).await;
+    let _conn = open_new(path).await;
     println!("\n열었다");
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
 #[tokio::test]
 async fn a_file_open_in_another_program_names_that_program() {
-    let db = Db::new("").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("남의 파일.duckdb");
+    let read_write = file_config(&path, AccessMode::ReadWrite);
     let exe = std::env::current_exe().unwrap();
     let mut other = Command::new(&exe)
         .args(["--ignored", "--exact", "hold_the_file", "--nocapture"])
-        .env(HOLD, &db.path)
+        .env(HOLD, &path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -203,8 +216,8 @@ async fn a_file_open_in_another_program_names_that_program() {
         .any(|line| line == "열었다");
 
     let errors = [
-        rejection(&db.config()).await,
-        rejection(&db.read_only()).await,
+        rejection(&read_write).await,
+        rejection(&file_config(&path, AccessMode::ReadOnly)).await,
     ];
 
     drop(other.stdin.take());
@@ -215,7 +228,7 @@ async fn a_file_open_in_another_program_names_that_program() {
         assert!(err.message.contains(name), "{err}");
         assert!(err.message.contains("PID"), "{err}");
     }
-    connect(&db.config()).await;
+    connect(&read_write).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -235,6 +248,44 @@ async fn dropping_a_connection_stops_its_statement_and_frees_the_file() {
     wait_for(|| std::fs::rename(&db.path, &moved).is_ok()).await;
     // 옮긴 파일을 지금 만든 것처럼 연다.
     connect(&file_config(&moved, AccessMode::ReadWrite)).await;
+}
+
+/// 끝나는 프로세스 노릇: 연결 스레드가 엔진 안에 있을 때 돌아온다. 아래 시험이 이 실행 파일을 다시 띄워 부른다.
+///
+/// 앱처럼 본 스레드가 돌아와 끝나게 런타임을 버리지 않는다. 버리면 연결도 버려 문장이 남지 않는다.
+#[test]
+#[ignore = "다른 시험이 부른다"]
+fn leave_while_running() {
+    let Some(path) = std::env::var_os(LEAVE) else {
+        return;
+    };
+    let runtime = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+    runtime.block_on(async {
+        let mut conns = vec![open_new(path.clone()).await];
+        for _ in 0..7 {
+            conns.push(connect(&file_config(&path, AccessMode::ReadWrite)).await);
+        }
+        for mut conn in conns {
+            // 엔진은 문장을 준비할 때 정적 객체를 가장 많이 읽는다.
+            tokio::spawn(async move { while run(conn.as_mut(), "SELECT 1").await.is_ok() {} });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    });
+}
+
+/// 끝나는 프로세스는 엔진의 정적 객체를 부순다. 그때 문장이 돌고 있으면 부서진 것을 건드려 죽는다(#234).
+#[tokio::test]
+async fn a_process_ends_cleanly_while_a_statement_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for turn in 0..5 {
+        let ended = Command::new(&exe)
+            .args(["--ignored", "--exact", "leave_while_running"])
+            .env(LEAVE, dir.path().join(format!("{turn}.duckdb")))
+            .output()
+            .unwrap();
+        assert!(ended.status.success(), "{ended:?}");
+    }
 }
 
 /// 붙은 프로그램이 확장을 저절로 내려받지 않는다. 사용자가 시키지 않은 곳에 연결하면 안 된다.

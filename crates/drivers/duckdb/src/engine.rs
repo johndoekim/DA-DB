@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use dadb_core::{AccessMode, Value};
 use libloading::Library;
 
+use crate::exit;
 use crate::ffi::{Api, Handle, RawResult, SUCCESS};
 use crate::kind::Kind;
 use crate::vector::Column;
@@ -128,14 +129,16 @@ impl Engine {
             unsafe { (self.api.close)(&raw mut database) };
             return Err(Fault::default());
         }
+        let interrupter = Arc::new(Interrupter {
+            engine: self,
+            connection: Mutex::new(Some(Connected(connection))),
+        });
+        exit::watch(&interrupter);
         Ok(Session {
             engine: self,
             database,
             connection,
-            interrupter: Arc::new(Interrupter {
-                engine: self,
-                connection: Mutex::new(Some(Connected(connection))),
-            }),
+            interrupter,
         })
     }
 
