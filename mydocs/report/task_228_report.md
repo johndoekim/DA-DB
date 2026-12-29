@@ -16,7 +16,8 @@
 
 - `main`의 CI에서 실패한 창 시험 둘을 고쳤다. 앱의 결함이 아니라 시험이 다른 스레드의 일을 기다리지 않은 것이었다.
 - 같은 문제가 있는 시험을 일곱 개 더 찾아 함께 고쳤다. PC가 바쁘면 언제든 실패할 수 있던 것들이다.
-- 앱의 코드는 바뀌지 않았다.
+- 이 PR의 첫 CI에서 실패한 ClickHouse 시험 하나도 고쳤다. 순서가 정해지지 않은 결과를 순서까지 견주고 있었다.
+- 앱과 드라이버의 코드는 바뀌지 않았다.
 
 ## 2. 찾은 방법과 고친 시험
 
@@ -33,9 +34,15 @@
 | `server_search::stopping_and_closing_cancel_the_query` | 트리의 첫 조회 | 트리가 뜬 뒤 끝나지 않는 조회를 시작한다 |
 | `sessions::refresh_runs_only_while_shown`, `table_design::table_is_made` | 다시 읽기(100ms만 기다렸다) | 읽은 횟수가 맞을 때까지 기다린다 |
 
+### ClickHouse 시험
+
+`generated_queries_run_latest`는 SQL을 정리하기 전과 뒤의 결과가 같은지 본다. 견주는 SQL 하나가 `SELECT … UNION ALL SELECT 100 ORDER BY 1`이다. ClickHouse는 이 `ORDER BY`를 마지막 `SELECT`에만 걸어, 두 조각 가운데 먼저 끝난 것이 앞에 온다. 같은 꼴의 SQL을 26.12 서버에서 400번 돌리니 399번은 `100, 1, 3`, 한 번은 `1, 3, 100`이었다.
+
+`UNION ALL`이 있는 SQL만 두 결과를 정렬해 견준다. 나머지는 전처럼 순서까지 견준다.
+
 ## 3. 계획 대비 변경 사항
 
-없다.
+- 처음 계획은 창 시험만 고치는 것이었다. PR의 CI에서 ClickHouse 시험이 실패해 범위에 더했다.
 
 ## 4. 테스트와 성능 측정값
 
@@ -45,9 +52,11 @@
 | `cargo fmt --all -- --check` | 통과 |
 | `cargo clippy --workspace --all-targets -- -D warnings`(Windows) | 통과 |
 | 앱 시험 전체, 지연 없이(Windows) | 1,959개 통과, 0개 실패, 18개 건너뜀 |
+| ClickHouse 드라이버 시험 전체 두 번(Windows) | 두 번 모두 91개 통과, 0개 실패, 2개 건너뜀 |
+| 고친 ClickHouse 시험 열 번 되풀이(Windows) | 모두 통과 |
 | Linux 전체 확인 | PR의 CI에 남는다 |
 
-지연을 건 확인은 #186(DuckDB 드라이버) 브랜치에서 돌렸다. 고친 내용은 같다. 드라이버 시험은 바뀐 것이 없어 이 PC에서 다시 돌리지 않았고, PR의 CI가 돈다.
+지연을 건 확인은 #186(DuckDB 드라이버) 브랜치에서 돌렸다. 고친 내용은 같다. 다른 드라이버의 시험은 바뀐 것이 없어 이 PC에서 다시 돌리지 않았고, PR의 CI가 돈다.
 
 **성능**: 재지 않았다. 앱의 코드가 그대로다.
 
