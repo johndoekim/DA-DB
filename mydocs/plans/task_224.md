@@ -14,10 +14,11 @@
 
 ## 1. 목적
 
-`main`의 의존성 검사가 두 곳에서 실패하고, 전체 시험도 Windows에서 가끔 실패한다. 앞의 둘은 결제 문제로 CI가 시작하지 못하던 동안 가려져 있었다.
+`main`의 의존성 검사가 두 곳에서 실패하고, 전체 시험도 Windows에서 가끔 실패한다. `main`에 머지할 때 도는 CI의 Windows 작업도 실패한다. 의존성 검사와 Windows 작업의 실패는 결제 문제로 CI가 시작하지 못하던 동안 가려져 있었다.
 
 - **보안 권고**: `zbus` 5.19.0과 6.4.0이 RUSTSEC-2026-0724에 걸린다. 모르는 머리글이 든 D-Bus 메시지 하나로 프로그램이 D-Bus에서 끊긴다. GPUI가 Linux에서만 쓴다.
 - **제3자 고지**: `des` 0.9.0의 라이선스 글이 배포본의 고지에 없다. #182가 3DES로 잠근 개인 키를 읽으려고 켜면서 Windows 실행 파일에 들어왔다. `package.ps1`도 이 확인에서 멈춘다.
+- **Windows 작업**: Windows 러너의 Docker는 Linux 이미지를 띄우지 못하는데, #170에서 만든 DB끼리 테이블 복사 시험(`dadb-drivers`의 `copy`)이 "Docker 없이 도는 테스트"에서 함께 돈다. #183을 머지한 뒤의 실행에서 드러났다.
 - **시험의 제한 시간**: Windows에서 전체 시험을 돌리면 백업 시험이 돌릴 때마다 다른 것 하나씩 "5s 안에 조건이 맞아야 한다"로 실패한다. 진짜 프로세스를 띄우는 시험이라 PC가 바쁘면 5초를 넘는다. 제한을 40초로 늘려 여섯 번 돌리니 모두 통과했고 가장 오래 기다린 것이 3.6초였다. 멈추는 결함은 아니다.
 
 ## 2. 범위
@@ -26,6 +27,7 @@
 
 - `zbus` 둘을 고친 판(5.19.1, 6.9.0)으로 올린다.
 - 제3자 고지를 다시 만든다.
+- CI의 Windows 작업에서 `copy`를 뺀다. 이 시험은 Linux 작업이 돈다.
 - 창 시험이 함께 쓰는 기다림(`settle`)의 제한을 5초에서 20초로 늘리고, 다른 스레드를 기다리지 않던 시험 둘을 고친다.
 
 **범위 밖**
@@ -57,6 +59,7 @@ A로 올리면 cargo가 상관없는 크레이트 넷(`winapi-util`, `dirs-sys`,
 | 파일 | 할 일 |
 |---|---|
 | `Cargo.lock` | `zbus` 5.19.0 → 5.19.1, 6.4.0 → 6.9.0과 딸린 크레이트 |
+| `.github/workflows/ci.yml` | Windows 작업에서 `dadb-drivers`는 단위 테스트와 `login_methods`만 돈다 |
 | `packaging/THIRD-PARTY-NOTICES.txt` | `third_party_notices.ps1`로 다시 만든다 |
 | `crates/app/src/main_view.rs` | 시험 모듈의 `settle`과 `wait_executing` 제한 20초, 경합이 있던 시험 둘 |
 | `mydocs/tech/roadmap.md` | 이슈 줄 |
