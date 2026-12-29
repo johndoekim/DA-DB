@@ -29,6 +29,7 @@ fn through(servers: &[&TestServer]) -> SshConfig {
         .collect();
     let server = servers.pop().unwrap();
     SshConfig {
+        proxy: None,
         jumps: servers,
         server,
     }

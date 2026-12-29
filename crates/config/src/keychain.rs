@@ -1,5 +1,5 @@
-//! OS 키체인에 둔 연결의 비밀값: DB 비밀번호, SSH 비밀번호, SSH 키 암호, 클라이언트 인증서의 키 암호, 점프 서버의
-//! 비밀번호와 키 암호.
+//! OS 키체인에 둔 연결의 비밀값: DB 비밀번호, SSH 비밀번호, SSH 키 암호, 클라이언트 인증서의 키 암호, 프록시 비밀번호,
+//! 점프 서버의 비밀번호와 키 암호.
 //!
 //! 항목 이름은 서비스 [`KEYCHAIN_SERVICE`], 사용자 `connection/{id}/{종류}`다([`SecretKind`]). 이름을 바꿔도
 //! 비밀값이 따라가게 연결 id를 쓴다.
@@ -30,6 +30,8 @@ pub enum SecretKind {
     SshPassphrase,
     /// 클라이언트 인증서 개인 키의 암호(#182).
     ClientKeyPassphrase,
+    /// 프록시 비밀번호(#184).
+    ProxyPassword,
     /// 이 번호의 점프 서버의 비밀번호(#183).
     JumpPassword(JumpSlot),
     /// 이 번호의 점프 서버에 쓰는 개인 키의 암호.
@@ -37,7 +39,7 @@ pub enum SecretKind {
 }
 
 /// 점프 서버의 것이 아닌 종류의 수.
-const FIXED_KINDS: usize = 4;
+const FIXED_KINDS: usize = 5;
 
 impl SecretKind {
     /// 모든 종류. 연결을 지울 때 모두 지운다.
@@ -46,6 +48,7 @@ impl SecretKind {
         all[1] = SecretKind::SshPassword;
         all[2] = SecretKind::SshPassphrase;
         all[3] = SecretKind::ClientKeyPassphrase;
+        all[4] = SecretKind::ProxyPassword;
         let mut at = 0;
         while at < MAX_JUMPS {
             all[FIXED_KINDS + at] = SecretKind::JumpPassword(JumpSlot::ALL[at]);
@@ -63,7 +66,8 @@ impl SecretKind {
             Self::Password
             | Self::SshPassword
             | Self::SshPassphrase
-            | Self::ClientKeyPassphrase => None,
+            | Self::ClientKeyPassphrase
+            | Self::ProxyPassword => None,
         }
     }
 
@@ -74,6 +78,7 @@ impl SecretKind {
             Self::SshPassword => 1,
             Self::SshPassphrase => 2,
             Self::ClientKeyPassphrase => 3,
+            Self::ProxyPassword => 4,
             Self::JumpPassword(slot) => FIXED_KINDS + slot.index(),
             Self::JumpPassphrase(slot) => FIXED_KINDS + MAX_JUMPS + slot.index(),
         }
@@ -92,6 +97,7 @@ impl SecretKind {
                     "client certificate key passphrase"
                 )
             }
+            Self::ProxyPassword => tr!("프록시 비밀번호", "proxy password"),
             Self::JumpPassword(_) => tr!("점프 서버 비밀번호", "jump server password"),
             Self::JumpPassphrase(_) => tr!("점프 서버 키 암호", "jump server key passphrase"),
         }
@@ -104,6 +110,7 @@ impl SecretKind {
             Self::SshPassword => "ssh-password",
             Self::SshPassphrase => "ssh-passphrase",
             Self::ClientKeyPassphrase => "client-key-passphrase",
+            Self::ProxyPassword => "proxy-password",
             Self::JumpPassword(slot) => {
                 return format!("connection/{id}/jump-{}-password", slot.number());
             }
@@ -486,7 +493,7 @@ mod tests {
 
         let shown = SecretKind::ALL.map(|kind| all.get(kind).map(Password::expose));
         assert_eq!(shown[..4], [Some("db"), None, Some("ssh 2"), Some("cert")]);
-        assert_eq!(shown[4..], [None; 2 * MAX_JUMPS]);
+        assert_eq!(shown[4..], [None; 1 + 2 * MAX_JUMPS]);
     }
 
     #[test]
@@ -585,6 +592,7 @@ mod tests {
                 SecretKind::ClientKeyPassphrase,
                 "connection/42/client-key-passphrase",
             ),
+            (SecretKind::ProxyPassword, "connection/42/proxy-password"),
             (
                 SecretKind::JumpPassword(JumpSlot::ALL[0]),
                 "connection/42/jump-1-password",

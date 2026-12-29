@@ -1,7 +1,10 @@
-//! SSH 터널로 연결한다. 실제 OpenSSH 서버와 PostgreSQL 컨테이너를 쓴다.
+//! SSH 터널과 프록시로 연결한다. 실제 OpenSSH 서버, SOCKS5 프록시와 PostgreSQL 컨테이너를 쓴다.
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[allow(dead_code, reason = "dadb-ssh의 시험과 함께 쓰는 도우미다")]
+#[path = "../../../ssh/tests/common/proxy.rs"]
+mod proxy_server;
 #[allow(dead_code, reason = "dadb-ssh의 시험과 함께 쓰는 도우미다")]
 #[path = "../../../ssh/tests/common/mod.rs"]
 mod ssh_server;
@@ -20,6 +23,7 @@ use dadb_core::{
     Password, QueryError, Route, SshFailure, Target, TlsMode, Tunnel, TunnelStream, Value,
 };
 use dadb_driver_postgres::PostgresDriver;
+use proxy_server::ProxyServer;
 use ssh_server::{SshServer, password_auth};
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::ContainerAsync;
@@ -104,22 +108,24 @@ async fn tunnel_to(postgres: ContainerAsync<Postgres>, direct: ConnectionConfig)
         .expect("SSH 서버에 로그인해야 한다");
     let (editor_path, tree_path) = (tunnel.editor(), tunnel.tree());
     tunnel.ready().await.expect("두 번째 로그인도 해야 한다");
-    let through = |route: &Arc<dyn Tunnel>| {
-        let mut config = direct.clone();
-        let net = config.net();
-        net.host = DB_HOST.into();
-        net.port = 5432;
-        net.route = Route::Tunnel(Arc::clone(route));
-        config
-    };
     Tunneled {
-        editor: through(&editor_path),
-        tree: through(&tree_path),
+        editor: through(&direct, &editor_path),
+        tree: through(&direct, &tree_path),
         direct,
         ssh,
         tunnel: editor_path,
         _postgres: postgres,
     }
+}
+
+/// `path`로 가는 설정. DB는 그 길의 끝에서만 아는 이름이다.
+fn through(direct: &ConnectionConfig, path: &Arc<dyn Tunnel>) -> ConnectionConfig {
+    let mut config = direct.clone();
+    let net = config.net();
+    net.host = DB_HOST.into();
+    net.port = 5432;
+    net.route = Route::Tunnel(Arc::clone(path));
+    config
 }
 
 async fn start() -> Tunneled {
@@ -156,8 +162,26 @@ async fn queries_and_streams_through_tunnel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn open_result_can_be_cancelled_through_tunnel() {
     let tunneled = start().await;
-    let mut editor = connect(&tunneled.editor).await;
-    let mut tree = connect(&tunneled.tree).await;
+    cancel_an_open_result(&tunneled.editor, &tunneled.tree).await;
+}
+
+/// SOCKS5 프록시로도 같다. 연결마다 프록시에 새로 닿으므로 받다 만 결과가 취소를 막지 않는다(#184).
+#[tokio::test(flavor = "multi_thread")]
+async fn open_result_can_be_cancelled_through_proxy() {
+    let (postgres, direct) = start_postgres().await;
+    let ip = postgres
+        .get_bridge_ip_address()
+        .await
+        .expect("컨테이너의 주소를 알아야 한다");
+    let proxy = ProxyServer::with_login(&[(DB_HOST, ip)]).await;
+    let config = through(&direct, &dadb_ssh::through_proxy(proxy.config()));
+
+    cancel_an_open_result(&config, &config).await;
+}
+
+async fn cancel_an_open_result(editor: &ConnectionConfig, tree: &ConnectionConfig) {
+    let mut editor = connect(editor).await;
+    let mut tree = connect(tree).await;
     let cancel = editor.cancel_handle();
     cancel.reset();
 
@@ -178,16 +202,13 @@ async fn open_result_can_be_cancelled_through_tunnel() {
         let start = Instant::now();
         cancel.cancel().await.expect("취소 요청을 보내야 한다");
         let cancel_took = start.elapsed();
-        let start = Instant::now();
         let end = loop {
             match stream.next_chunk(CHUNK).await {
                 Ok(Some(_)) => {}
                 other => break other,
             }
         };
-        let drained = start.elapsed();
 
-        println!("트리 {tree_took:?}, 취소 요청 {cancel_took:?}, 남은 것 받기 {drained:?}");
         assert!(matches!(end, Err(QueryError::Cancelled)), "{end:?}");
         assert!(tree_took < CANCEL_LIMIT, "{tree_took:?}");
         assert!(cancel_took < CANCEL_LIMIT, "{cancel_took:?}");

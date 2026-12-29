@@ -2279,6 +2279,7 @@ mod tests {
         AccessMode, ChunkLimit, CommandOutcome, CommitMode, ConnectError, ConnectionConfig,
         LoginMethod, NetworkTarget, Password, QueryError, ResultChunk, Route, SqlDialect, SshAuth,
         SshConfig, SshFailure, SshServer, Target, TlsMode, TransactionStatus, Transport,
+        TunnelConfig,
     };
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -4231,7 +4232,8 @@ mod tests {
         }
         let request = TunnelRequest {
             opener: Arc::clone(opener) as Arc<dyn TunnelOpener>,
-            config: SshConfig {
+            config: TunnelConfig::Ssh(SshConfig {
+                proxy: None,
                 jumps: Vec::new(),
                 server: SshServer {
                     host: "bastion".into(),
@@ -4239,7 +4241,7 @@ mod tests {
                     user: "dev".into(),
                     auth: SshAuth::Password(Password::new("ssh-pw")),
                 },
-            },
+            }),
         };
         (config, request)
     }

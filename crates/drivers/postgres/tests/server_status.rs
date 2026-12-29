@@ -43,8 +43,9 @@ async fn sample_counts_what_the_server_did() {
         run(worker.as_mut(), "ROLLBACK").await;
     }
     // 14까지의 서버는 쉬는 세션의 통계를 모으지 않는다. 앞에서 보낸 지 0.5초가 지난 뒤 문장이 끝날 때 밀린 것을 보낸다.
+    // 테이블을 건드리지 않은 문장만 밀려 있으면 트랜잭션 수도 보내지 않으므로 테이블을 읽는다.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    run(worker.as_mut(), "SELECT 1").await;
+    run(worker.as_mut(), "SELECT count(*) FROM t").await;
     grown(
         viewer.as_mut(),
         &before,

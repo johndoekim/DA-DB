@@ -1,7 +1,10 @@
-//! SSH 터널로 연결한다. 실제 OpenSSH 서버와 MySQL 컨테이너를 쓴다.
+//! SSH 터널과 프록시로 연결한다. 실제 OpenSSH 서버, SOCKS5 프록시와 MySQL 컨테이너를 쓴다.
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[allow(dead_code, reason = "dadb-ssh의 시험과 함께 쓰는 도우미다")]
+#[path = "../../../ssh/tests/common/proxy.rs"]
+mod proxy_server;
 #[allow(dead_code, reason = "dadb-ssh의 시험과 함께 쓰는 도우미다")]
 #[path = "../../../ssh/tests/common/mod.rs"]
 mod ssh_server;
@@ -16,6 +19,7 @@ use dadb_core::{
     Password, QueryError, Route, SshFailure, Target, TlsMode, Transport, Tunnel, TunnelStream,
 };
 use dadb_driver_mysql::MySqlDriver;
+use proxy_server::ProxyServer;
 use ssh_server::{SshServer, password_auth};
 
 /// 로드맵 합격 기준: 취소하면 1초 안에 멈춘다.
@@ -90,28 +94,45 @@ async fn tunneled() -> Tunneled {
     let (editor, tree) = (tunnel.editor(), tunnel.tree());
     tunnel.ready().await.expect("두 번째 로그인도 해야 한다");
     let direct = mysql.config().await;
-    let through = |route: Arc<dyn Tunnel>| {
-        let mut config = direct.clone();
-        let net = config.net();
-        net.host = DB_HOST.into();
-        net.port = 3306;
-        net.route = Route::Tunnel(route);
-        config
-    };
     Tunneled {
-        editor: through(editor),
-        tree: through(tree),
+        editor: through(&direct, editor),
+        tree: through(&direct, tree),
         _ssh: ssh,
         _mysql: mysql,
     }
+}
+
+/// `path`로 가는 설정. DB는 그 길의 끝에서만 아는 이름이다.
+fn through(direct: &ConnectionConfig, path: Arc<dyn Tunnel>) -> ConnectionConfig {
+    let mut config = direct.clone();
+    let net = config.net();
+    net.host = DB_HOST.into();
+    net.port = 3306;
+    net.route = Route::Tunnel(path);
+    config
 }
 
 /// 큰 결과를 연 채로 다른 길의 조회와 취소가 된다.
 #[tokio::test(flavor = "multi_thread")]
 async fn open_result_can_be_cancelled_through_tunnel() {
     let tunneled = tunneled().await;
-    let mut editor = connect(&tunneled.editor).await;
-    let mut tree = connect(&tunneled.tree).await;
+    cancel_an_open_result(&tunneled.editor, &tunneled.tree).await;
+}
+
+/// SOCKS5 프록시로도 같다. 연결마다 프록시에 새로 닿으므로 받다 만 결과가 취소를 막지 않는다(#184).
+#[tokio::test(flavor = "multi_thread")]
+async fn open_result_can_be_cancelled_through_proxy() {
+    let mysql = start(Server::MySql(MYSQL_LATEST)).await;
+    let proxy = ProxyServer::with_login(&[(DB_HOST, mysql.bridge_ip().await)]).await;
+    let direct = mysql.config().await;
+    let config = through(&direct, dadb_ssh::through_proxy(proxy.config()));
+
+    cancel_an_open_result(&config, &config).await;
+}
+
+async fn cancel_an_open_result(editor: &ConnectionConfig, tree: &ConnectionConfig) {
+    let mut editor = connect(editor).await;
+    let mut tree = connect(tree).await;
     assert_eq!(all_rows(&mut *tree, "SELECT 1").await.len(), 1);
     let numbers = numbers_sql(&mut *editor, 100_000).await;
     assert_eq!(all_rows(&mut *editor, &numbers).await.len(), 100_000);
@@ -144,7 +165,6 @@ async fn open_result_can_be_cancelled_through_tunnel() {
             }
         };
 
-        println!("트리 {tree_took:?}, 취소 요청 {cancel_took:?}");
         assert!(matches!(end, Err(QueryError::Cancelled)), "{end:?}");
         assert!(tree_took < CANCEL_LIMIT, "{tree_took:?}");
         assert!(cancel_took < CANCEL_LIMIT, "{cancel_took:?}");

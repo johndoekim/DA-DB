@@ -116,6 +116,7 @@ impl Server {
                 tls: TlsMode::Prefer,
                 client_cert: None,
                 ssh: None,
+                proxy: None,
             }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,

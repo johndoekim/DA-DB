@@ -9,6 +9,7 @@ mod client_cert;
 mod connection_test;
 mod jumps;
 mod login;
+mod proxy;
 mod ssh;
 mod ssh_server;
 
@@ -58,6 +59,7 @@ use crate::tunnel::TunnelOpener;
 use self::client_cert::ClientCertForm;
 use self::connection_test::{TestOutcome, TestState};
 use self::login::{LoginField, WINDOWS_ACCOUNT_HELP};
+use self::proxy::ProxyForm;
 use self::ssh::SshForm;
 
 /// 편집 폼의 이름표 칸의 폭. 가장 긴 이름표("SSH 사용자", "Connection name")가 들어간다.
@@ -146,6 +148,10 @@ pub enum FormField {
     SshKeyFile,
     SshPassword,
     SshPassphrase,
+    ProxyHost,
+    ProxyPort,
+    ProxyUser,
+    ProxyPassword,
     ClientCertFile,
     ClientKeyFile,
     ClientKeyPassphrase,
@@ -165,6 +171,7 @@ enum PasswordClear {
 enum FormTab {
     Connection,
     Ssh,
+    Proxy,
     /// 인증서를 받는 드라이버에만 있다(#182).
     ClientCert,
 }
@@ -174,6 +181,7 @@ impl FormTab {
         match self {
             Self::Connection => tr!("연결", "Connection"),
             Self::Ssh => tr!("SSH 터널", "SSH tunnel"),
+            Self::Proxy => tr!("프록시", "Proxy"),
             Self::ClientCert => tr!("클라이언트 인증서", "Client certificate"),
         }
     }
@@ -246,6 +254,8 @@ pub struct ConnectionForm {
     commit: CommitMode,
     /// SSH 터널 탭.
     ssh: Entity<SshForm>,
+    /// 프록시 탭(#184).
+    proxy: Entity<ProxyForm>,
     /// 클라이언트 인증서 탭(#182).
     client_cert: Entity<ClientCertForm>,
     /// 네트워크 DB에서 보이는 탭.
@@ -400,6 +410,7 @@ impl ConnectionForm {
             tag: profile.map_or(ConnectionTag::Untagged, |p| p.tag),
             commit: profile.map_or(CommitMode::Auto, |p| p.commit),
             ssh: cx.new(|cx| SshForm::new(profile, keychain_supported, window, cx)),
+            proxy: cx.new(|cx| ProxyForm::new(profile, keychain_supported, window, cx)),
             client_cert: cx.new(|cx| ClientCertForm::new(profile, keychain_supported, window, cx)),
             tab: FormTab::Connection,
             error: None,
@@ -440,6 +451,7 @@ impl ConnectionForm {
             tag: self.tag,
             commit: self.commit,
             ssh: self.ssh.read(cx).input(cx),
+            proxy: self.proxy.read(cx).input(cx),
         }
     }
 
@@ -522,7 +534,7 @@ impl ConnectionForm {
 
     /// 보이는 탭. 순서대로다.
     fn tabs(&self) -> Vec<FormTab> {
-        let mut tabs = vec![FormTab::Connection, FormTab::Ssh];
+        let mut tabs = vec![FormTab::Connection, FormTab::Ssh, FormTab::Proxy];
         if self.takes_client_cert() {
             tabs.push(FormTab::ClientCert);
         }
@@ -607,6 +619,9 @@ impl ConnectionForm {
         if let Some(state) = self.ssh.read(cx).field_state(field, cx) {
             return state;
         }
+        if let Some(state) = self.proxy.read(cx).field_state(field) {
+            return state.clone();
+        }
         if let Some(state) = self.client_cert.read(cx).field_state(field) {
             return state.clone();
         }
@@ -625,6 +640,10 @@ impl ConnectionForm {
             | FormField::SshKeyFile
             | FormField::SshPassword
             | FormField::SshPassphrase
+            | FormField::ProxyHost
+            | FormField::ProxyPort
+            | FormField::ProxyUser
+            | FormField::ProxyPassword
             | FormField::ClientCertFile
             | FormField::ClientKeyFile
             | FormField::ClientKeyPassphrase => panic!("다른 탭의 칸은 위에서 찾는다"),
@@ -664,6 +683,7 @@ impl ConnectionForm {
         let jumps = ssh.typed_jumps();
         let typed = TypedSecrets {
             password: self.typed_password_change(&password),
+            proxy_password: &self.proxy.read(cx).typed_password(cx),
             ssh_password: &ssh.typed_password(cx),
             ssh_passphrase: &ssh.typed_passphrase(cx),
             client_key_passphrase: &self.client_cert.read(cx).typed_passphrase(cx),
@@ -688,6 +708,7 @@ impl ConnectionForm {
             self.tab = match error.section() {
                 FieldSection::Server => FormTab::Connection,
                 FieldSection::Ssh => FormTab::Ssh,
+                FieldSection::Proxy => FormTab::Proxy,
                 FieldSection::ClientCert => FormTab::ClientCert,
             };
         }
@@ -1468,6 +1489,9 @@ impl Render for ConnectionForm {
             (TargetKind::Network, FormTab::Ssh) => {
                 form.child(self.render_tabs(cx)).child(self.ssh.clone())
             }
+            (TargetKind::Network, FormTab::Proxy) => {
+                form.child(self.render_tabs(cx)).child(self.proxy.clone())
+            }
             (TargetKind::Network, FormTab::ClientCert) => form
                 .child(self.render_tabs(cx))
                 .child(self.client_cert.clone()),
@@ -1667,6 +1691,7 @@ fn secret_field_label(kind: SecretKind) -> &'static str {
         SecretKind::SshPassword => tr!("SSH 비밀번호", "SSH password"),
         SecretKind::SshPassphrase => tr!("SSH 키 암호", "SSH key passphrase"),
         SecretKind::ClientKeyPassphrase => tr!("인증서 키 암호", "Client key passphrase"),
+        SecretKind::ProxyPassword => tr!("프록시 비밀번호", "Proxy password"),
         SecretKind::JumpPassword(_) => tr!("점프 서버 비밀번호", "Jump server password"),
         SecretKind::JumpPassphrase(_) => tr!("점프 서버 키 암호", "Jump key passphrase"),
     }
@@ -1679,6 +1704,7 @@ fn secret_field_id(kind: SecretKind) -> ElementId {
         SecretKind::SshPassword => "conn-prompt-ssh-password".into(),
         SecretKind::SshPassphrase => "conn-prompt-ssh-passphrase".into(),
         SecretKind::ClientKeyPassphrase => "conn-prompt-cert-passphrase".into(),
+        SecretKind::ProxyPassword => "conn-prompt-proxy-password".into(),
         SecretKind::JumpPassword(slot) => jump_id("conn-prompt-jump-password", slot),
         SecretKind::JumpPassphrase(slot) => jump_id("conn-prompt-jump-passphrase", slot),
     }

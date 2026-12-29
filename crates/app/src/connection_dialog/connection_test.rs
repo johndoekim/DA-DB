@@ -91,6 +91,7 @@ impl ConnectionForm {
             self.clearing_password(),
             ssh.typed_password(cx).as_ref(),
             ssh.typed_passphrase(cx).as_ref(),
+            self.proxy.read(cx).typed_password(cx).as_ref(),
             self.client_cert.read(cx).typed_passphrase(cx).as_ref(),
         )
             .hash(&mut hasher);
@@ -145,6 +146,7 @@ impl ConnectionForm {
             .flatten();
         password
             .into_iter()
+            .chain(self.proxy.read(cx).asked_kind(cx))
             .chain(self.ssh.read(cx).asked_kinds(cx))
             .chain(client_cert)
             .collect()
@@ -374,6 +376,9 @@ fn asked_label(kind: SecretKind) -> &'static str {
                 "Client key passphrase for the test"
             )
         }
+        SecretKind::ProxyPassword => {
+            tr!("테스트에 쓸 프록시 비밀번호", "Proxy password for the test")
+        }
         SecretKind::JumpPassword(_) => {
             tr!(
                 "테스트에 쓸 점프 서버 비밀번호",
@@ -396,6 +401,7 @@ fn asked_field_id(kind: SecretKind) -> ElementId {
         SecretKind::SshPassword => "conn-form-test-ssh-password".into(),
         SecretKind::SshPassphrase => "conn-form-test-ssh-passphrase".into(),
         SecretKind::ClientKeyPassphrase => "conn-form-test-cert-passphrase".into(),
+        SecretKind::ProxyPassword => "conn-form-test-proxy-password".into(),
         SecretKind::JumpPassword(slot) => jump_id("conn-form-test-jump-password", slot),
         SecretKind::JumpPassphrase(slot) => jump_id("conn-form-test-jump-passphrase", slot),
     }
@@ -426,7 +432,7 @@ async fn connect_once(
         }
     }
     let config = profile.config(&known);
-    let tunnel = profile.ssh_config(&known).map(|config| TunnelRequest {
+    let tunnel = (profile.tunnel_config(&known)).map(|config| TunnelRequest {
         opener: tunnels,
         config,
     });

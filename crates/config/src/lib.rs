@@ -16,6 +16,7 @@ mod known_hosts;
 mod layout;
 mod path;
 mod profile;
+mod proxy;
 mod recent;
 mod settings;
 mod ssh;
@@ -62,6 +63,7 @@ pub use profile::{
     PasswordStorage, ProfileInput, ProfileTarget, SecretChange, SecretChanges, TlsKind, TypedJump,
     TypedPassword, TypedSecrets, build_profile, connection_label, secret_change, secret_changes,
 };
+pub use proxy::{PROXY_DEFAULT_PORT, ProxyInput, ProxyLoginProfile, ProxyProfile};
 pub use recent::{
     LoadedRecent, MAX_RECENT_FILES, RECENT_FILE, RECENT_VERSION, RecentFiles, read_recent_files,
     same_path, write_recent_files,

@@ -1,4 +1,4 @@
-//! DB 서버까지 가는 SSH 터널. core는 SSH 구현을 모르고, 터널이 주는 바이트 스트림만 안다.
+//! DB 서버까지 가는 SSH 터널과 프록시. core는 그 구현을 모르고, 터널이 주는 바이트 스트림만 안다.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -7,11 +7,23 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::connection::Password;
 use crate::error::BoxError;
+use crate::proxy::{ProxyConfig, ProxyFailure};
 use crate::{tr, tr_format};
+
+/// DB에 바로 닿지 않는 연결이 거치는 길. 드라이버에는 어느 것이나 [`Tunnel`]로 넘긴다.
+#[derive(Debug, Clone)]
+pub enum TunnelConfig {
+    /// SOCKS5 프록시만 거친다(#184).
+    Proxy(ProxyConfig),
+    /// SSH 서버를 거친다.
+    Ssh(SshConfig),
+}
 
 /// 터널이 지나는 SSH 서버들. DB에는 마지막 서버([`SshConfig::server`])가 닿는다.
 #[derive(Debug, Clone)]
 pub struct SshConfig {
+    /// 첫 SSH 서버에 닿을 때 거칠 프록시(#184). 없으면 바로 간다.
+    pub proxy: Option<ProxyConfig>,
     /// `server`에 닿기 전에 차례로 거칠 점프 서버(#183). 없으면 바로 간다.
     pub jumps: Vec<SshServer>,
     /// DB로 포트를 이어 주는 서버.
@@ -138,6 +150,9 @@ pub enum SshFailure {
         /// 그 서버에서 난 실패. [`SshFailure::TargetUnreachable`]이면 그 서버에서 다음 서버에 닿지 못한 것이다.
         failure: Box<SshFailure>,
     },
+    /// DB나 첫 SSH 서버로 가는 프록시에서 막혔다(#184). 닿으려던 주소는 [`ProxyFailure`]가 담는다.
+    #[error("{0}")]
+    Proxy(#[source] ProxyFailure),
     /// 서버가 포트 포워딩을 막았다.
     #[error("{}", tr!(
         "SSH 서버가 포트 포워딩을 막았습니다",
@@ -199,16 +214,17 @@ pub trait TunnelStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TunnelStream for T {}
 
-/// 열린 SSH 터널. 연결 하나(에디터나 트리)의 본 연결과 취소 연결을 연다.
+/// 열린 SSH 터널이나 프록시. 연결 하나(에디터나 트리)의 본 연결과 취소 연결을 연다.
 ///
 /// 구현은 본 연결의 결과를 받다 멈춘 동안에도 취소 연결이 열리게 해야 한다. tokio 런타임 안에서 부른다.
 #[async_trait::async_trait]
 pub trait Tunnel: Send + Sync {
-    /// 본 연결을 연다. `host`와 `port`는 SSH 서버에서 본 주소이고, 이름도 SSH 서버가 찾는다.
+    /// 본 연결을 연다. `host`와 `port`는 SSH 서버나 프록시에서 본 주소이고, 이름도 그쪽이 찾는다.
     ///
     /// # Errors
     ///
-    /// SSH 서버가 포워딩을 막았거나 DB에 닿지 못했거나 터널이 끊겼으면 [`SshFailure`].
+    /// SSH 서버가 포워딩을 막았거나 DB에 닿지 못했거나 터널이 끊겼으면 [`SshFailure`]. 프록시에서 막혔으면
+    /// [`SshFailure::Proxy`].
     async fn connect(&self, host: &str, port: u16) -> Result<Box<dyn TunnelStream>, SshFailure>;
 
     /// 취소 연결을 연다. 본 연결이 막혀 있어도 열린다.
@@ -223,7 +239,7 @@ pub trait Tunnel: Send + Sync {
     ) -> Result<Box<dyn TunnelStream>, SshFailure>;
 
     /// 터널이 끊겼으면 그 까닭. "SSH 터널이 끊겼다"로 시작한다. 드라이버의 에러에는 터널의 사정이 나오지 않아
-    /// 화면이 이것으로 원인을 바꿔 보인다.
+    /// 화면이 이것으로 원인을 바꿔 보인다. 프록시는 연결마다 따로 닿아 끊길 터널이 없으므로 늘 `None`이다.
     fn lost(&self) -> Option<String>;
 }
 
@@ -256,6 +272,7 @@ mod tests {
             let shown = format!(
                 "{:?}",
                 SshConfig {
+                    proxy: None,
                     jumps: vec![server.clone()],
                     server,
                 }

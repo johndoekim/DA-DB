@@ -1,7 +1,10 @@
-//! SSH 터널로 연결한다. 실제 OpenSSH 서버와 SQL Server 컨테이너를 쓴다.
+//! SSH 터널과 프록시로 연결한다. 실제 OpenSSH 서버, SOCKS5 프록시와 SQL Server 컨테이너를 쓴다.
 
 #[allow(dead_code, reason = "테스트 파일마다 쓰는 도우미가 다르다")]
 mod common;
+#[allow(dead_code, reason = "dadb-ssh의 시험과 함께 쓰는 도우미다")]
+#[path = "../../../ssh/tests/common/proxy.rs"]
+mod proxy_server;
 #[allow(dead_code, reason = "dadb-ssh의 시험과 함께 쓰는 도우미다")]
 #[path = "../../../ssh/tests/common/mod.rs"]
 mod ssh_server;
@@ -16,6 +19,7 @@ use dadb_core::{
     TlsMode, Transport, Tunnel, TunnelStream, Value,
 };
 use dadb_driver_sqlserver::SqlServerDriver;
+use proxy_server::ProxyServer;
 use ssh_server::{SshServer, password_auth};
 
 /// 로드맵 합격 기준: 취소하면 1초 안에 멈춘다.
@@ -90,20 +94,22 @@ async fn tunneled() -> Tunneled {
     let (editor, tree) = (tunnel.editor(), tunnel.tree());
     tunnel.ready().await.expect("두 번째 로그인도 해야 한다");
     let direct = sqlserver.config().await;
-    let through = |route: Arc<dyn Tunnel>| {
-        let mut config = direct.clone();
-        let net = config.net();
-        net.host = DB_HOST.into();
-        net.port = 1433;
-        net.route = Route::Tunnel(route);
-        config
-    };
     Tunneled {
-        editor: through(editor),
-        tree: through(tree),
+        editor: through(&direct, editor),
+        tree: through(&direct, tree),
         _ssh: ssh,
         _sqlserver: sqlserver,
     }
+}
+
+/// `path`로 가는 설정. DB는 그 길의 끝에서만 아는 이름이다.
+fn through(direct: &ConnectionConfig, path: Arc<dyn Tunnel>) -> ConnectionConfig {
+    let mut config = direct.clone();
+    let net = config.net();
+    net.host = DB_HOST.into();
+    net.port = 1433;
+    net.route = Route::Tunnel(path);
+    config
 }
 
 /// 큰 결과를 연 채로 다른 길의 조회와 취소가 된다. TLS와 읽기 전용도 터널 안에서 된다.
@@ -112,8 +118,23 @@ async fn tunneled() -> Tunneled {
 #[tokio::test(flavor = "multi_thread")]
 async fn works_through_tunnel() {
     let tunneled = tunneled().await;
-    let mut editor = connect(&tunneled.editor).await;
-    let mut tree = connect(&tunneled.tree).await;
+    query_and_cancel(&tunneled.editor, &tunneled.tree).await;
+}
+
+/// SOCKS5 프록시로도 같다(#184).
+#[tokio::test(flavor = "multi_thread")]
+async fn works_through_proxy() {
+    let sqlserver = start(MAIN).await;
+    let proxy = ProxyServer::with_login(&[(DB_HOST, sqlserver.bridge_ip().await)]).await;
+    let direct = sqlserver.config().await;
+    let config = through(&direct, dadb_ssh::through_proxy(proxy.config()));
+
+    query_and_cancel(&config, &config).await;
+}
+
+async fn query_and_cancel(editor_config: &ConnectionConfig, tree: &ConnectionConfig) {
+    let mut editor = connect(editor_config).await;
+    let mut tree = connect(tree).await;
     assert_eq!(scalar(&mut *tree, "SELECT 1").await, Value::Int(1));
     // 다 받지 않고 멈추면 SSH 창과 버퍼를 모두 채운다(약 800 MB).
     let big = "SELECT TOP (100000) REPLICATE('x', 8000) \
@@ -145,7 +166,6 @@ async fn works_through_tunnel() {
             }
         };
 
-        println!("트리 {tree_took:?}, 취소 요청 {cancel_took:?}");
         assert!(matches!(end, Err(QueryError::Cancelled)), "{end:?}");
         assert!(tree_took < CANCEL_LIMIT, "{tree_took:?}");
         assert!(cancel_took < CANCEL_LIMIT, "{cancel_took:?}");
@@ -153,7 +173,7 @@ async fn works_through_tunnel() {
     cancel.reset();
     assert_eq!(scalar(&mut *editor, "SELECT 1").await, Value::Int(1));
 
-    let mut config = tunneled.editor.clone();
+    let mut config = editor_config.clone();
     config.net().tls = TlsMode::Require;
     config.access = AccessMode::ReadOnly;
     let mut conn = connect(&config).await;

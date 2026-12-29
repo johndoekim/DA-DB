@@ -102,6 +102,7 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
     Direct,
+    Proxy,
     SshTunnel,
 }
 
@@ -225,6 +226,7 @@ impl fmt::Display for Event {
             } => {
                 let via = match via {
                     Via::Direct => "direct",
+                    Via::Proxy => "proxy",
                     Via::SshTunnel => "ssh",
                 };
                 write!(

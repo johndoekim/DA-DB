@@ -2,7 +2,7 @@
 //!
 //! DBeaver 앱은 이 파일을 `AES/CBC/PKCS5Padding`으로 암호화한다. 키는 모든 설치가 같은 고정값이고(`BaseProjectImpl`의
 //! `LOCAL_KEY_CACHE`), 파일 앞 16바이트가 IV다(`DefaultValueEncryptor`). 풀면 연결 id마다 `#connection`(DB 사용자와
-//! 비밀번호)과 `network/ssh_tunnel`(SSH 사용자와 비밀번호·키 암호)이 있는 JSON이다. 점프 서버의 비밀번호
+//! 비밀번호), `network/ssh_tunnel`(SSH 사용자와 비밀번호·키 암호), `network/socks_proxy`(프록시 계정)가 있는 JSON이다. 점프 서버의 비밀번호
 //! (`jumpServer0.password`)와 DBeaver 안에 둔 키(`keyValue`)도 같은 칸에 나란히 있다.
 //!
 //! 비밀번호를 지키려고: 푼 바이트는 [`Zeroizing`] 버퍼에 두고, 비밀번호는 [`Password`]로 옮긴 뒤 읽은 JSON 값의
@@ -29,6 +29,8 @@ const IV_LEN: usize = 16;
 const CONNECTION_NODE: &str = "#connection";
 /// SSH 터널 계정 칸.
 const SSH_NODE: &str = "network/ssh_tunnel";
+/// 프록시 계정 칸.
+const PROXY_NODE: &str = "network/socks_proxy";
 
 /// 연결 하나의 저장된 계정. 비밀번호가 보이지 않게 `Debug`를 두지 않는다.
 #[derive(Default)]
@@ -40,6 +42,8 @@ pub(super) struct StoredSecrets {
     pub ssh_password: Option<Password>,
     /// 키를 파일이 아니라 DBeaver 안에 두었는지. 키는 읽지 않는다.
     pub ssh_key_inside: bool,
+    pub proxy_user: Option<String>,
+    pub proxy_password: Option<Password>,
     /// 점프 서버의 것. 순서는 `DBeaver`와 같다.
     pub jumps: [StoredJump; MAX_JUMPS],
 }
@@ -122,6 +126,8 @@ fn stored_secrets(entry: &Value) -> StoredSecrets {
         ssh_user: text(SSH_NODE, "user").map(str::to_owned),
         ssh_password: text(SSH_NODE, "password").map(Password::new),
         ssh_key_inside: has(text(SSH_NODE, "keyValue")),
+        proxy_user: text(PROXY_NODE, "user").map(str::to_owned),
+        proxy_password: text(PROXY_NODE, "password").map(Password::new),
         jumps: std::array::from_fn(|index| {
             let field = |name: &str| text(SSH_NODE, &format!("jumpServer{index}.{name}"));
             StoredJump {

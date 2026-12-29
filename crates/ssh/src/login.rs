@@ -1,11 +1,13 @@
-//! SSH 세션 하나: 연결(TCP나 앞 점프 서버의 채널), 키 교환, 호스트 키 확인, 인증.
+//! SSH 세션 하나: 연결(TCP, 프록시, 앞 점프 서버의 채널), 키 교환, 호스트 키 확인, 인증.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use dadb_core::{AgentProblem, HostKey, Password, SshAuth, SshFailure, SshServer, tr, tr_format};
+use dadb_core::{
+    AgentProblem, HostKey, Password, ProxyConfig, SshAuth, SshFailure, SshServer, tr, tr_format,
+};
 use russh::client::{
     self, AuthResult, ChannelOpenHandle, DisconnectReason, KeyboardInteractiveAuthResponse, Msg,
 };
@@ -21,6 +23,7 @@ use crate::agent::{self, AcceptedKey, AgentPlaces};
 use crate::key_file::load_key;
 use crate::known_hosts::{KnownHostsFile, Verdict, host_key_algorithms, host_keys, verdict};
 use crate::link::Link;
+use crate::socks;
 
 /// SSH 로그인 하나의 시간 제한. 주소 조회부터 인증까지다. 점프 서버마다 따로 센다.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +45,8 @@ pub(crate) type Session = client::Handle<SshClient>;
 
 /// 로그인 하나에 필요한 것. 같은 값으로 두 세션을 연다. 버리면 비밀값도 버려진다.
 pub(crate) struct Login {
+    /// 첫 서버에 닿을 때 거칠 프록시.
+    pub proxy: Option<ProxyConfig>,
     /// DB로 이어 줄 서버에 닿기 전에 차례로 거칠 점프 서버.
     pub jumps: Vec<Server>,
     pub server: Server,
@@ -90,12 +95,14 @@ impl Server {
     }
 }
 
-/// 점프 서버에서 난 실패에 그 주소를 붙인다. 호스트 키의 실패에는 서버의 주소가 이미 있다.
+/// 점프 서버에서 난 실패에 그 주소를 붙인다. 호스트 키의 실패에는 서버의 주소가 이미 있고, 프록시의 실패는 점프 서버에
+/// 닿기 전의 일이다.
 pub(crate) fn at_jump(jump: &SshServer, failure: SshFailure) -> SshFailure {
     match failure {
         SshFailure::UnknownHostKey(_)
         | SshFailure::HostKeyChanged { .. }
-        | SshFailure::RevokedHostKey(_) => failure,
+        | SshFailure::RevokedHostKey(_)
+        | SshFailure::Proxy(_) => failure,
         failure => SshFailure::AtJump {
             host: jump.host.clone(),
             port: jump.port,
@@ -185,9 +192,14 @@ impl Login {
         };
         let connected = match jumped {
             None => {
-                let socket = TcpStream::connect((host.as_str(), *port))
-                    .await
-                    .map_err(|err| SshFailure::Unreachable(Box::new(err)))?;
+                let socket = match &self.proxy {
+                    Some(proxy) => socks::connect(proxy, host, *port)
+                        .await
+                        .map_err(SshFailure::Proxy)?,
+                    None => TcpStream::connect((host.as_str(), *port))
+                        .await
+                        .map_err(|err| SshFailure::Unreachable(Box::new(err)))?,
+                };
                 // 실패해도 느려질 뿐이다.
                 let _ = socket.set_nodelay(true);
                 client::connect_stream(config, buffered(socket, None), client).await

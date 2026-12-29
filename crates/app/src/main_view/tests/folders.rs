@@ -33,6 +33,7 @@ fn profile(id: u64, name: &str) -> ConnectionProfile {
             tls: TlsMode::Prefer,
             client_cert: None,
             ssh: None,
+            proxy: None,
         }),
         access: AccessMode::ReadWrite,
         tag: ConnectionTag::Untagged,

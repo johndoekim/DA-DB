@@ -4,6 +4,7 @@
 //! 설정이 켜졌거나 이름에 운영 표시가 있는 사용자 유형, 정의를 찾지 못한 유형은 운영이다(CLAUDE.md 7절). 옮기지 못하는
 //! 터널이나 처리기가 있으면 그 연결은 가져오지 않는다(터널 없이 들이면 다른 길로 연결한다).
 
+mod proxy;
 mod tls;
 
 use std::collections::HashSet;
@@ -23,6 +24,7 @@ use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, PasswordStorage, ProfileInput, SecretChanges,
     TlsKind, build_profile,
 };
+use crate::proxy::ProxyInput;
 use crate::ssh::{
     JumpServers, MAX_JUMPS, SSH_DEFAULT_PORT, SshAuthKind, SshInput, SshServerInput,
     check_ssh_server,
@@ -397,6 +399,7 @@ fn build(
         tag: settings.tag,
         commit: settings.commit,
         ssh: SshInput::off(),
+        proxy: ProxyInput::off(),
     };
     let mut secrets = Secrets::default();
     match form {
@@ -433,18 +436,18 @@ fn build(
     Ok((profile, secrets))
 }
 
-/// 네트워크 DB의 주소, 로그인, TLS, SSH를 `input`에 옮기고 키체인에 넣을 비밀값을 준다.
+/// 네트워크 DB의 주소, 로그인, TLS, 프록시, SSH를 `input`에 옮기고 키체인에 넣을 비밀값을 준다.
 fn fill_network(
     input: &mut ProfileInput,
     source: &SourceConnection,
-    stored: super::credentials::StoredSecrets,
+    mut stored: super::credentials::StoredSecrets,
     defaults: &NetworkDefaults,
     keychain: bool,
     notes: &mut Vec<String>,
 ) -> Result<Secrets, String> {
     let mut secrets = Secrets::default();
     let takes_client_cert = defaults.client_cert == ClientCertSupport::Supported;
-    let ssh = network_handlers(source, takes_client_cert, input, notes)?;
+    let handlers = network_handlers(source, takes_client_cert, input, notes)?;
     let (host, port, name) = address(source)?;
     input.host = server(host, port.as_deref(), defaults.host)?;
     input.port = port.unwrap_or_else(|| defaults.port.to_string());
@@ -465,20 +468,34 @@ fn fill_network(
         input.client_cert.secret = PasswordStorage::Keychain;
         secrets.set(SecretKind::ClientKeyPassphrase, Password::new(""));
     }
-    if let Some(handler) = ssh {
+    if let Some(handler) = handlers.proxy {
+        let login = proxy::StoredLogin {
+            user: stored.proxy_user.take(),
+            password: stored.proxy_password.take(),
+        };
+        input.proxy = proxy::proxy_input(handler, login, keychain, &mut secrets, notes);
+    }
+    if let Some(handler) = handlers.ssh {
         input.ssh = ssh_input(handler, stored, keychain, &mut secrets, notes)?;
     }
     Ok(secrets)
 }
 
-/// 켜진 네트워크 처리기를 본다. SSH 터널이면 돌려주고, TLS 처리기면 TLS 방식과 인증서 파일을 옮긴다(`tls` 모듈). 그 밖은
+/// 계정까지 옮겨야 하는 켜진 처리기.
+#[derive(Default)]
+struct Handlers<'a> {
+    ssh: Option<&'a Handler>,
+    proxy: Option<&'a Handler>,
+}
+
+/// 켜진 네트워크 처리기를 본다. SSH 터널과 프록시면 돌려주고, TLS 처리기면 TLS 방식과 인증서 파일을 옮긴다(`tls` 모듈). 그 밖은
 /// 가져오지 못한다. 네트워크 프로필을 쓰면 처리기 설정이 연결 파일에 없어 가져오지 못한다.
 fn network_handlers<'a>(
     source: &'a SourceConnection,
     takes_client_cert: bool,
     input: &mut ProfileInput,
     notes: &mut Vec<String>,
-) -> Result<Option<&'a Handler>, String> {
+) -> Result<Handlers<'a>, String> {
     let mut enabled = source
         .handlers
         .iter()
@@ -492,10 +509,12 @@ fn network_handlers<'a>(
             "The settings of the DBeaver network profile '{profile}' cannot be imported"
         ));
     }
-    let mut ssh = None;
+    let mut found = Handlers::default();
     for handler in enabled {
         if handler.id == "ssh_tunnel" {
-            ssh = Some(handler);
+            found.ssh = Some(handler);
+        } else if handler.id == proxy::PROXY_HANDLER {
+            found.proxy = Some(handler);
         } else if handler.id.to_lowercase().contains("ssl") {
             let settings = tls::tls_settings(source, handler, takes_client_cert, notes);
             input.tls = settings.kind;
@@ -509,7 +528,7 @@ fn network_handlers<'a>(
             ));
         }
     }
-    Ok(ssh)
+    Ok(found)
 }
 
 /// 켜진 점프 서버의 수. DBeaver 앱(`SSHUtils.loadHostConfigurations`)은 `jumpServer.count`(없으면 [`MAX_JUMPS`])까지

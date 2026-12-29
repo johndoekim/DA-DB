@@ -1,5 +1,5 @@
 //! 연결 목록 파일(`connections.toml`) 읽기와 쓰기. 연결과 폴더(형식 7, #73)를 담는다. 형식 8에서 로그인 방법(#181),
-//! 형식 9에서 클라이언트 인증서(#182)를, 형식 10에서 SSH 에이전트와 점프 서버(#183)를 더했다.
+//! 형식 9에서 클라이언트 인증서(#182)를, 형식 10에서 SSH 에이전트와 점프 서버(#183)를, 형식 11에서 프록시(#184)를 더했다.
 //!
 //! 호환 규칙: 칸을 더할 때마다 [`FORMAT_VERSION`]을 올린다. 이 앱보다 높은 버전이나 모르는 칸이 있는
 //! 파일은 읽지 않는다. 옛 빌드가 모르는 칸(예: 읽기 전용 표시)을 무시하고 연결하거나, 다시 저장하며
@@ -20,6 +20,7 @@ use crate::profile::{
     ConnectionId, ConnectionProfile, ConnectionTag, NetworkProfile, PasswordStorage, ProfileTarget,
     TlsKind,
 };
+use crate::proxy::{ProxyLoginProfile, ProxyProfile};
 use crate::ssh::{
     JumpProfile, JumpServers, JumpSlot, MAX_JUMPS, SshAuthKind, SshAuthProfile, SshProfile,
     SshServerProfile,
@@ -28,7 +29,7 @@ use crate::ssh::{
 /// 연결 목록 파일 이름.
 pub const CONNECTIONS_FILE: &str = "connections.toml";
 /// 이 빌드가 쓰는 파일 형식 버전.
-pub const FORMAT_VERSION: u32 = 10;
+pub const FORMAT_VERSION: u32 = 11;
 
 /// OS 설정 폴더 아래 이 앱의 폴더 이름.
 const APP_DIR: &str = "DA-DB";
@@ -226,6 +227,9 @@ struct ProfileRecord {
     /// 클라이언트 인증서(형식 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_cert: Option<ClientCertRecord>,
+    /// SOCKS5 프록시(형식 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyRecord>,
 }
 
 /// 네트워크 항목의 클라이언트 인증서 표. `tls = "disable"`에는 쓰지 않는다.
@@ -253,6 +257,47 @@ impl ClientCertRecord {
             key_file: PathBuf::from(clean_path(&self.key_file)),
             secret: self.secret,
         }
+    }
+}
+
+/// 네트워크 항목의 프록시 표. 로그인하지 않으면 `user`와 `secret`이 모두 없다.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyRecord {
+    host: String,
+    port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret: Option<PasswordStorage>,
+}
+
+impl ProxyRecord {
+    fn from_profile(proxy: &ProxyProfile) -> Self {
+        Self {
+            host: proxy.host.clone(),
+            port: proxy.port,
+            user: proxy.login.as_ref().map(|login| login.user.clone()),
+            secret: proxy.login.as_ref().map(|login| login.secret),
+        }
+    }
+
+    fn into_profile(self, number: usize) -> Result<ProxyProfile, LoadError> {
+        let login = match (self.user, self.secret) {
+            (None, None) => None,
+            (Some(user), Some(secret)) => Some(ProxyLoginProfile { user, secret }),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(LoadError::Format(tr_format!(
+                    "{number}번째 연결: proxy의 user와 secret은 함께 있거나 함께 없어야 합니다",
+                    "Connection {number}: proxy must have both user and secret, or neither"
+                )));
+            }
+        };
+        Ok(ProxyProfile {
+            host: self.host,
+            port: self.port,
+            login,
+        })
     }
 }
 
@@ -466,6 +511,7 @@ impl ProfileRecord {
             folder,
             ssh: profile.ssh().map(SshRecord::from_profile),
             client_cert: profile.client_cert().map(ClientCertRecord::from_profile),
+            proxy: profile.proxy().map(ProxyRecord::from_profile),
         };
         match &profile.target {
             ProfileTarget::Network(network) => {
@@ -516,13 +562,14 @@ impl ProfileRecord {
                 || self.tls.is_some()
                 || self.tls_ca_file.is_some()
                 || self.ssh.is_some()
-                || self.client_cert.is_some();
+                || self.client_cert.is_some()
+                || self.proxy.is_some();
             if network_fields {
                 return Err(format(tr!(
                     "path와 host를 함께 쓸 수 없습니다(파일 항목에는 host, port, login, user, \
-                     database, password, tls, ssh, client_cert가 없습니다)",
+                     database, password, tls, ssh, client_cert, proxy가 없습니다)",
                     "path and host cannot be used together (file entries have no host, port, \
-                     login, user, database, password, tls, ssh or client_cert)"
+                     login, user, database, password, tls, ssh, client_cert or proxy)"
                 )));
             }
             ProfileTarget::File {
@@ -532,7 +579,17 @@ impl ProfileRecord {
             let missing =
                 |field: &str| format(&tr_format!("{field} 항목이 없습니다", "{field} is missing"));
             let ssh = (self.ssh.map(|ssh| ssh.into_profile(number).map(Box::new))).transpose()?;
+            let proxy = (self
+                .proxy
+                .map(|proxy| proxy.into_profile(number).map(Box::new)))
+            .transpose()?;
             let host = self.host.ok_or_else(|| missing("host"))?;
+            if proxy.is_some() && host.starts_with('/') {
+                return Err(format(tr!(
+                    "소켓 경로(host)와 proxy를 함께 쓸 수 없습니다",
+                    "A socket path (host) and proxy cannot be used together"
+                )));
+            }
             if ssh.is_some() && host.starts_with('/') {
                 return Err(format(tr!(
                     "소켓 경로(host)와 ssh를 함께 쓸 수 없습니다",
@@ -575,6 +632,7 @@ impl ProfileRecord {
                 client_cert: (self.client_cert).map(|client| Box::new(client.into_profile())),
                 host,
                 ssh,
+                proxy,
                 port: self.port.ok_or_else(|| missing("port"))?,
                 database: self.database.ok_or_else(|| missing("database"))?,
             })
@@ -679,6 +737,9 @@ pub fn parse_connections(text: &str) -> Result<ConnectionList, LoadError> {
     }
     if version < 10 {
         refuse_ssh_additions(&table, version)?;
+    }
+    if version < 11 {
+        refuse_field(&table, version, "proxy")?;
     }
     if version == 1 {
         upgrade_v1(&mut table)?;
@@ -790,7 +851,7 @@ fn upgrade_v5(table: &mut toml::Table, version: i64) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// 비밀값을 두는 곳을 적는 칸(`password`, `ssh`와 그 점프 서버와 `client_cert`의 `secret`)은 저장 방식(`"keychain"`, `"ask"`)만 받는다. 다른
+/// 비밀값을 두는 곳을 적는 칸(`password`, `ssh`와 그 점프 서버와 `client_cert`와 `proxy`의 `secret`)은 저장 방식(`"keychain"`, `"ask"`)만 받는다. 다른
 /// 값이면 그 값을 담지 않은 문구로 거른다. 사용자가 비밀번호를 직접 써 넣은 경우 serde 오류("unknown variant
 /// `…`")가 그 값을 화면에 보이기 때문이다.
 fn check_secret_fields(table: &toml::Table) -> Result<(), LoadError> {
@@ -811,6 +872,7 @@ fn check_secret_fields(table: &toml::Table) -> Result<(), LoadError> {
                 tr!("client_cert의 secret", "client_cert secret"),
                 secret_of("client_cert"),
             ),
+            (tr!("proxy의 secret", "proxy secret"), secret_of("proxy")),
         ];
         for (field, value) in fields.into_iter().chain(jumps) {
             let valid = match value {
@@ -833,7 +895,7 @@ fn check_secret_fields(table: &toml::Table) -> Result<(), LoadError> {
 }
 
 /// 형식 `version`에 없던 칸(`field`)이 연결에 있으면 손으로 잘못 고친 파일이라 읽지 않는다. 그 칸(터널, 폴더, 로그인
-/// 방법, 클라이언트 인증서)을 무시하고 연결하거나, 다시 저장하며 지우는 일을 막는다.
+/// 방법, 클라이언트 인증서, 프록시)을 무시하고 연결하거나, 다시 저장하며 지우는 일을 막는다.
 fn refuse_field(table: &toml::Table, version: i64, field: &str) -> Result<(), LoadError> {
     let Some(toml::Value::Array(connections)) = table.get("connections") else {
         return Ok(());
@@ -1040,6 +1102,7 @@ mod tests {
     };
     use crate::client_cert::ClientCertProfile;
     use crate::folder::{ConnectionFolder, ConnectionList, FolderId};
+    use crate::proxy::{ProxyLoginProfile, ProxyProfile};
     use std::path::PathBuf;
 
     use dadb_core::{AccessMode, CommitMode, LoginMethod, TlsMode};
@@ -1088,6 +1151,7 @@ mod tests {
                 password,
                 tls: TlsMode::Disable,
                 client_cert: None,
+                proxy: None,
                 ssh: None,
             }),
             access: AccessMode::ReadWrite,
@@ -1221,7 +1285,7 @@ tls = "disable"
             (AccessMode::ReadWrite, ConnectionTag::Untagged)
         );
         let text = render_profiles(&parsed);
-        assert!(text.contains("version = 10"), "{text}");
+        assert!(text.contains("version = 11"), "{text}");
         assert!(text.contains(r#"access = "read-write""#), "{text}");
         assert!(text.contains(r#"tag = "none""#), "{text}");
     }
@@ -1289,13 +1353,13 @@ tls = "disable"
     fn version_5_file_is_auto_commit() {
         let current = render_profiles(&[profile(1, "연결", PasswordStorage::Ask)]);
         let v5 = current
-            .replace("version = 10", "version = 5")
+            .replace("version = 11", "version = 5")
             .replace("commit = \"auto\"\n", "");
 
         let parsed = parse_profiles(&v5).unwrap();
 
         assert_eq!(parsed[0].commit, CommitMode::Auto);
-        let with_field = current.replace("version = 10", "version = 5");
+        let with_field = current.replace("version = 11", "version = 5");
         let err = parse_profiles(&with_field).unwrap_err();
         assert!(matches!(err, LoadError::Format(_)), "{err:?}");
     }
@@ -1343,7 +1407,7 @@ tls = "disable"
 
         assert_eq!(tls_of(&parsed[0]), TlsMode::Disable);
         let text = render_profiles(&parsed);
-        assert!(text.contains("version = 10"), "{text}");
+        assert!(text.contains("version = 11"), "{text}");
         assert!(text.contains(r#"tls = "disable""#), "{text}");
         assert!(!text.contains("tls_ca_file"), "{text}");
     }
@@ -1475,7 +1539,7 @@ tls = "disable"
             text.lines().next(),
             Some("# DA-DB 연결 목록. 비밀번호는 이 파일에 없고 OS 키체인에 있습니다.")
         );
-        assert!(text.contains("version = 10"), "{text}");
+        assert!(text.contains("version = 11"), "{text}");
         assert!(text.contains(r#"password = "keychain""#), "{text}");
         assert!(text.contains(r#"password = "ask""#), "{text}");
         assert!(text.contains(r#"id = "1764000000000000001""#), "{text}");
@@ -1539,7 +1603,7 @@ tls = "disable"
         let text = render_connections(&list);
 
         assert_eq!(parse_connections(&text).unwrap(), list);
-        assert!(text.contains("version = 10"), "{text}");
+        assert!(text.contains("version = 11"), "{text}");
         let folders = text.find("[[folders]]").expect("폴더 표");
         assert!(folders < text.find("[[connections]]").unwrap(), "{text}");
         assert_eq!(
@@ -1646,7 +1710,7 @@ tls = "disable"
             other => panic!("형식 오류여야 한다: {other:?}"),
         };
 
-        let v8 = refused(&text.replace("version = 10", "version = 8"));
+        let v8 = refused(&text.replace("version = 11", "version = 8"));
         assert!(v8.contains("client_cert"), "{v8}");
         let off = refused(&text.replace("tls = \"require\"", "tls = \"disable\""));
         assert!(off.contains("client_cert"), "{off}");
@@ -1655,7 +1719,7 @@ tls = "disable"
         assert!(written.contains("client_cert"), "{written}");
         assert!(!written.contains("s3cr3t"), "{written}");
         // 앞 형식의 파일은 그대로 읽는다.
-        let v8 = render_profiles(&two_profiles()).replace("version = 10", "version = 8");
+        let v8 = render_profiles(&two_profiles()).replace("version = 11", "version = 8");
         assert_eq!(parse_profiles(&v8).unwrap(), two_profiles());
     }
 
@@ -1684,10 +1748,10 @@ tls = "disable"
 
     #[test]
     fn version_7_file_has_no_login() {
-        let v7 = render_profiles(&two_profiles()).replace("version = 10", "version = 7");
+        let v7 = render_profiles(&two_profiles()).replace("version = 11", "version = 7");
         assert_eq!(parse_profiles(&v7).unwrap(), two_profiles());
 
-        let v7 = render_profiles(&[windows_profile()]).replace("version = 10", "version = 7");
+        let v7 = render_profiles(&[windows_profile()]).replace("version = 11", "version = 7");
         let err = parse_profiles(&v7).unwrap_err();
         assert!(
             matches!(&err, LoadError::Format(text) if text == "1번째 연결: version 7 파일에는 \
@@ -1715,7 +1779,7 @@ tls = "disable"
 
     #[test]
     fn version_6_file_is_read_without_folders() {
-        let v6 = render_profiles(&two_profiles()).replace("version = 10", "version = 6");
+        let v6 = render_profiles(&two_profiles()).replace("version = 11", "version = 6");
 
         let list = parse_connections(&v6).unwrap();
 
@@ -1725,7 +1789,7 @@ tls = "disable"
 
     #[test]
     fn version_6_with_folder_fields_is_refused() {
-        let v6 = render_connections(&foldered()).replace("version = 10", "version = 6");
+        let v6 = render_connections(&foldered()).replace("version = 11", "version = 6");
         let err = parse_profiles(&v6).unwrap_err();
         assert!(
             matches!(&err, LoadError::Format(text) if text == "version 6 파일에는 folders 표가 \
@@ -1734,7 +1798,7 @@ tls = "disable"
         );
 
         let without_table = render_profiles(&two_profiles())
-            .replace("version = 10", "version = 6")
+            .replace("version = 11", "version = 6")
             .replace(
                 "commit = \"auto\"\n\n[[connections]]",
                 "commit = \"auto\"\nfolder = \"10\"\n\n[[connections]]",
@@ -1802,7 +1866,7 @@ tls = "disable"
             vec![profile(7, "로컬 PG", PasswordStorage::Keychain)]
         );
         let text = render_profiles(&parsed);
-        assert!(text.contains("version = 10"), "{text}");
+        assert!(text.contains("version = 11"), "{text}");
         assert!(!text.contains("path"), "{text}");
     }
 
@@ -1971,12 +2035,87 @@ user = "dev"
             Err(LoadError::Format(reason)) => reason,
             other => panic!("형식 오류여야 한다: {other:?}"),
         };
-        let text = render_profiles(&[jumping_profile()]).replace("version = 10", "version = 9");
+        let text = render_profiles(&[jumping_profile()]).replace("version = 11", "version = 9");
         assert!(refused(&text).contains("jumps"), "{}", refused(&text));
         let agent = v5_with("auth = \"agent\"").replace("version = 5", "version = 9");
         let agent = agent.replace("tag = ", "commit = \"auto\"\ntag = ");
         assert!(refused(&agent).contains("agent"), "{}", refused(&agent));
-        assert!(parse_profiles(&agent.replace("version = 9", "version = 10")).is_ok());
+        assert!(parse_profiles(&agent.replace("version = 9", "version = 11")).is_ok());
+    }
+
+    /// 프록시를 쓰는 연결(#184). SSH 터널과 함께 쓴 것과 계정이 없는 것.
+    fn proxied_profiles() -> [ConnectionProfile; 2] {
+        let with_proxy = |mut profile: ConnectionProfile, login| {
+            if let ProfileTarget::Network(network) = &mut profile.target {
+                network.proxy = Some(Box::new(ProxyProfile {
+                    host: "proxy.example.com".into(),
+                    port: 1080,
+                    login,
+                }));
+            }
+            profile
+        };
+        [
+            with_proxy(
+                jumping_profile(),
+                Some(ProxyLoginProfile {
+                    user: "socks".into(),
+                    secret: PasswordStorage::Keychain,
+                }),
+            ),
+            with_proxy(profile(9, "계정 없음", PasswordStorage::Ask), None),
+        ]
+    }
+
+    #[test]
+    fn proxies_round_trip() {
+        let text = render_profiles(&proxied_profiles());
+
+        assert_eq!(parse_profiles(&text).unwrap(), proxied_profiles(), "{text}");
+        assert!(!render_profiles(&two_profiles()).contains("proxy"));
+    }
+
+    /// 앞 형식의 파일에 있으면 읽지 않는다. 무시하고 연결하면 프록시를 거치지 않고 바로 나간다.
+    #[test]
+    fn misplaced_or_broken_proxies_are_refused() {
+        let text = render_profiles(&proxied_profiles());
+        let refused = |text: &str| match parse_profiles(text) {
+            Err(LoadError::Format(reason)) => reason,
+            other => panic!("형식 오류여야 한다: {other:?}"),
+        };
+
+        for (case, from, to) in [
+            ("앞 형식", "version = 11", "version = 10"),
+            ("사용자가 없다", "user = \"socks\"\n", ""),
+            (
+                "비밀번호를 두는 곳이 없다",
+                "user = \"socks\"\nsecret = \"keychain\"\n",
+                "user = \"socks\"\n",
+            ),
+            (
+                "모르는 칸",
+                "user = \"socks\"\n",
+                "user = \"socks\"\ntype = \"http\"\n",
+            ),
+        ] {
+            let changed = text.replacen(from, to, 1);
+            assert_ne!(changed, text, "{case}");
+            let reason = refused(&changed);
+            assert!(
+                reason.contains("proxy") || reason.contains("type"),
+                "{case}: {reason}"
+            );
+        }
+        // 비밀번호를 직접 적은 파일은 그 값을 보이지 않고 거른다.
+        let written = refused(&text.replace(
+            "user = \"socks\"\nsecret = \"keychain\"",
+            "user = \"socks\"\nsecret = \"s3cr3t\"",
+        ));
+        assert!(written.contains("proxy"), "{written}");
+        assert!(!written.contains("s3cr3t"), "{written}");
+        // 형식 10의 파일은 그대로 읽는다.
+        let v10 = render_profiles(&[jumping_profile()]).replace("version = 11", "version = 10");
+        assert_eq!(parse_profiles(&v10).unwrap(), [jumping_profile()]);
     }
 
     #[test]
@@ -2021,7 +2160,7 @@ user = "dev"
         let text = render_profiles(&profiles);
 
         assert_eq!(profiles[0].ssh(), None);
-        assert!(text.contains("version = 10"), "{text}");
+        assert!(text.contains("version = 11"), "{text}");
         assert_eq!(parse_profiles(&text).unwrap(), profiles);
     }
 

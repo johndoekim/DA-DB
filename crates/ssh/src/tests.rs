@@ -43,6 +43,7 @@ pub(crate) fn address(port: u16, auth: SshAuth) -> SshServer {
 
 pub(crate) fn config(port: u16, auth: SshAuth) -> SshConfig {
     SshConfig {
+        proxy: None,
         jumps: Vec::new(),
         server: address(port, auth),
     }

@@ -87,6 +87,7 @@ fn save_ssh_profile(
                 auth,
                 secret,
             }))),
+            proxy: None,
         }),
         access: AccessMode::ReadWrite,
         tag: ConnectionTag::Untagged,
@@ -95,6 +96,7 @@ fn save_ssh_profile(
     // 인증 방식에 맞는 칸만 쓰이므로 두 칸에 같은 값을 둔다.
     let typed = TypedSecrets {
         password: TypedPassword::Typed(DB_PASSWORD),
+        proxy_password: "",
         ssh_password: SSH_SECRET,
         ssh_passphrase: SSH_SECRET,
         client_key_passphrase: "",

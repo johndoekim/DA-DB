@@ -26,6 +26,7 @@ async fn tunnels_through(
     server: &SshServer,
 ) -> (Arc<dyn Tunnel>, Arc<dyn Tunnel>) {
     let config = SshConfig {
+        proxy: None,
         jumps: vec![jump.address(password_auth())],
         server: server.address_from_jump(key_auth("ed25519", "")).await,
     };

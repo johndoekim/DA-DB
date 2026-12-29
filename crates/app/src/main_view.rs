@@ -12,7 +12,7 @@ use dadb_config::{
 };
 use dadb_core::{
     AccessMode, CommandOutcome, CommitMode, ConnectError, ConnectionConfig, Driver, HostKey,
-    MessageTail, QueryError, SqlDialect, SshConfig, SshFailure, Text, TransactionStatus,
+    MessageTail, QueryError, SqlDialect, SshFailure, Text, TransactionStatus, TunnelConfig,
     changes_session, plural, statements_to_run, tr, tr_format,
 };
 use gpui_kit::component::button::{Button, ButtonVariants, DropdownButton};
@@ -376,8 +376,8 @@ enum CloseStep {
 struct ConnectRequest {
     driver: Arc<dyn Driver>,
     config: ConnectionConfig,
-    /// SSH 터널을 쓰면 그 설정.
-    ssh: Option<SshConfig>,
+    /// SSH 터널이나 프록시를 쓰면 그 설정.
+    tunnel: Option<TunnelConfig>,
     label: ConnectLabel,
     key: LiveKey,
     /// 연결을 시작하면 이 연결을 쓰게 할 탭(연결을 누를 때 고른 탭).
@@ -398,7 +398,7 @@ impl ConnectRequest {
         Self {
             driver,
             config: profile.config(secrets),
-            ssh: profile.ssh_config(secrets),
+            tunnel: profile.tunnel_config(secrets),
             label: ConnectLabel::of(key, profile),
             key,
             tab: None,
@@ -413,10 +413,7 @@ impl ConnectRequest {
     }
 
     fn path(&self) -> ConnectPath {
-        match self.ssh {
-            Some(_) => ConnectPath::Ssh,
-            None => ConnectPath::Direct,
-        }
+        ConnectPath::of(self.tunnel.as_ref())
     }
 }
 
@@ -971,7 +968,7 @@ impl MainView {
             let request = ConnectRequest {
                 driver: Arc::clone(driver),
                 config,
-                ssh: None,
+                tunnel: None,
                 label,
                 key: LiveKey::Probe(index),
                 tab: (index == 0).then_some(tab),
@@ -2854,17 +2851,17 @@ impl MainView {
             self.attach_tab(tab, Some(key), window, cx);
         }
         self.sync_tabs(cx);
-        let tunnel = request.ssh.clone().map(|config| TunnelRequest {
+        let tunnel = request.tunnel.clone().map(|config| TunnelRequest {
             opener: Arc::clone(&self.tunnels),
             config,
         });
         diagnostics::record(Event::Connecting {
             connection: generation,
             driver: request.driver.id(),
-            via: if tunnel.is_some() {
-                Via::SshTunnel
-            } else {
-                Via::Direct
+            via: match request.path() {
+                ConnectPath::Direct => Via::Direct,
+                ConnectPath::Proxy => Via::Proxy,
+                ConnectPath::Ssh => Via::SshTunnel,
             },
         });
         let connecting = cx.spawn_in(window, async move |this, cx| {
@@ -5264,6 +5261,7 @@ mod tests {
     mod paste;
     mod pinned;
     mod plan;
+    mod proxy;
     mod range;
     mod release;
     mod reuse;
@@ -5629,6 +5627,7 @@ mod tests {
                     tls: TlsMode::Prefer,
                     client_cert: None,
                     ssh: None,
+                    proxy: None,
                 }),
                 access: AccessMode::ReadWrite,
                 tag: ConnectionTag::Untagged,
@@ -5876,6 +5875,7 @@ mod tests {
                 },
                 client_cert: None,
                 ssh: None,
+                proxy: None,
             }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
@@ -9828,6 +9828,7 @@ mod tests {
                 tls: TlsMode::Prefer,
                 client_cert: None,
                 ssh: None,
+                proxy: None,
             }),
             access: AccessMode::ReadWrite,
             tag: ConnectionTag::Untagged,
