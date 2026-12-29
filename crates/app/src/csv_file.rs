@@ -281,7 +281,8 @@ mod tests {
     use std::path::PathBuf;
 
     use dadb_core::{
-        ColumnKind, CsvSeparator, EmptyFields, IdentityValues, ImportColumn, ImportPlan, SqlDialect,
+        ColumnKind, CsvSeparator, EmptyFields, IdentityValues, ImportColumn, ImportPlan,
+        SqlDialect, TextInBinary,
     };
 
     use super::{CsvSource, FileEncoding, FileError, FirstLine, read_head, start};
@@ -304,12 +305,14 @@ mod tests {
                     kind: ColumnKind::Int,
                     field: 0,
                     limit: None,
+                    text: TextInBinary::default(),
                 },
                 ImportColumn {
                     name: "name".into(),
                     kind: ColumnKind::Text,
                     field: 1,
                     limit: None,
+                    text: TextInBinary::default(),
                 },
             ],
             width: 2,

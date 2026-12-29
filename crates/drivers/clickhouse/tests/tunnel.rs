@@ -109,7 +109,7 @@ async fn cancel_an_open_result(editor: &ConnectionConfig, tree: &ConnectionConfi
     let cancel = editor.cancel_handle();
     cancel.reset();
     {
-        // 다 받지 않고 멈추면 길의 버퍼를 모두 채운다.
+        // 다 받지 않고 멈추면 길의 버퍼를 모두 채운다. 서버는 64 MB인 묶음 하나를 보내다 막힌다.
         let big = "SELECT number, repeat('x', 1000) FROM numbers(100000000000)";
         let Execution::Rows(mut stream) = editor.execute(big).await.expect("실행되어야 한다")
         else {
@@ -137,8 +137,7 @@ async fn cancel_an_open_result(editor: &ConnectionConfig, tree: &ConnectionConfi
         assert!(matches!(end, Err(QueryError::Cancelled)), "{end:?}");
         assert!(tree_took < CANCEL_LIMIT, "{tree_took:?}");
         assert!(cancel_took < CANCEL_LIMIT, "{cancel_took:?}");
-        // 막힌 서버의 답을 1초까지 기다린다.
-        assert!(end_took < CANCEL_LIMIT * 2, "{end_took:?}");
+        assert!(end_took < CANCEL_LIMIT, "{end_took:?}");
     }
     cancel.reset();
     assert_eq!(all_rows(&mut *editor, "SELECT 1").await.len(), 1);

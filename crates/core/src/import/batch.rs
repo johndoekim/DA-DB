@@ -93,6 +93,16 @@ pub enum IdentityValues {
     FromFile,
 }
 
+/// 바이너리 열에 온 글자를 어떻게 할지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextInBinary {
+    /// 넣지 않는다. 글자를 어느 인코딩의 바이트로 넣을지 알 수 없다.
+    #[default]
+    Refused,
+    /// 그 글의 바이트를 넣는다. 보낸 열이 바이트를 담는 타입(`ClickHouse`의 `String`)이라 원래 바이트 그대로다.
+    ItsBytes,
+}
+
 /// 값을 넣을 테이블 열.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportColumn {
@@ -104,6 +114,8 @@ pub struct ImportColumn {
     pub field: usize,
     /// 담을 수 있는 값의 범위. 넘는 값을 서버가 거절하면 `None`이다.
     pub limit: Option<ValueLimit>,
+    /// 바이너리 열일 때 다른 DB에서 온 글자를 어떻게 할지.
+    pub text: TextInBinary,
 }
 
 /// 무엇을 어디에 넣을지.
@@ -418,6 +430,11 @@ impl ImportWriter {
     ) -> Result<Option<ImportBatch>, RowError> {
         self.push_row(number, zone, |plan, column| {
             let value = row.get(column.field).unwrap_or(&Value::Null);
+            if let (Value::Text(text), ColumnKind::Bytes, TextInBinary::ItsBytes) =
+                (value, column.kind, column.text)
+            {
+                return Ok(Cow::Owned(Value::Bytes(text.as_bytes().into())));
+            }
             copy_value(value, column.kind, plan.dialect, zone).map_err(|error| {
                 let mut text = String::new();
                 value.write_plain(&mut text, zone);
@@ -515,6 +532,7 @@ fn shortened(text: &str) -> Box<str> {
 mod tests {
     use super::{
         EmptyFields, IdentityValues, ImportColumn, ImportPlan, ImportWriter, RowError, RowProblem,
+        TextInBinary,
     };
     use crate::edit::EditValueError;
     use crate::export::CsvSeparator;
@@ -531,6 +549,7 @@ mod tests {
             kind,
             field,
             limit: None,
+            text: TextInBinary::default(),
         };
         ImportPlan {
             schema: "s".into(),

@@ -1,6 +1,6 @@
 //! 파일을 넣을 테이블(#169): 값을 넣을 수 있는 열과, 실패했을 때 되돌릴 수 있는지.
 
-use super::batch::ImportColumn;
+use super::batch::{ImportColumn, TextInBinary};
 use super::limit::ValueLimit;
 use crate::catalog::{ColumnFill, ColumnSource, Nullability, RelationDetails};
 use crate::result::{ColumnInfo, ColumnKind};
@@ -41,6 +41,7 @@ impl TargetColumn {
             kind: self.kind,
             field,
             limit: self.limit,
+            text: TextInBinary::default(),
         }
     }
 }

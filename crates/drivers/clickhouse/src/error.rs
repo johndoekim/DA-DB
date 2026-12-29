@@ -70,7 +70,7 @@ pub(crate) fn cut_reason(end: Option<End>) -> BoxError {
     match end {
         Some(End::Cut(Some(err))) => err.into(),
         Some(End::Bad(bad)) => bad.into(),
-        Some(End::Whole | End::Cut(None)) | None => tr!(
+        Some(End::Whole | End::Cut(None) | End::HungUp) | None => tr!(
             "서버가 답을 마치지 않고 연결을 끊었습니다",
             "The server closed the connection before finishing its response"
         )

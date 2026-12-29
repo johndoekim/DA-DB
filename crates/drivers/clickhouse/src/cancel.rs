@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 use crate::client::{Client, Failure, Param};
 use crate::endpoint::Endpoint;
-use crate::exchange::Unblock;
+use crate::exchange::HangUp;
 use crate::request::Login;
 
 /// 취소 전체 시간 제한. 세션은 나가 있는 취소를 최대 5초 기다린 뒤 다음 문장을 보내므로 그보다 짧게 둔다.
@@ -40,7 +40,7 @@ const ACCESS_DENIED: i32 = 497;
 const STILL_RUNNING: i32 = 216;
 
 /// 서버가 취소를 받은 뒤 문장의 답을 기다리는 시간. 넘으면 소켓을 닫고 취소된 것으로 본다. 서버는 외부 테이블을 읽는 동안처럼
-/// 바로 멈추지 못할 때가 있다.
+/// 바로 멈추지 못할 때가 있다. 소켓을 먼저 닫았으면 서버가 취소를 받았다는 답을 이만큼 기다린다.
 const GRACE: Duration = Duration::from_secs(1);
 
 /// 문장을 멈추는 연결을 여는 데 필요한 것. 비밀번호는 로그인 머리에 있고 `Debug`에 나오지 않는다.
@@ -128,8 +128,8 @@ struct Now {
     query: Option<Arc<str>>,
     /// 서버가 취소를 처리한 때.
     killed: Option<Instant>,
-    /// 결과를 받는 중이면 막힌 것을 푸는 길.
-    blocked: Option<Unblock>,
+    /// 결과를 받는 중이면 그 소켓을 닫는 길.
+    result: Option<HangUp>,
 }
 
 /// 연결 하나의 취소 핸들.
@@ -161,7 +161,7 @@ impl ClickHouseCancelHandle {
         self.now.send_replace(Now {
             query: Some(query.into()),
             killed: None,
-            blocked: None,
+            result: None,
         });
         let running = Running {
             handle: Arc::clone(self),
@@ -187,8 +187,8 @@ impl ClickHouseCancelHandle {
         if let Ok(stopped) = tokio::time::timeout(PROMPT, &mut stop).await {
             stopped?;
         } else {
-            if let Some(blocked) = &self.now.borrow().blocked {
-                blocked.now();
+            if let Some(result) = &self.now.borrow().result {
+                result.now();
             }
             stop.await?;
         }
@@ -236,27 +236,36 @@ impl Running {
         self.on_server = false;
     }
 
-    /// 결과가 오기 시작했다. 취소가 막힌 것을 풀 수 있게 한다.
-    pub(crate) fn receives(&self, blocked: Unblock) {
-        self.handle
-            .now
-            .send_modify(|now| now.blocked = Some(blocked));
+    /// 결과가 오기 시작했다. 취소가 소켓을 닫을 수 있게 한다.
+    pub(crate) fn receives(&self, result: HangUp) {
+        self.handle.now.send_modify(|now| now.result = Some(result));
         if self.handle.was_requested()
-            && let Some(blocked) = &self.handle.now.borrow().blocked
+            && let Some(result) = &self.handle.now.borrow().result
         {
-            blocked.now();
+            result.now();
         }
     }
 
     /// 서버가 취소를 받고도 [`GRACE`] 동안 답이 없을 때 돌아온다. 취소가 없으면 돌아오지 않는다.
     pub(crate) async fn unanswered(&self) {
+        let at = self.killed().await;
+        tokio::time::sleep_until(at + GRACE).await;
+    }
+
+    /// 취소가 소켓을 닫은 뒤, 서버가 취소를 받았다고 [`GRACE`] 안에 답했는지.
+    pub(crate) async fn stopped(&self) -> bool {
+        tokio::time::timeout(GRACE, self.killed()).await.is_ok()
+    }
+
+    /// 서버가 취소를 처리한 때. 그때까지 기다린다.
+    async fn killed(&self) -> Instant {
         let mut now = self.handle.now.subscribe();
         let killed = match now.wait_for(|now| now.killed.is_some()).await {
             Ok(now) => now.killed,
             Err(_) => None,
         };
         match killed {
-            Some(at) => tokio::time::sleep_until(at + GRACE).await,
+            Some(at) => at,
             None => std::future::pending().await,
         }
     }

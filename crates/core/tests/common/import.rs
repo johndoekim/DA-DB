@@ -7,8 +7,8 @@ use std::time::Instant;
 use dadb_core::{
     CommitMode, Connection, CsvSeparator, EditTransaction, EmptyFields, Execution, FixedOffset,
     IdentityValues, ImportBatch, ImportColumn, ImportPlan, ImportWriter, QueryError, ResultRows,
-    SqlDialect, StatementGuard, TextTable, TransactionStatus, Value, ValueLimit, csv_sample,
-    match_fields, write_field, write_name,
+    SqlDialect, StatementGuard, TextInBinary, TextTable, TransactionStatus, Value, ValueLimit,
+    csv_sample, match_fields, write_field, write_name,
 };
 use read::read;
 
@@ -241,6 +241,7 @@ pub async fn plan(
                     kind: column.kind,
                     field: field?,
                     limit: ValueLimit::of(&column.db_type, dialect),
+                    text: TextInBinary::default(),
                 })
             })
             .collect(),

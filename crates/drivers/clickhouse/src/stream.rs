@@ -54,7 +54,7 @@ impl<'c> RowStream<'c> {
         running: Running,
         rows: Rows,
     ) -> Result<Self, QueryError> {
-        running.receives(exchange.unblock());
+        running.receives(exchange.hang_up());
         let mut stream = Self {
             conn,
             exchange,
@@ -89,6 +89,7 @@ impl<'c> RowStream<'c> {
         loop {
             match piece {
                 Some(piece) => self.rows.feed(piece),
+                None if self.exchange.hung_up() => return self.hung_up().await,
                 None => return self.ended(),
             }
             if self.rows.held() >= goal {
@@ -99,6 +100,17 @@ impl<'c> RowStream<'c> {
                 Err(_) => return,
             }
         }
+    }
+
+    /// 취소가 소켓을 닫았다. 서버가 답하지 않았으면 결과를 버릴 때 다시 멈추라고 한다. 어디서 버려도 된다.
+    async fn hung_up(&mut self) {
+        if let Some(running) = &self.running
+            && running.stopped().await
+            && let Some(running) = self.running.take()
+        {
+            running.over();
+        }
+        self.progress = Progress::Failed(QueryError::Cancelled);
     }
 
     fn ended(&mut self) {

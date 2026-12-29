@@ -1,4 +1,4 @@
-//! DB 간 복사(#170): 네 DB의 모든 짝을 실제 서버로 옮겨 본다. Docker가 필요하다.
+//! DB 간 복사(#170): 다섯 DB의 모든 짝을 실제 서버로 옮겨 본다. Docker가 필요하다.
 //!
 //! DB마다 같은 행을 그 DB의 글로 직접 넣은 `src`가 있다. 어느 DB에서 옮겨 와도 `dst`는 자기 `src`와 같아야 한다.
 
@@ -6,9 +6,13 @@
     feature = "postgres",
     feature = "mysql",
     feature = "sqlite",
-    feature = "sqlserver"
+    feature = "sqlserver",
+    feature = "clickhouse"
 ))]
 
+#[path = "../../clickhouse/tests/common/mod.rs"]
+#[allow(dead_code, reason = "드라이버 시험의 도우미를 일부만 쓴다")]
+mod clickhouse;
 #[path = "../../../core/tests/common/import.rs"]
 #[allow(dead_code, reason = "가져오기 시험의 도우미를 일부만 쓴다")]
 mod import;
@@ -86,8 +90,9 @@ async fn postgres() -> (ContainerAsync<Postgres>, Place) {
     (container, place)
 }
 
-/// 드라이버가 생기면(#185의 6단계) 채운다.
-const NO_CLICKHOUSE: &str = "";
+/// [`content`]가 준 행에서 `at`과 `moment`의 자리.
+const AT: usize = 6;
+const MOMENT: usize = 10;
 
 /// `src`와 `dst`의 열. 이름은 어디서나 같다.
 fn columns(place: &Place) -> &'static str {
@@ -112,7 +117,13 @@ fn columns(place: &Place) -> &'static str {
              made DATE, at DATETIME(6), seen TIME(6), ok BOOL, bin VARBINARY(20),
              moment TIMESTAMP NULL, code CHAR(36), doc JSON"
         }
-        SqlDialect::ClickHouse => NO_CLICKHOUSE,
+        SqlDialect::ClickHouse => {
+            "id Int32 PRIMARY KEY, name Nullable(String), big Nullable(Int64),
+             price Nullable(Decimal(10, 2)), ratio Nullable(Float64), made Nullable(Date),
+             at Nullable(DateTime64(6, 'Asia/Seoul')), seen Nullable(Time64(6)),
+             ok Nullable(Bool), bin Nullable(String), moment Nullable(DateTime('Asia/Seoul')),
+             code Nullable(UUID), doc Nullable(String)"
+        }
     }
 }
 
@@ -121,15 +132,16 @@ fn rows(place: &Place) -> String {
     let (n, [bin, empty], on, off) = match place.dialect {
         SqlDialect::Postgres => ("", ["'\\x00ff'", "'\\x'"], "true", "false"),
         SqlDialect::SqlServer => ("N", ["0x00ff", "0x"], "1", "0"),
-        SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
-            ("", ["X'00ff'", "X''"], "1", "0")
-        }
+        SqlDialect::MySql | SqlDialect::Sqlite => ("", ["X'00ff'", "X''"], "1", "0"),
+        SqlDialect::ClickHouse => ("", ["x'00ff'", "x''"], "true", "false"),
     };
-    // `MySQL`의 글은 역슬래시를 두 번 쓰고, `TIMESTAMP`는 세션의 시간대로 쓴다.
+    // `MySQL`과 `ClickHouse`의 글은 역슬래시를 두 번 쓴다. 시점은 `MySQL`은 세션의, `ClickHouse`는 열의 시간대로 쓴다.
     let (slash, [moment, midnight]) = match (place.dialect, place.name) {
-        (SqlDialect::MySql, "MySQL") => ("\\\\", ["2026-01-05 09:30:00", "2026-01-01 00:00:00"]),
+        (SqlDialect::MySql, "MySQL") | (SqlDialect::ClickHouse, _) => {
+            ("\\\\", ["2026-01-05 09:30:00", "2026-01-01 00:00:00"])
+        }
         (SqlDialect::MySql, _) => ("\\\\", ["2026-01-05 00:30:00", "2025-12-31 15:00:00"]),
-        (SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse, _) => {
+        (SqlDialect::Postgres | SqlDialect::Sqlite, _) => {
             ("\\", ["2026-01-05 09:30:00+09", "2026-01-01 00:00:00+09"])
         }
         (SqlDialect::SqlServer, _) => (
@@ -213,7 +225,7 @@ fn plan(
         .iter()
         .filter_map(|column| {
             let field = fields.iter().find(|field| field.name == column.name)?;
-            let fit = field.fit(column.kind);
+            let fit = field.fit(column, dialect);
             assert!(
                 !matches!(fit, CopyFit::Blocked(_)),
                 "{field:?} → {:?}: {fit:?}",
@@ -278,11 +290,12 @@ async fn copy(from: &mut Place, into: &mut Place) {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_pair_keeps_the_values() {
     let db = sqlite::Db::new("");
-    let ((_pg, pg), my, maria, ms) = tokio::join!(
+    let ((_pg, pg), my, maria, ms, ch) = tokio::join!(
         postgres(),
         mysql::start(mysql::Server::MySql(mysql::MYSQL_LATEST)),
         mysql::start(mysql::Server::MariaDb(mysql::MARIADB_LATEST)),
         sqlserver::start(sqlserver::MAIN),
+        clickhouse::start(clickhouse::LATEST),
     );
     let mut places = [
         pg,
@@ -310,6 +323,12 @@ async fn every_pair_keeps_the_values() {
             schema: "dbo",
             conn: sqlserver::connect(&ms.config().await).await,
         },
+        Place {
+            name: "ClickHouse",
+            dialect: SqlDialect::ClickHouse,
+            schema: "default",
+            conn: clickhouse::connect(&ch.config().await).await,
+        },
     ];
     // 두 서버의 세션 시간대가 달라도 `TIMESTAMP`는 같은 시점으로 옮겨져야 한다.
     for (place, zone) in [(1, "+09:00"), (2, "+00:00")] {
@@ -326,10 +345,16 @@ async fn every_pair_keeps_the_values() {
             };
             copy(from, into).await;
             let (copied, mut expected) = (content(into, "dst").await, content(into, "src").await);
-            // SQLite의 열은 시점을 담지 않아 `MySQL`에서 보이던 시각이 그대로 간다.
-            if (from.dialect, into.dialect) == (SqlDialect::MySql, SqlDialect::Sqlite) {
+            // SQLite의 열은 시점을 담지 않아 원본에서 보이던 시각이 그대로 간다. `MySQL`의 `TIMESTAMP`에는 오프셋이 없고,
+            // `ClickHouse`에는 시간대가 없는 시각이 없다.
+            let as_shown = match (from.dialect, into.dialect) {
+                (SqlDialect::MySql, SqlDialect::Sqlite) => Some(MOMENT),
+                (SqlDialect::ClickHouse, SqlDialect::Sqlite) => Some(AT),
+                _ => None,
+            };
+            if let Some(column) = as_shown {
                 for (expected, source) in expected.iter_mut().zip(content(from, "src").await) {
-                    *expected = with_moment_of(expected, &source);
+                    *expected = with_value_of(expected, &source, column);
                 }
             }
             assert_eq!(copied.len(), expected.len());
@@ -341,7 +366,7 @@ async fn every_pair_keeps_the_values() {
                     ));
                 }
             }
-            let clear = format!("DELETE FROM {}.dst", into.schema);
+            let clear = format!("DELETE FROM {}.dst WHERE 1 = 1", into.schema);
             command(into, &clear).await;
         }
     }
@@ -352,12 +377,11 @@ async fn every_pair_keeps_the_values() {
     unfit_values_are_found(my).await;
 }
 
-/// `row`의 `moment` 자리에 `source`의 것을 둔다.
-fn with_moment_of(row: &str, source: &str) -> String {
-    const MOMENT: usize = 10;
-    let moment = source.split('|').nth(MOMENT).expect("열이 13개다");
+/// `row`의 `column`번째 자리에 `source`의 것을 둔다.
+fn with_value_of(row: &str, source: &str, column: usize) -> String {
+    let value = source.split('|').nth(column).expect("열이 13개다");
     let mut values: Vec<&str> = row.split('|').collect();
-    values[MOMENT] = moment;
+    values[column] = value;
     values.join("|")
 }
 
@@ -394,9 +418,11 @@ async fn own_types_survive(pg: &mut Place) {
     assert_eq!(shown(&read(pg.conn.as_mut(), same).await), ["2"]);
 
     // 쿼리는 쓴 그대로 실행하므로 읽지 못하는 열이 있다.
+    let mut text = target_columns(&columns, dialect).remove(0);
+    text.kind = ColumnKind::Text;
     let blocked: Vec<Box<str>> = CopyField::of_query(columns.columns(), dialect)
         .into_iter()
-        .filter(|field| field.fit(ColumnKind::Text) == CopyFit::Blocked(CopyBlock::NeedsText))
+        .filter(|field| field.fit(&text, dialect) == CopyFit::Blocked(CopyBlock::NeedsText))
         .map(|field| field.name)
         .collect();
     assert!(blocked.contains(&"mac".into()), "{blocked:?}");

@@ -35,9 +35,6 @@ const SIP: usize = 1024 * 1024;
 /// 쉬는 동안 받아 두는 상한. 앱이 결과를 열어 두는 5분 동안은 30 MB쯤이다.
 const HOARD: usize = 64 * 1024 * 1024;
 
-/// [`Unblock`]한 뒤에 받아 두는 상한.
-const UNBLOCKED: usize = 2 * HOARD;
-
 /// 응답이 끝난 모양.
 #[derive(Debug)]
 pub(crate) enum End {
@@ -47,6 +44,8 @@ pub(crate) enum End {
     Cut(Option<io::Error>),
     /// HTTP로 읽을 수 없다.
     Bad(BadResponse),
+    /// 취소가 소켓을 닫았다([`HangUp`]).
+    HungUp,
 }
 
 /// 다음 요청에 다시 쓸 수 있는 연결.
@@ -65,7 +64,7 @@ struct Shared {
     arrived: Notify,
     /// 읽는 작업을 깨운다. 자료를 가져갔다.
     taken: Notify,
-    /// 읽는 작업을 멈춘다. 받는 쪽이 버렸다.
+    /// 읽는 작업을 멈춘다. 받는 쪽이 버렸거나 취소가 소켓을 닫는다.
     dropped: Notify,
 }
 
@@ -77,23 +76,25 @@ struct State {
     held: usize,
     end: Option<End>,
     idle: Option<Idle>,
-    /// 앱이 당기지 않아도 받는다.
-    unblocked: bool,
 }
 
-/// 앱이 당기지 않는 동안에도 서버가 보내는 것을 받게 한다. 보내다 막힌 문장은 멈추라는 요청을 받아도 막힌 것이 풀려야 멈춘다.
-pub(crate) struct Unblock(Arc<Shared>);
+/// 결과를 받던 소켓을 닫는 길. 보내다 막힌 문장은 멈추라는 요청을 받아도 막힌 것이 풀려야 멈춘다. 남은 것을 받아서 풀면 서버가 묶음
+/// 하나(수십 MB일 수 있다)를 다 보낸 뒤에야 멈춰, 느린 회선에서는 취소가 몇 초씩 걸린다.
+pub(crate) struct HangUp(Arc<Shared>);
 
-impl std::fmt::Debug for Unblock {
+impl std::fmt::Debug for HangUp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Unblock")
+        f.write_str("HangUp")
     }
 }
 
-impl Unblock {
+impl HangUp {
+    /// 소켓을 닫는다. 받아 둔 자료는 남고, 이미 끝난 응답은 그대로다.
     pub(crate) fn now(&self) {
-        self.0.lock().unblocked = true;
-        self.0.taken.notify_one();
+        self.0.put(|state| {
+            state.end.get_or_insert(End::HungUp);
+        });
+        self.0.dropped.notify_one();
     }
 }
 
@@ -159,8 +160,13 @@ impl Exchange {
         self.0.lock().end.take()
     }
 
-    pub(crate) fn unblock(&self) -> Unblock {
-        Unblock(Arc::clone(&self.0))
+    pub(crate) fn hang_up(&self) -> HangUp {
+        HangUp(Arc::clone(&self.0))
+    }
+
+    /// 취소가 소켓을 닫았는지.
+    pub(crate) fn hung_up(&self) -> bool {
+        matches!(self.0.lock().end, Some(End::HungUp))
     }
 
     /// 응답이 끝난 연결. 다시 쓸 수 없으면 `None`이다.
@@ -197,11 +203,8 @@ impl Shared {
     /// 더 읽어도 될 때까지 기다린다. 앱이 당기지 않아 [`PATIENCE`]가 지났으면 그래도 받을 크기를 준다.
     async fn room(&self) -> usize {
         loop {
-            let (held, enough) = {
-                let state = self.lock();
-                (state.held, if state.unblocked { UNBLOCKED } else { ENOUGH })
-            };
-            if held < enough {
+            let held = self.lock().held;
+            if held < ENOUGH {
                 return 0;
             }
             let taken = tokio::time::timeout(PATIENCE, self.taken.notified()).await;
@@ -409,6 +412,36 @@ mod tests {
         drop(exchange);
 
         assert_eq!(far.read(&mut [0; 8]).await.unwrap(), 0);
+    }
+
+    /// 취소가 소켓을 닫으면 서버의 막힌 보내기가 바로 끝난다. 받아 둔 것은 남는다.
+    #[tokio::test]
+    async fn hanging_up_ends_a_blocked_sender() {
+        let (exchange, mut far) = exchange(b"");
+        answer(&mut far, "HTTP/1.1 200 OK\r\n\r\nabc").await;
+        assert_eq!(exchange.next().await.unwrap(), b"abc");
+        let sending = tokio::spawn(async move { while far.write_all(&[7; 1000]).await.is_ok() {} });
+
+        exchange.hang_up().now();
+        sending.await.unwrap();
+
+        while let Some(piece) = exchange.next().await {
+            assert!(piece.iter().all(|byte| *byte == 7));
+        }
+        assert!(exchange.hung_up());
+        assert!(exchange.idle().is_none());
+    }
+
+    /// 다 받은 응답은 취소가 늦게 닿아도 온전하다.
+    #[tokio::test]
+    async fn hanging_up_late_changes_nothing() {
+        let (exchange, mut far) = exchange(b"");
+        answer(&mut far, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab").await;
+        assert_eq!(exchange.next().await.unwrap(), b"ab");
+        assert_eq!(exchange.next().await, None);
+
+        exchange.hang_up().now();
+        assert!(matches!(exchange.end(), Some(End::Whole)));
     }
 
     /// 앱이 당기지 않으면 다 받지 않지만, 서버가 끊지 않을 만큼은 계속 받는다.

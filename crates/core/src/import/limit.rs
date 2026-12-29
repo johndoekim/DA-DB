@@ -173,7 +173,7 @@ const UINT256_MAX: &str =
     "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 
 /// `Nullable(…)`처럼 감싼 것을 벗긴 타입.
-fn plain_type(type_name: &str) -> &str {
+pub(super) fn plain_type(type_name: &str) -> &str {
     let mut name = type_name.trim();
     loop {
         let inner = ["Nullable(", "LowCardinality("]

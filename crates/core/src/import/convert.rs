@@ -196,6 +196,8 @@ fn goes_as_is(value: &Value, kind: ColumnKind, dialect: SqlDialect) -> bool {
         (Value::Float(number), ColumnKind::Decimal) => {
             !number.is_nan() || dialect != SqlDialect::Sqlite
         }
+        // `String`은 바이트를 담는다. 다른 DB의 글자 열은 담지 못한다.
+        (Value::Bytes(_), ColumnKind::Text) => dialect == SqlDialect::ClickHouse,
         // SQLite의 `TRUE`는 1이다. 숫자 친화도인 `BOOLEAN` 열은 종류를 알 수 없어 글자 열로 온다.
         (Value::Bool(_), _) => dialect == SqlDialect::Sqlite && kind != ColumnKind::Bytes,
         _ => false,

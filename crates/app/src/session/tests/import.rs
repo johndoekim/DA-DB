@@ -2,7 +2,7 @@
 
 use dadb_core::{
     ColumnKind, CommitMode, CsvSeparator, EmptyFields, FixedOffset, IdentityValues, ImportColumn,
-    ImportPlan, ImportWriter, SqlDialect, TransactionStatus, csv_sample,
+    ImportPlan, ImportWriter, SqlDialect, TextInBinary, TransactionStatus, csv_sample,
 };
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, channel};
 
@@ -28,6 +28,7 @@ fn plan(dialect: SqlDialect) -> ImportPlan {
             kind: ColumnKind::Int,
             field: 0,
             limit: None,
+            text: TextInBinary::default(),
         }],
         width: 1,
         empty: EmptyFields::default(),
