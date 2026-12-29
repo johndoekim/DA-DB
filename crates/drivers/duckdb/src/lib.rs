@@ -40,15 +40,23 @@ pub use engine::ENGINE_VERSION;
 
 use crate::cancel::{CancelMarks, DuckDbCancelHandle};
 use crate::connection::DuckDbConnection;
+use crate::engine::Engine;
 
 /// 연결 시간 제한. 다른 드라이버와 같다. 응답하지 않는 네트워크 드라이브의 파일에서 걸린다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 엔진 라이브러리를 부르는 데 줄 시간. 60 MB 파일을 디스크에서 읽고 백신이 검사하는 첫 번에만 걸린다. 느린 PC에서 이 시간이
+/// [`CONNECT_TIMEOUT`]에 들어가면 멀쩡한 파일을 "연결 시간 초과"로 알리게 되어 따로 잰다.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 연결 스레드의 이름.
 const THREAD_NAME: &str = "dadb-duckdb";
 
 /// 새 파일을 만드는 스레드의 이름.
 const CREATE_THREAD_NAME: &str = "dadb-duckdb-create";
+
+/// 엔진 라이브러리를 부르는 스레드의 이름.
+const LOAD_THREAD_NAME: &str = "dadb-duckdb-load";
 
 /// 연결 스레드의 스택 크기. 엔진은 깊게 겹친 식을 재귀로 읽는다. Rust 기본값(2 MiB)은 엔진이 스스로 두는 깊이 한도(1,000)에 닿기
 /// 전에 넘칠 수 있다. 쓰지 않은 스택은 주소만 잡고 메모리를 쓰지 않는다.
@@ -87,6 +95,7 @@ impl Driver for DuckDbDriver {
         let Target::File(file) = &config.target else {
             return Err(ConnectError::UnsupportedTarget);
         };
+        load_engine().await?;
         let (path, access) = (file.path.clone(), config.access);
         let marks = Arc::new(CancelMarks::default());
         let (requests, queue) = mpsc::channel();
@@ -135,6 +144,9 @@ impl Driver for DuckDbDriver {
     /// 빈 DB 파일을 만든다. 파일 일은 블로킹이라 따로 스레드에서 한다. 응답하지 않는 네트워크 드라이브에서는 연결과 같은
     /// 시간에 포기한다.
     async fn create_file(&self, path: &Path) -> Result<(), CreateFileError> {
+        load_engine()
+            .await
+            .map_err(|err| CreateFileError::Io(Box::new(err)))?;
         let path = path.to_owned();
         let (done, waiting) = oneshot::channel();
         thread::Builder::new()
@@ -153,6 +165,32 @@ impl Driver for DuckDbDriver {
             })?
             .map_err(|err| CreateFileError::Io(Box::new(err)))?
     }
+}
+
+/// 엔진 라이브러리를 부른다. 이미 불렀으면 바로 끝난다. 디스크를 읽는 일이라 따로 스레드에서 한다.
+async fn load_engine() -> Result<(), ConnectError> {
+    if Engine::is_loaded() {
+        return Ok(());
+    }
+    let (done, waiting) = oneshot::channel();
+    thread::Builder::new()
+        .name(LOAD_THREAD_NAME.into())
+        .spawn(move || {
+            let _ = done.send(open::engine().map(drop));
+        })
+        .map_err(unreachable)?;
+    tokio::time::timeout(LOAD_TIMEOUT, waiting)
+        .await
+        .map_err(|_| {
+            unreachable(io::Error::new(
+                io::ErrorKind::TimedOut,
+                tr!(
+                    "DuckDB 라이브러리를 불러오는 시간 초과",
+                    "Loading the DuckDB library timed out"
+                ),
+            ))
+        })?
+        .map_err(unreachable)?
 }
 
 /// 파일을 열어 보지 못한 연결 실패(경로를 바꾸지 못함, 스레드를 띄우지 못함, 시간 초과).

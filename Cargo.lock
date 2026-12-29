@@ -1981,6 +1981,7 @@ version = "0.1.0-beta.1"
 dependencies = [
  "dadb-core",
  "dadb-driver-clickhouse",
+ "dadb-driver-duckdb",
  "dadb-driver-mysql",
  "dadb-driver-postgres",
  "dadb-driver-sqlite",

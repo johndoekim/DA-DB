@@ -1,4 +1,4 @@
-//! DB 간 복사(#170): 다섯 DB의 모든 짝을 실제 서버로 옮겨 본다. Docker가 필요하다.
+//! DB 간 복사(#170): 여섯 DB의 모든 짝을 실제 서버로 옮겨 본다. Docker가 필요하다.
 //!
 //! DB마다 같은 행을 그 DB의 글로 직접 넣은 `src`가 있다. 어느 DB에서 옮겨 와도 `dst`는 자기 `src`와 같아야 한다.
 
@@ -7,12 +7,16 @@
     feature = "mysql",
     feature = "sqlite",
     feature = "sqlserver",
-    feature = "clickhouse"
+    feature = "clickhouse",
+    feature = "duckdb"
 ))]
 
 #[path = "../../clickhouse/tests/common/mod.rs"]
 #[allow(dead_code, reason = "드라이버 시험의 도우미를 일부만 쓴다")]
 mod clickhouse;
+#[path = "../../duckdb/tests/common/mod.rs"]
+#[allow(dead_code, reason = "드라이버 시험의 도우미를 일부만 쓴다")]
+mod duckdb;
 #[path = "../../../core/tests/common/import.rs"]
 #[allow(dead_code, reason = "가져오기 시험의 도우미를 일부만 쓴다")]
 mod import;
@@ -126,7 +130,7 @@ fn columns(place: &Place) -> &'static str {
         }
         SqlDialect::DuckDb => {
             "id INTEGER PRIMARY KEY, name VARCHAR, big BIGINT, price DECIMAL(10, 2), ratio DOUBLE,
-             made DATE, at TIMESTAMP, seen TIME, ok BOOLEAN, bin BLOB, moment TIMESTAMPTZ,
+             made DATE, \"at\" TIMESTAMP, seen TIME, ok BOOLEAN, bin BLOB, moment TIMESTAMPTZ,
              code UUID, doc JSON"
         }
     }
@@ -195,8 +199,13 @@ async fn content(place: &mut Place, relation: &str) -> Vec<String> {
         SqlDialect::SqlServer => "SWITCHOFFSET(moment, '+09:00')",
         _ => "moment",
     };
+    // `DuckDB`에서는 예약어다.
+    let at = match place.dialect {
+        SqlDialect::DuckDb => "\"at\"",
+        _ => "at",
+    };
     let sql = format!(
-        "SELECT id, name, big, price, ratio, made, at, seen, ok, bin, {moment}, code, doc \
+        "SELECT id, name, big, price, ratio, made, {at}, seen, ok, bin, {moment}, code, doc \
          FROM {}.{relation} ORDER BY id",
         place.schema
     );
@@ -296,6 +305,7 @@ async fn copy(from: &mut Place, into: &mut Place) {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_pair_keeps_the_values() {
     let db = sqlite::Db::new("");
+    let duck = duckdb::Db::new("").await;
     let ((_pg, pg), my, maria, ms, ch) = tokio::join!(
         postgres(),
         mysql::start(mysql::Server::MySql(mysql::MYSQL_LATEST)),
@@ -334,6 +344,12 @@ async fn every_pair_keeps_the_values() {
             dialect: SqlDialect::ClickHouse,
             schema: "default",
             conn: clickhouse::connect(&ch.config().await).await,
+        },
+        Place {
+            name: "DuckDB",
+            dialect: SqlDialect::DuckDb,
+            schema: "main",
+            conn: duckdb::connect(&duck.config()).await,
         },
     ];
     // 두 서버의 세션 시간대가 달라도 `TIMESTAMP`는 같은 시점으로 옮겨져야 한다.

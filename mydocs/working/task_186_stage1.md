@@ -36,7 +36,10 @@
 
 ## 3. 테스트와 확인 결과
 
-@RESULT@
+| 확인 | 결과 |
+|---|---|
+| `cargo test --workspace`(Windows) | 통과. 5단계까지 마친 코드로 한 번에 돌렸다(수치는 [최종 보고서](../report/task_186_report.md)) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 통과 |
 
 ## 4. 피드백과 반영
 

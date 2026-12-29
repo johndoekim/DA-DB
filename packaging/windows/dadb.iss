@@ -55,6 +55,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#ExeFile}"; DestDir: "{app}"; DestName: "DA-DB.exe"; Flags: ignoreversion
+; DuckDB에 처음 연결할 때 실행 파일 옆에서 부른다(#186).
+Source: "{#DuckDbFile}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#TextDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#TextDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 

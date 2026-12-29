@@ -178,7 +178,7 @@ last_verified: 2026-12-24
 - [#183](https://github.com/johndoekim/DA-DB/issues/183) SSH 에이전트와 점프 서버(끝. `~/.ssh/config`는 읽지 않음)
 - [#184](https://github.com/johndoekim/DA-DB/issues/184) SOCKS 프록시(끝. SOCKS5만)
 - [#185](https://github.com/johndoekim/DA-DB/issues/185) ClickHouse 드라이버(끝. 셀 편집과 화면에서 테이블 만들기·고치기는 넣지 않음)
-- [#186](https://github.com/johndoekim/DA-DB/issues/186) DuckDB 드라이버
+- [#186](https://github.com/johndoekim/DA-DB/issues/186) DuckDB 드라이버(끝. 파일만. 메모리 DB와 MotherDuck은 넣지 않음)
 - [#187](https://github.com/johndoekim/DA-DB/issues/187) 지원 DB 더 고르기(Snowflake 등)
 - [#188](https://github.com/johndoekim/DA-DB/issues/188) 단축키 바꾸기
 - [#189](https://github.com/johndoekim/DA-DB/issues/189) 글자 크기, 날짜·숫자 형식, 테마 고르기

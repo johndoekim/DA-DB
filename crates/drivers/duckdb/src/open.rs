@@ -46,10 +46,15 @@ pub(crate) fn open(path: &Path, access: AccessMode) -> Result<Session, ConnectEr
     Ok(session)
 }
 
+/// 엔진을 부른다. 이미 불렀으면 그것을 돌려준다.
+pub(crate) fn engine() -> Result<&'static Engine, ConnectError> {
+    let library = library::path().map_err(unreachable)?;
+    Engine::load(&library).map_err(|err| load_error(&err, &library))
+}
+
 /// 엔진을 부르고 `path`를 연다. 파일이 없으면 엔진이 만든다.
 pub(crate) fn start(path: &Path, access: AccessMode) -> Result<Session, ConnectError> {
-    let library = library::path().map_err(unreachable)?;
-    let engine = Engine::load(&library).map_err(|err| load_error(&err, &library))?;
+    let engine = engine()?;
     let name = path.to_str().ok_or_else(|| {
         rejected(tr!(
             "파일 경로에 읽을 수 없는 글자가 있습니다",

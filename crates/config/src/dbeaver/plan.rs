@@ -40,12 +40,14 @@ struct Database {
     blank_user: &'static str,
     /// 트랜잭션이 있는지. 없으면 유형의 수동 커밋을 옮기지 않는다.
     transactions: bool,
+    /// 파일 DB의 JDBC 주소에서 파일 경로 앞에 붙는 글. 네트워크 DB는 비었다.
+    file_url: &'static str,
 }
 
-/// 확인한 출처: 설치된 DBeaver 25.3.2의 `plugin.xml`(PostgreSQL, MySQL, SQLite, SQL Server, ClickHouse 확장), 옛 SQLite 연결은 DBeaver
-/// 문서의 `generic`/`sqlite_jdbc`. 같은 프로토콜의 다른 DB(TimescaleDB, MariaDB, Azure SQL, Babelfish 등)는 이 드라이버로
+/// 확인한 출처: 설치된 DBeaver 25.3.2의 `plugin.xml`(PostgreSQL, MySQL, SQLite, SQL Server, ClickHouse, Generic 확장), 옛 SQLite 연결은
+/// DBeaver 문서의 `generic`/`sqlite_jdbc`. 같은 프로토콜의 다른 DB(TimescaleDB, MariaDB, Azure SQL, Babelfish 등)는 이 드라이버로
 /// 확인하지 않아 넣지 않는다.
-const DATABASES: [Database; 5] = [
+const DATABASES: [Database; 6] = [
     Database {
         providers: &["postgresql"],
         drivers: &["postgres-jdbc", "postgresql"],
@@ -53,6 +55,7 @@ const DATABASES: [Database; 5] = [
         name: "PostgreSQL",
         blank_user: "",
         transactions: true,
+        file_url: "",
     },
     Database {
         providers: &["mysql"],
@@ -61,6 +64,7 @@ const DATABASES: [Database; 5] = [
         name: "MySQL",
         blank_user: "",
         transactions: true,
+        file_url: "",
     },
     Database {
         providers: &["sqlite", "generic"],
@@ -69,6 +73,7 @@ const DATABASES: [Database; 5] = [
         name: "SQLite",
         blank_user: "",
         transactions: true,
+        file_url: "jdbc:sqlite:",
     },
     Database {
         providers: &["sqlserver", "mssql"],
@@ -86,6 +91,7 @@ const DATABASES: [Database; 5] = [
         name: "SQL Server",
         blank_user: "",
         transactions: true,
+        file_url: "",
     },
     Database {
         // 확장이 생기기 전의 연결은 `generic`이다.
@@ -95,8 +101,21 @@ const DATABASES: [Database; 5] = [
         name: "ClickHouse",
         blank_user: "default",
         transactions: false,
+        file_url: "",
+    },
+    Database {
+        providers: &["generic"],
+        drivers: &["duckdb_jdbc"],
+        id: "duckdb",
+        name: "DuckDB",
+        blank_user: "",
+        transactions: true,
+        file_url: "jdbc:duckdb:",
     },
 ];
+
+/// 파일 자리에 적은 파일이 아닌 것: 메모리 DB(`:memory:`)와 원격 `DuckDB`(`md:`, `motherduck:`).
+const NOT_FILES: [&str; 3] = [":memory:", "md:", "motherduck:"];
 
 /// 사용자와 비밀번호로 로그인하는 인증 방식.
 const PASSWORD_AUTH_MODELS: [&str; 2] = ["native", "sqlserver_database"];
@@ -133,6 +152,12 @@ const BUILTIN_TYPES: [BuiltinType; 3] = [
         auto_commit: false,
     },
 ];
+
+/// 원격 주소에는 토큰이 들어 있을 수 있어 적힌 것을 보이지 않는다.
+const NOT_FILE_REASON: Text = Text::new(
+    "파일이 아닌 DB(메모리, MotherDuck)는 지원하지 않습니다",
+    "Databases that are not files (in-memory, MotherDuck) are not supported",
+);
 
 pub(super) const DUPLICATE_NOTE: Text = Text::new(
     "같은 이름의 연결이 있습니다. 선택하면 이름에 번호를 붙입니다",
@@ -436,10 +461,13 @@ fn build(
                     source
                         .url
                         .as_deref()
-                        .and_then(|url| url.strip_prefix("jdbc:sqlite:"))
+                        .and_then(|url| url.strip_prefix(database.file_url))
                         .map(str::to_owned)
                 })
                 .unwrap_or_default();
+            if NOT_FILES.iter().any(|start| input.path.starts_with(start)) {
+                return Err(NOT_FILE_REASON.get().to_owned());
+            }
         }
         TargetForm::Network(defaults) => {
             secrets = fill_network(

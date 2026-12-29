@@ -36,7 +36,7 @@ impl Db {
         DuckDbDriver
             .create_file(&path)
             .await
-            .unwrap_or_else(|err| panic!("DB 파일을 만들어야 한다: {err}"));
+            .unwrap_or_else(|err| panic!("DB 파일을 만들어야 한다: {err:?}"));
         let db = Self { dir, path };
         let mut conn = connect(&db.config()).await;
         run_all(conn.as_mut(), setup).await;
@@ -65,7 +65,7 @@ pub async fn connect(config: &ConnectionConfig) -> Box<dyn Connection> {
     DuckDbDriver
         .connect(config)
         .await
-        .unwrap_or_else(|err| panic!("연결되어야 한다: {err}"))
+        .unwrap_or_else(|err| panic!("연결되어야 한다: {err:?}"))
 }
 
 /// 연결이 거절된 오류.

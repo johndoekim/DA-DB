@@ -68,6 +68,11 @@ unsafe impl Sync for Engine {}
 static ENGINE: Mutex<Option<&'static Engine>> = Mutex::new(None);
 
 impl Engine {
+    /// 이미 불렀는지. 다른 스레드가 부르는 중이면 아직 아니다.
+    pub(crate) fn is_loaded() -> bool {
+        ENGINE.try_lock().is_ok_and(|loaded| loaded.is_some())
+    }
+
     /// `library` 파일을 부른다. 이미 불렀으면 그것을 돌려준다.
     pub(crate) fn load(library: &Path) -> Result<&'static Self, LoadError> {
         let mut loaded = ENGINE.lock().unwrap_or_else(PoisonError::into_inner);

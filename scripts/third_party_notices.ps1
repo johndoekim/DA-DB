@@ -18,6 +18,8 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $Target = 'x86_64-pc-windows-msvc'
 $Output = Join-Path $root 'packaging/THIRD-PARTY-NOTICES.txt'
+# 함께 배포하는 DuckDB 엔진의 버전. 올릴 때는 packaging/licenses/duckdb.txt도 그 태그의 LICENSE와 third_party/*/LICENSE로 바꾼다.
+$DuckDb = 'v2.0.1'
 
 # 라이선스 글이 빠진 크레이트와 packaging/licenses/의 글. 그 프로젝트의 저장소에서 크레이트를 낸 커밋의 파일이다.
 # mac은 저장소에도 파일이 없어, 크레이트가 허락한 둘(MIT, Apache-2.0) 가운데 저작권 줄이 필요 없는 Apache-2.0을 쓴다.
@@ -134,6 +136,7 @@ DA-DB 제3자 소프트웨어 고지
 DA-DB에는 아래 소프트웨어가 들어 있다. 각각의 저작권은 그 저작권자에게 있고, 뒤에 붙인 라이선스를 따른다.
 고치지 않고 썼다. 소스는 https://crates.io/crates/<이름>/<버전> 에서 받을 수 있다.
 
+DuckDB $DuckDb(duckdb.dll)은 공식 배포본을 고치지 않고 함께 넣었다. 소스는 https://github.com/duckdb/duckdb/tree/$DuckDb 에서 받을 수 있다.
 SQLite(libsqlite3-sys에 들어 있다)는 저작권이 없는 공개 소프트웨어다(https://sqlite.org/copyright.html).
 아이콘은 Lucide(gpui-kit-assets에 들어 있다)다.
 
@@ -142,11 +145,14 @@ $line
 $line
 
 Rust 표준 라이브러리: MIT OR Apache-2.0
+DuckDB ${DuckDb}: MIT(안에 든 것의 라이선스는 뒤에 함께 붙였다)
 
 "@.Replace("`r`n", "`n"))
   foreach ($package in $packages) { [void]$out.Append("$($package.Name) $($package.Version): $($package.License)`n") }
   $rust = Format-LicenseText (Get-Content -LiteralPath (Join-Path $root 'packaging/licenses/rust.txt') -Raw)
   [void]$out.Append("`n$line`nRust 표준 라이브러리`n$line`n`n$rust`n")
+  $duck = Format-LicenseText (Get-Content -LiteralPath (Join-Path $root 'packaging/licenses/duckdb.txt') -Raw)
+  [void]$out.Append("`n$line`nDuckDB $DuckDb 와 그 안에 든 소프트웨어`n$line`n`n$duck`n")
   foreach ($text in $users.Keys) { [void]$out.Append("`n$line`n$($users[$text] -join ', ')`n$line`n`n$text`n") }
   $out.ToString()
 }
