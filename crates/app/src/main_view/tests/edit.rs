@@ -126,6 +126,16 @@ pub(super) fn wait_editing(
     cell.unwrap()
 }
 
+/// 고칠 수 있는지 확인한다는 알림이 다른 알림으로 바뀔 때까지 기다려 그 글을 돌려준다.
+fn wait_answer(cx: &mut TestAppContext, handle: AnyWindowHandle) -> String {
+    let mut notice = String::new();
+    settle(cx, |cx| {
+        notice = wait_notice(cx, handle);
+        notice != EDIT_CHECKING_TEXT.get()
+    });
+    notice
+}
+
 /// 편집기에 든 글.
 pub(super) fn editor_value(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<String> {
     cx.update_window(handle, |_, window, cx| {
@@ -426,7 +436,7 @@ fn multiline_value_points_to_value_panel(cx: &mut TestAppContext) {
 
     press(cx, handle, "f2");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_MULTILINE_TEXT.get());
+    assert_eq!(wait_answer(cx, handle), EDIT_MULTILINE_TEXT.get());
     assert_eq!(editing(cx, &view), None);
 }
 
@@ -588,7 +598,7 @@ fn marking_over_limit_is_refused(cx: &mut TestAppContext) {
 
     press(cx, handle, "delete");
 
-    assert_eq!(wait_notice(cx, handle), EDIT_LIMIT_TEXT.get());
+    assert_eq!(wait_answer(cx, handle), EDIT_LIMIT_TEXT.get());
     assert_eq!(edit_count(cx, &view), 0);
 }
 
