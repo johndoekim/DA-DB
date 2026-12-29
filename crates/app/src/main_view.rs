@@ -5442,9 +5442,10 @@ mod tests {
     }
 
     /// `done`이 참이 될 때까지 GPUI 작업을 돌린다. 다른 스레드의 일은 `run_until_parked`가 기다리지
-    /// 않으므로 실제 시간으로 잠깐씩 쉬며 되풀이한다(최대 5초).
+    /// 않으므로 실제 시간으로 잠깐씩 쉬며 되풀이한다(최대 20초). 빠른지 보는 제한이 아니라 멈춘 시험을
+    /// 끝내는 제한이다. 진짜 프로세스를 띄우는 시험은 PC가 바쁘면 5초를 넘는다(#224).
     fn settle(cx: &mut TestAppContext, done: impl FnMut(&mut TestAppContext) -> bool) {
-        settle_within(cx, Duration::from_secs(5), done);
+        settle_within(cx, Duration::from_secs(20), done);
     }
 
     /// [`settle`]과 같고 최대 `limit`까지 기다린다. 일이 큰 경우(10만 행을 끝까지 받기)에 쓴다.
@@ -6640,7 +6641,7 @@ mod tests {
         let start = Instant::now();
         while !state.executed.lock().unwrap().iter().any(|s| s == sql) {
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(20),
                 "{sql}이 실행되어야 한다"
             );
             std::thread::sleep(Duration::from_millis(5));
@@ -6769,6 +6770,8 @@ mod tests {
         );
 
         assert_eq!(query_state(cx, &view), QueryState::ReadOnlyBlocked);
+        // 막는 것은 바로 보이고, 취소는 다른 스레드로 나간다.
+        settle(cx, |_| state.cancels.load(Ordering::SeqCst) > 0);
         assert_eq!(state.cancels.load(Ordering::SeqCst), 1);
     }
 
@@ -9741,8 +9744,9 @@ mod tests {
     /// 취소를 눌렀는데 작은 결과가 그 사이 끝나면 "취소 중"에 머물지 않고 정상 결과로 끝난다.
     #[gpui_kit::test]
     fn cancel_when_small_result_ends_shows_result(cx: &mut TestAppContext) {
-        let (handle, view, _, _fx) = connected(cx);
+        let (handle, view, state, _fx) = connected(cx);
         type_and_run(cx, handle, &view, "fake rows 10");
+        wait_executing(&state, "fake rows 10");
         view.update(cx, |view, cx| {
             view.results(cx).update(cx, ResultPanel::cancel);
         });

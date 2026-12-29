@@ -183,6 +183,7 @@ last_verified: 2026-12-24
 - [#188](https://github.com/johndoekim/DA-DB/issues/188) 단축키 바꾸기
 - [#189](https://github.com/johndoekim/DA-DB/issues/189) 글자 크기, 날짜·숫자 형식, 테마 고르기
 - [#190](https://github.com/johndoekim/DA-DB/issues/190) macOS와 Linux 배포본
+- [#224](https://github.com/johndoekim/DA-DB/issues/224) 의존성 검사와 시험 제한 시간 고치기(끝. 목록에 없던 것이고 #183의 CI를 보다가 찾았다)
 
 ## DBeaver와의 차이 배치 (2026-12)
 
