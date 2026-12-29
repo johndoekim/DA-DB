@@ -29,6 +29,17 @@ pub(super) fn menu_texts(
     handle: AnyWindowHandle,
     id: impl Into<ElementId>,
 ) -> Vec<String> {
+    let items = open_menu(cx, handle, id);
+    press(cx, handle, "escape");
+    items
+}
+
+/// [`menu_texts`]와 같고 메뉴를 열어 둔다.
+pub(super) fn open_menu(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    id: impl Into<ElementId>,
+) -> Vec<String> {
     let id = id.into();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -36,29 +47,26 @@ pub(super) fn menu_texts(
     })
     .unwrap();
     cx.run_until_parked();
-    let items = cx
-        .update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let scope = window.within("popup-menu");
-            let mut texts = (0usize..40)
-                .map(|ix| {
-                    let item = scope.try_find(ix);
-                    // 나누는 줄은 이름이 없다.
-                    item.as_ref()
-                        .and_then(|item| item.label())
-                        .filter(|label| !label.is_empty())
-                        .unwrap_or(LINE)
-                        .to_owned()
-                })
-                .collect::<Vec<_>>();
-            // 마지막 항목 뒤에는 아무것도 없다.
-            let last = texts.iter().rposition(|text| text != LINE);
-            texts.truncate(last.map_or(0, |last| last + 1));
-            texts
-        })
-        .unwrap();
-    press(cx, handle, "escape");
-    items
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let scope = window.within("popup-menu");
+        let mut texts = (0usize..40)
+            .map(|ix| {
+                let item = scope.try_find(ix);
+                // 나누는 줄은 이름이 없다.
+                item.as_ref()
+                    .and_then(|item| item.label())
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(LINE)
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        // 마지막 항목 뒤에는 아무것도 없다.
+        let last = texts.iter().rposition(|text| text != LINE);
+        texts.truncate(last.map_or(0, |last| last + 1));
+        texts
+    })
+    .unwrap()
 }
 
 /// 다시 연결하는 순간 옛 트리 연결에 나가 있던 조회는 취소되고, 옛 모델과 함께 버려진다. 새 트리는 그 조회를

@@ -11049,20 +11049,24 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// 행 `id`를 오른쪽 클릭하고 메뉴에서 이름이 `label`인 항목을 누른다.
+    /// 행 `id`를 오른쪽 클릭하고 메뉴에서 이름이 `label`인 항목을 누른다. 이름을 읽은 그 메뉴에서 누른다. 닫고 다시 열면 그사이
+    /// 연결 뒤의 조회가 끝나 항목이 늘고, 다른 항목을 누르게 된다.
     fn menu_named(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
         id: impl Into<ElementId>,
         label: &str,
     ) {
-        let id = id.into();
-        let labels = tree_gaps::menu_texts(cx, handle, id.clone());
+        let labels = tree_gaps::open_menu(cx, handle, id);
         let item = labels
             .iter()
             .position(|item| item == label)
             .unwrap_or_else(|| panic!("메뉴에 {label}이 없다: {labels:?}"));
-        menu_item(cx, handle, id, item);
+        cx.update_window(handle, |_, window, cx| {
+            window.within("popup-menu").click(item, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 
     fn calls(state: &FakeState, call: &str) -> usize {
