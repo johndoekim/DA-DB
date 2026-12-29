@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use super::convert::{CopyValueError, copy_value};
 use super::csv::{CsvField, CsvRecord, Quoting};
+use super::limit::{OutOfRange, ValueLimit};
 use super::value::read_import_value;
 use crate::edit::EditValueError;
 use crate::export::{CsvEncoding, Escapes, insert_prefix, write_literal};
@@ -101,6 +102,8 @@ pub struct ImportColumn {
     pub kind: ColumnKind,
     /// 이은 파일의 칸(0부터).
     pub field: usize,
+    /// 담을 수 있는 값의 범위. 넘는 값을 서버가 거절하면 `None`이다.
+    pub limit: Option<ValueLimit>,
 }
 
 /// 무엇을 어디에 넣을지.
@@ -261,6 +264,19 @@ pub enum RowProblem {
         text: Box<str>,
         /// 까닭.
         error: CopyValueError,
+    },
+    /// 열의 범위를 넘는다. 서버가 거절하지 않고 다른 값으로 넣는 DB에서 앱이 막은 것이다.
+    #[error("{}", tr_format!(
+        "{column} 열에 넣을 수 없는 값입니다: `{text}`. {error}",
+        "This value cannot go into column {column}: `{text}`. {error}"
+    ))]
+    Range {
+        /// 테이블의 열.
+        column: Box<str>,
+        /// 화면에 보이는 값. 길면 자른다.
+        text: Box<str>,
+        /// 담을 수 있는 범위.
+        error: OutOfRange,
     },
 }
 
@@ -429,7 +445,7 @@ impl ImportWriter {
         let start = sql.len();
         for (index, column) in self.plan.columns.iter().enumerate() {
             sql.push(if index == 0 { '(' } else { ',' });
-            match value(&self.plan, column) {
+            match value(&self.plan, column).and_then(|value| within_limit(value, column, zone)) {
                 Ok(value) => write_literal(
                     sql,
                     &value,
@@ -459,6 +475,26 @@ impl ImportWriter {
     }
 }
 
+/// 열이 담을 수 있는 값만 돌려준다.
+fn within_limit<'v>(
+    value: Cow<'v, Value>,
+    column: &ImportColumn,
+    zone: &dyn UtcOffsetSource,
+) -> Result<Cow<'v, Value>, RowProblem> {
+    match column.limit.map_or(Ok(()), |limit| limit.check(&value)) {
+        Ok(()) => Ok(value),
+        Err(error) => {
+            let mut text = String::new();
+            value.write_plain(&mut text, zone);
+            Err(RowProblem::Range {
+                column: column.name.clone(),
+                text: shortened(&text),
+                error,
+            })
+        }
+    }
+}
+
 fn empty_batch(head: &str) -> ImportBatch {
     ImportBatch {
         sql: head.to_owned(),
@@ -484,6 +520,7 @@ mod tests {
     use crate::export::CsvSeparator;
     use crate::import::convert::CopyValueError;
     use crate::import::csv::csv_sample;
+    use crate::import::limit::ValueLimit;
     use crate::result::ColumnKind;
     use crate::sql_check::SqlDialect::{self, MySql, Postgres, SqlServer, Sqlite};
     use crate::value::{FixedOffset, Value};
@@ -493,6 +530,7 @@ mod tests {
             name: name.into(),
             kind,
             field,
+            limit: None,
         };
         ImportPlan {
             schema: "s".into(),
@@ -523,6 +561,54 @@ mod tests {
             last.map_or_else(String::new, |batch| batch.sql().to_owned()),
             full,
         ))
+    }
+
+    /// 서버가 조용히 바꿔 넣을 값은 묶음에 넣지 않고 줄과 범위를 알린다.
+    #[test]
+    fn values_beyond_the_limit_are_told_with_their_line() {
+        let mut plan = plan(SqlDialect::ClickHouse);
+        plan.columns.truncate(1);
+        plan.columns[0].field = 0;
+        plan.columns[0].limit = ValueLimit::of("UInt8", SqlDialect::ClickHouse);
+        plan.width = 1;
+        let mut writer = ImportWriter::new(plan);
+        let records = csv_sample("255\n256\n\"7\"\n", CsvSeparator::Comma, usize::MAX, true);
+        let told: Vec<Option<String>> = records
+            .iter()
+            .map(|record| {
+                let pushed = writer.push(record, &FixedOffset::UTC);
+                pushed.err().map(|error| format!("{}: {error}", error.line))
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                None,
+                Some(
+                    "2: id 열에 넣을 수 없는 값입니다: `256`. 0부터 255까지의 정수만 넣을 수 있습니다"
+                        .to_owned()
+                ),
+                None
+            ]
+        );
+        let batch = writer.finish().expect("두 줄이 남는다");
+        assert!(
+            batch.sql().ends_with("VALUES (255), (7)"),
+            "{}",
+            batch.sql()
+        );
+
+        // 다른 DB에서 읽은 값도 같다.
+        let mut plan = self::plan(SqlDialect::ClickHouse);
+        plan.columns.truncate(1);
+        plan.columns[0].field = 0;
+        plan.columns[0].limit = ValueLimit::of("UInt8", SqlDialect::ClickHouse);
+        let mut writer = ImportWriter::new(plan);
+        let refused = writer.push_values(&[Value::Int(-1)], 1, &FixedOffset::UTC);
+        assert!(matches!(
+            refused.expect_err("음수는 담지 못한다").problem,
+            RowProblem::Range { .. }
+        ));
     }
 
     #[test]

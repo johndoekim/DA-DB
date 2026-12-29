@@ -27,6 +27,7 @@ fn plan(dialect: SqlDialect) -> ImportPlan {
             name: "id".into(),
             kind: ColumnKind::Int,
             field: 0,
+            limit: None,
         }],
         width: 1,
         empty: EmptyFields::default(),

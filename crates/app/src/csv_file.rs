@@ -303,11 +303,13 @@ mod tests {
                     name: "id".into(),
                     kind: ColumnKind::Int,
                     field: 0,
+                    limit: None,
                 },
                 ImportColumn {
                     name: "name".into(),
                     kind: ColumnKind::Text,
                     field: 1,
+                    limit: None,
                 },
             ],
             width: 2,

@@ -435,7 +435,7 @@ pub trait Connection: Send {
     /// 다른 세션의 쿼리를 취소하거나 세션을 끊는다(#175). 번호와 연결한 때가 모두 `key`와 같을 때만 한다.
     ///
     /// 서버에 알리고 돌아온다. 되돌릴 일이 많은 세션은 그 뒤에도 한동안 남는다. [`Connection::session_tools`]가
-    /// [`SessionTools::End`]면 [`SessionStop::Cancel`]을 부르지 않는다.
+    /// [`SessionTools::End`]면 [`SessionStop::Cancel`]을, [`SessionTools::Cancel`]이면 [`SessionStop::End`]를 부르지 않는다.
     ///
     /// # Errors
     ///

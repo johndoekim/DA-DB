@@ -28,6 +28,7 @@ fn plan(field: usize) -> ImportPlan {
             name: "id".into(),
             kind: ColumnKind::Int,
             field,
+            limit: None,
         }],
         width: fake_columns().len(),
         empty: EmptyFields::default(),

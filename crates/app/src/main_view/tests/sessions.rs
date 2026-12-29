@@ -364,6 +364,17 @@ fn sql_server_only_disconnects(cx: &mut TestAppContext) {
     assert_eq!(labels, ["세션 끊기…", "─", "SQL 복사"]);
 }
 
+/// `ClickHouse`에는 쿼리와 따로 있는 세션이 없다.
+#[gpui_kit::test]
+fn clickhouse_only_cancels(cx: &mut TestAppContext) {
+    let screen = Screen::sessions(cx, SqlDialect::ClickHouse);
+    click(cx, screen.handle, cell_id(0, 1));
+    assert!(!exists(cx, screen.handle, "sessions-end"));
+    assert!(!disabled(cx, screen.handle, "sessions-cancel"));
+    let labels = menu_texts(cx, screen.handle, cell_id(0, 1));
+    assert_eq!(labels, ["쿼리 취소…", "─", "SQL 복사"]);
+}
+
 /// 읽기 전용 연결에서는 보기만 한다.
 #[gpui_kit::test]
 fn read_only_connection_only_watches(cx: &mut TestAppContext) {

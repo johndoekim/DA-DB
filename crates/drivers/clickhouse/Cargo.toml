@@ -1,0 +1,25 @@
+[package]
+name = "dadb-driver-clickhouse"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dadb-core = { path = "../../core" }
+dadb-driver-net = { path = "../net" }
+rustls.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "net", "io-util", "sync", "macros"] }
+tokio-rustls.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# 터널 시험(tests/tunnel.rs)이 실제 SSH 구현을 쓴다.
+dadb-ssh = { path = "../../ssh" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "net", "io-util", "test-util"] }
+testcontainers-modules.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true

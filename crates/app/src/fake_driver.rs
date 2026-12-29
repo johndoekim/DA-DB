@@ -1249,6 +1249,7 @@ impl Connection for FakeConnection {
     fn session_tools(&self) -> SessionTools {
         match self.state.dialect.get() {
             Some(SqlDialect::Sqlite) => SessionTools::None,
+            Some(SqlDialect::ClickHouse) => SessionTools::Cancel,
             Some(SqlDialect::SqlServer) => SessionTools::End,
             _ => SessionTools::CancelAndEnd,
         }

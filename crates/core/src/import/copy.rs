@@ -176,9 +176,8 @@ impl CopyColumns {
 
 fn written(to: &TargetColumn, kind: ColumnKind, field: usize) -> ImportColumn {
     ImportColumn {
-        name: to.name.clone(),
         kind,
-        field,
+        ..to.taking(field)
     }
 }
 
@@ -231,7 +230,7 @@ fn mysql_instant(name: &str) -> String {
 mod tests {
     use super::{CopyColumns, CopyField, copy_select};
     use crate::import::convert::{CopyBlock, CopyFit};
-    use crate::import::target::{TargetColumn, TargetValue};
+    use crate::import::target::{TargetColumn, TargetNull, TargetValue};
     use crate::result::{ColumnInfo, ColumnKind};
     use crate::sql_check::SqlDialect;
 
@@ -291,6 +290,8 @@ mod tests {
             type_name: type_name.into(),
             kind,
             otherwise: TargetValue::Default,
+            null: TargetNull::Kept,
+            limit: None,
         }
     }
 

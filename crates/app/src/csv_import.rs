@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use dadb_config::{ConnectionTag, ImportTask, SavedField};
 use dadb_core::{
-    CsvRecord, CsvSeparator, EmptyFields, FileEncoding, FirstLine, IdentityValues, ImportColumn,
-    ImportPlan, ImportTarget, SqlDialect, TargetValue, Text, Value, csv_sample, guess_header,
-    guess_separator, match_fields, tr_format,
+    CsvRecord, CsvSeparator, EmptyFields, FileEncoding, FirstLine, IdentityValues, ImportPlan,
+    ImportTarget, SqlDialect, TargetValue, Text, Value, csv_sample, guess_header, guess_separator,
+    match_fields, tr_format,
 };
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -379,13 +379,7 @@ impl CsvImportForm {
         ImportPlan {
             schema: (&*self.place.schema).into(),
             relation: (&*self.place.relation).into(),
-            columns: mapped
-                .map(|(column, field)| ImportColumn {
-                    name: column.name.clone(),
-                    kind: column.kind,
-                    field,
-                })
-                .collect(),
+            columns: mapped.map(|(column, field)| column.taking(field)).collect(),
             width: self.width(),
             empty: self.empty,
             null_text: (!null_text.is_empty()).then(|| (&*null_text).into()),

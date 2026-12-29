@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use super::json::is_json_number;
 use crate::ident::quote_identifier;
 use crate::sql_check::SqlDialect;
-use crate::value::{UtcOffsetSource, Value, display_float, push_hex};
+use crate::value::{TimestampTz, UtcOffsetSource, Value, display_float, push_hex};
 
 /// `INSERT INTO <table> (<열>, …) VALUES (`. `table`은 넣은 글자 그대로 쓰고(따옴표·스키마는 사용자 몫), 열 이름은
 /// [`quote_identifier`]로 필요할 때만 감싼다.
@@ -42,8 +42,8 @@ pub fn insert_prefix<'a>(
 ///   `\` 바로 뒤에 줄바꿈이 있는 글자는 `CAST(0x… AS nvarchar(max))`로 쓴다.
 ///   날짜와 시각 사이는 `T`로 잇고 오프셋은 `+09:00`으로 쓴다. `datetime` 열은 공백으로 이은 글자를 서버의 언어
 ///   설정(`DATEFORMAT`)대로 읽어 일과 월이 바뀔 수 있다.
-/// - `ClickHouse`: 바이트열은 `x'…'`, 무한대와 `NaN`은 `inf`·`-inf`·`nan`, 시점은 `toDateTime64('…', 6, 'UTC')`다. 글자는
-///   `MySQL`처럼 쓴다.
+/// - `ClickHouse`: 바이트열은 `x'…'`, 무한대와 `NaN`은 `inf`·`-inf`·`nan`, 시점은 `toDateTime('…', 'UTC')`나
+///   `toDateTime64('…', 6, 'UTC')`다. 글자는 `MySQL`처럼 쓴다.
 /// - 그 밖은 [`Value::write_plain`] 글자를 글자 리터럴로 쓴다. `'`는 `''`다. `MySQL`에는 기본 `sql_mode`(백슬래시
 ///   이스케이프)에 맞춰 `\`를 `\\`로, NUL을 `\0`으로 쓴다. `SQLite`에는 NUL을 `' || char(0) || '`로 잇는다. `SQLite`는
 ///   따옴표 글자 안의 NUL에서 문장을 끊어 읽기 때문이다.
@@ -128,14 +128,12 @@ pub(crate) fn write_literal(
             let (seconds, rest) = (micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000));
             let _ = write!(out, "FROM_UNIXTIME({seconds}.{rest:06})");
         }
-        // 글자로 쓰면 열이나 서버의 시간대로 읽는다.
         Value::TimestampTz(at) if dialect == SqlDialect::ClickHouse => {
-            let mut plain = String::new();
-            Value::Timestamp(at.utc()).write_plain(&mut plain, zone);
-            let digits = plain.rsplit_once('.').map_or(0, |(_, digits)| digits.len());
-            let _ = write!(out, "toDateTime64('{plain}', {digits}, 'UTC')");
+            write_clickhouse_instant(out, *at, zone);
         }
-        Value::Timestamp(_) | Value::TimestampTz(_) if dialect == SqlDialect::SqlServer => {
+        Value::Time(_) | Value::Timestamp(_) | Value::TimestampTz(_)
+            if dialect == SqlDialect::SqlServer =>
+        {
             let start = out.len();
             value.write_plain(out, zone);
             let plain = out.split_off(start);
@@ -155,6 +153,24 @@ pub(crate) fn write_literal(
     }
 }
 
+/// 시점을 함수로 쓴 것. 글자로 쓰면 서버가 열이나 서버의 시간대로 읽는다.
+///
+/// 옛 서버(25.8)는 `DateTime` 열에 `toDateTime64(…)`를 넣지 못하고, 소수 초가 붙은 `toDateTime(…)`는 1970년으로 읽는다.
+/// 그래서 `DateTime`에 들어가는 시점(1970~2106년의 초)만 `toDateTime`으로 쓴다. 이것은 `DateTime64` 열에도 들어간다.
+fn write_clickhouse_instant(out: &mut String, at: TimestampTz, zone: &dyn UtcOffsetSource) {
+    let mut plain = String::new();
+    Value::Timestamp(at.utc()).write_plain(&mut plain, zone);
+    let seconds = at.micros().div_euclid(1_000_000);
+    // String에 쓰기는 실패하지 않는다.
+    let _ = match plain.rsplit_once('.') {
+        None if u32::try_from(seconds).is_ok() => write!(out, "toDateTime('{plain}', 'UTC')"),
+        fraction => {
+            let digits = fraction.map_or(0, |(_, digits)| digits.len());
+            write!(out, "toDateTime64('{plain}', {digits}, 'UTC')")
+        }
+    };
+}
+
 /// 날짜·시각 글자(`write_plain`)가 천문 연도 0년이면 `0000-…`. MySQL 서버의 `0000`년 날짜는 드라이버가 천문 연도 0년으로
 /// 읽어 `0001-01-01 BC`로 보이는데, MySQL 서버는 이 글자를 `0001`년으로 읽는다(#70 최종 검토). 그 밖은 `None`이다.
 fn mysql_year_zero(plain: &str) -> Option<String> {
@@ -163,9 +179,18 @@ fn mysql_year_zero(plain: &str) -> Option<String> {
 }
 
 /// 날짜·시각 글자(`2026-12-19 01:02:03+09`)를 ISO 8601로 바꾼 것(`2026-12-19T01:02:03+09:00`). SQL Server는 이 꼴을 언어
-/// 설정과 상관없이 읽는다.
+/// 설정과 상관없이 읽는다. 소수 초는 이 DB가 읽는 일곱 자리까지만 쓴다. 더 길면 오류다.
 fn iso_8601(plain: &str) -> String {
+    const DIGITS: usize = 7;
     let mut text = plain.replacen(' ', "T", 1);
+    if let Some(point) = text.find('.') {
+        let end = text[point + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(text.len(), |len| point + 1 + len);
+        if end > point + 1 + DIGITS {
+            text.replace_range(point + 1 + DIGITS..end, "");
+        }
+    }
     let offset = text
         .find('T')
         .and_then(|at| text[at..].rfind(['+', '-']).map(|sign| at + sign));

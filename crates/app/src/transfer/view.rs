@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use dadb_config::ConnectionTag;
-use dadb_core::{TargetColumn, TargetValue, Text, UndoSupport, tr, tr_format};
+use dadb_core::{TargetColumn, TargetNull, TargetValue, Text, UndoSupport, tr, tr_format};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
@@ -276,6 +276,16 @@ pub fn setup_notes<F: TransferForm>(
             "If any row cannot be added, all rows are undone"
         );
         notes.push((Tone::Plain, undone.to_owned()));
+    }
+    let becomes_default = |column: &TargetColumn| column.null == TargetNull::BecomesDefault;
+    let mut chosen = form.columns().iter().zip(form.fields());
+    if chosen.any(|(column, field)| field.is_some() && becomes_default(column)) {
+        let defaults = tr!(
+            "NULL을 받지 않는 열에는 NULL 대신 타입의 기본값(0, 빈 텍스트 등)이 들어갑니다",
+            "Columns that do not accept NULL get the default of their type, such as 0 or empty \
+             text, instead"
+        );
+        notes.push((Tone::Plain, defaults.to_owned()));
     }
     if stays_open {
         let stays = tr!(

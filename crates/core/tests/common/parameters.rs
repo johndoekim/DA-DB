@@ -52,7 +52,8 @@ pub async fn bound_values_come_back(conn: &mut dyn Connection, dialect: SqlDiale
     let value = &rows.row(0).expect("한 행이다")[0];
     assert!(matches!(value, Value::Text(text) if &**text == "007"));
 
-    if dialect != SqlDialect::Postgres {
+    // 두 DB의 `?`는 연산자다.
+    if !matches!(dialect, SqlDialect::Postgres | SqlDialect::ClickHouse) {
         let values = [(ParameterKind::Auto, "7"), (ParameterKind::Auto, "it's")];
         let bound = bind("SELECT ? AS a, ? AS b", &values, dialect);
         let rows = read(conn, &bound).await;

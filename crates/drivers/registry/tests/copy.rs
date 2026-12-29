@@ -29,7 +29,7 @@ use dadb_core::{
     ConnectionPurpose, CopyBlock, CopyColumns, CopyField, CopyFit, Driver, EditTransaction,
     EmptyFields, Execution, IdentityValues, ImportBatch, ImportPlan, ImportWriter, LoginMethod,
     NetworkTarget, Password, ResultRows, Route, RowError, RowProblem, SqlDialect, Target,
-    TargetColumn, TargetValue, TlsMode, copy_select,
+    TargetColumn, TargetNull, TargetValue, TlsMode, ValueLimit, copy_select,
 };
 use dadb_driver_postgres::PostgresDriver;
 use import::read::read;
@@ -186,7 +186,7 @@ async fn content(place: &mut Place, relation: &str) -> Vec<String> {
 }
 
 /// 받는 테이블의 열.
-fn target_columns(target: &ResultRows) -> Vec<TargetColumn> {
+fn target_columns(target: &ResultRows, dialect: SqlDialect) -> Vec<TargetColumn> {
     target
         .columns()
         .iter()
@@ -195,6 +195,8 @@ fn target_columns(target: &ResultRows) -> Vec<TargetColumn> {
             type_name: column.db_type.clone(),
             kind: column.kind,
             otherwise: TargetValue::Default,
+            null: TargetNull::Kept,
+            limit: ValueLimit::of(&column.db_type, dialect),
         })
         .collect()
 }
@@ -206,7 +208,7 @@ fn plan(
     (dialect, (schema, relation)): (SqlDialect, (&str, &str)),
     target: &ResultRows,
 ) -> (String, ImportPlan) {
-    let target = target_columns(target);
+    let target = target_columns(target, dialect);
     let links: Vec<(&CopyField, &TargetColumn)> = target
         .iter()
         .filter_map(|column| {

@@ -195,6 +195,14 @@ fn sqlserver_literals() {
     );
     let tick = Time::from_ticks(time(1, 0).ticks() + 1).unwrap();
     assert_eq!(ms(&Value::Time(tick)), "N'01:00:00.0000001'");
+    // 다른 DB에서 온 나노초는 이 DB가 읽는 자리까지만 쓴다.
+    let nanos = Time::from_nanos(tick.nanos() + 89).unwrap();
+    assert_eq!(ms(&Value::Time(nanos)), "N'01:00:00.0000001'");
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), nanos).unwrap();
+    assert_eq!(
+        ms(&Value::TimestampTz(utc)),
+        "N'2026-12-13T10:00:00.0000001+09:00'"
+    );
 }
 
 /// ClickHouse 리터럴(#185). 시점은 열이나 서버의 시간대와 상관없이 같은 시점이어야 한다.
@@ -218,14 +226,28 @@ fn clickhouse_literals() {
     for at in [utc, utc.with_offset_minutes(540)] {
         assert_eq!(
             ch(&Value::TimestampTz(at)),
-            "toDateTime64('2026-12-13 01:00:00', 0, 'UTC')"
+            "toDateTime('2026-12-13 01:00:00', 'UTC')"
         );
+    }
+    // `DateTime`에 담지 못하는 시점이다.
+    for (year, sql) in [
+        (1969, "toDateTime64('1969-12-13 01:00:00', 0, 'UTC')"),
+        (2107, "toDateTime64('2107-12-13 01:00:00', 0, 'UTC')"),
+    ] {
+        let utc = TimestampTz::from_utc(date(year, 12, 13), time(1, 0)).unwrap();
+        assert_eq!(ch(&Value::TimestampTz(utc)), sql);
     }
     let micro = Time::from_micros(5_400_000_001).unwrap();
     let utc = TimestampTz::from_utc(date(2026, 12, 13), micro).unwrap();
     assert_eq!(
         ch(&Value::TimestampTz(utc)),
         "toDateTime64('2026-12-13 01:30:00.000001', 6, 'UTC')"
+    );
+    let nano = Time::from_nanos(5_400_000_000_001).unwrap();
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), nano).unwrap();
+    assert_eq!(
+        ch(&Value::TimestampTz(utc)),
+        "toDateTime64('2026-12-13 01:30:00.000000001', 9, 'UTC')"
     );
 }
 

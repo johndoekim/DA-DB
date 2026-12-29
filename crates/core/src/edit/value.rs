@@ -290,10 +290,11 @@ fn read_ymd(text: &str, bc: bool) -> Option<Date> {
 
 /// `HH:MM:SS[.소수]`. 소수는 그 DB의 시각이 담는 자릿수까지다. `24:00:00`도 받는다(PostgreSQL과 같다).
 fn read_time(text: &str, dialect: SqlDialect) -> Option<Time> {
-    /// 소수 초의 자릿수. 100나노초 눈금이다.
-    const TICK_DIGITS: usize = 7;
+    /// 나노초까지의 소수 초 자릿수.
+    const NANO_DIGITS: usize = 9;
     let max_digits = match dialect {
-        SqlDialect::SqlServer | SqlDialect::ClickHouse => TICK_DIGITS,
+        SqlDialect::ClickHouse => NANO_DIGITS,
+        SqlDialect::SqlServer => 7,
         SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => 6,
     };
     let (clock, fraction) = match text.split_once('.') {
@@ -309,14 +310,14 @@ fn read_time(text: &str, dialect: SqlDialect) -> Option<Time> {
     {
         return None;
     }
-    let ticks = match fraction {
+    let nanos = match fraction {
         None => 0,
         Some(digits)
             if (1..=max_digits).contains(&digits.len())
                 && digits.bytes().all(|b| b.is_ascii_digit()) =>
         {
             let value: i64 = digits.parse().ok()?;
-            let scale = 10i64.pow(u32::try_from(TICK_DIGITS - digits.len()).ok()?);
+            let scale = 10i64.pow(u32::try_from(NANO_DIGITS - digits.len()).ok()?);
             value * scale
         }
         Some(_) => return None,
@@ -326,11 +327,11 @@ fn read_time(text: &str, dialect: SqlDialect) -> Option<Time> {
         minute.parse().ok()?,
         second.parse().ok()?,
     );
-    if (hour, minute, second, ticks) == (24, 0, 0, 0) {
+    if (hour, minute, second, nanos) == (24, 0, 0, 0) {
         return Time::from_micros(MICROS_PER_DAY);
     }
     let whole = Time::from_hms_micro(hour, minute, second, 0)?;
-    Time::from_ticks(whole.ticks() + ticks)
+    Time::from_nanos(whole.nanos() + nanos)
 }
 
 /// 시각 뒤의 오프셋(`+09`, `+05:30`, `-00:19:32`)을 떼어 (시각 글, 초)를 돌려준다.

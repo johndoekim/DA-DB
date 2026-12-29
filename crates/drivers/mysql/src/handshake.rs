@@ -16,7 +16,7 @@ use dadb_core::{
     AuthFailure, ConnectError, NetworkTarget, ProductVersion, Route, TlsFailure, TlsMode,
     Transport, tr,
 };
-use dadb_driver_net::{CancelRoute, CertificateOffer, NetStream};
+use dadb_driver_net::{CancelRoute, CertificateOffer, NetStream, Stream};
 use mysql_common::constants::CapabilityFlags;
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::{
@@ -32,7 +32,6 @@ use crate::backup::server_version;
 use crate::capabilities::client_capabilities;
 use crate::error::{no_answer, server_error, tls_failure, unreachable};
 use crate::packet::Packets;
-use crate::stream::Stream;
 
 /// 서버에 알리는 패킷 최대 크기(16 MiB). 이보다 큰 행도 받을 수 있다(서버의 `max_allowed_packet`이 정한다).
 const MAX_PACKET: u32 = 16 * 1024 * 1024;

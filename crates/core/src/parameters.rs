@@ -154,7 +154,7 @@ fn place_of(token: &Token, text: &str, dialect: SqlDialect) -> Option<PlaceName>
         ('$', SqlDialect::Postgres) | ('?', SqlDialect::Sqlite) => {
             rest.parse().ok().map(PlaceName::Numbered)
         }
-        // PostgreSQL의 `?`는 연산자, MySQL과 T-SQL의 `@`와 `$`는 변수다.
+        // PostgreSQL과 ClickHouse의 `?`는 연산자, MySQL과 T-SQL의 `@`와 `$`는 변수다.
         _ => None,
     }
 }

@@ -5,9 +5,9 @@ pub mod read;
 use std::time::Instant;
 
 use dadb_core::{
-    ColumnKind, CommitMode, Connection, CsvSeparator, EditTransaction, EmptyFields, Execution,
-    FixedOffset, IdentityValues, ImportBatch, ImportColumn, ImportPlan, ImportWriter, QueryError,
-    ResultRows, SqlDialect, StatementGuard, TextTable, TransactionStatus, Value, csv_sample,
+    CommitMode, Connection, CsvSeparator, EditTransaction, EmptyFields, Execution, FixedOffset,
+    IdentityValues, ImportBatch, ImportColumn, ImportPlan, ImportWriter, QueryError, ResultRows,
+    SqlDialect, StatementGuard, TextTable, TransactionStatus, Value, ValueLimit, csv_sample,
     match_fields, write_field, write_name,
 };
 use read::read;
@@ -33,19 +33,29 @@ pub async fn file_is_brought_in(
     dialect: SqlDialect,
     schema: &str,
 ) -> Vec<String> {
+    let (plan, shown) = values_go_in(conn, dialect, schema).await;
+    wrong_row_is_found(conn, &plan).await;
+    full_batch_goes_in(conn, &plan).await;
+    own_numbers_go_in(conn, dialect, schema).await;
+    shown
+}
+
+/// 파일을 넣어 읽고, 읽은 것을 내보낸 파일을 다시 넣는다. 넣은 계획과 읽은 행을 돌려준다. 트랜잭션이 없는 DB도 쓴다.
+pub async fn values_go_in(
+    conn: &mut dyn Connection,
+    dialect: SqlDialect,
+    schema: &str,
+) -> (ImportPlan, Vec<String>) {
     let plan = plan(conn, dialect, (schema, "bring"), FILE).await;
     let batches = batches(&plan, FILE);
     assert_eq!(batches.len(), 1);
     assert_eq!(insert(conn, batches[0].sql()).await, Ok(Some(4)));
     let rows = read(conn, &format!("SELECT * FROM {schema}.bring ORDER BY id")).await;
     let shown = shown(&rows);
-    command(conn, &format!("DELETE FROM {schema}.bring")).await;
+    command(conn, &format!("DELETE FROM {schema}.bring WHERE 1 = 1")).await;
 
     exported_file_goes_back(conn, dialect, schema, &rows).await;
-    wrong_row_is_found(conn, &plan).await;
-    full_batch_goes_in(conn, &plan).await;
-    own_numbers_go_in(conn, dialect, schema).await;
-    shown
+    (plan, shown)
 }
 
 /// 앱이 내보낸 CSV를 다시 넣으면 값이 같다. 내보낼 때 NULL과 빈 문자열이 같은 빈 칸이 되므로 빈 문자열은 NULL로 돌아온다.
@@ -83,7 +93,7 @@ async fn exported_file_goes_back(
         .map(|row| row.replace("||", "|-|"))
         .collect();
     assert_eq!(shown(&again), expected, "{file}");
-    command(conn, &format!("DELETE FROM {schema}.bring")).await;
+    command(conn, &format!("DELETE FROM {schema}.bring WHERE 1 = 1")).await;
 }
 
 /// 묶음이 실패해도 트랜잭션을 이어 갈 수 있고, 실패한 문장은 아무 행도 남기지 않는다. 틀린 행만 다시 실패한다.
@@ -216,24 +226,21 @@ pub async fn plan(
         &format!("SELECT * FROM {schema}.{relation} WHERE 1 = 0"),
     )
     .await;
-    let columns: Vec<(&str, ColumnKind)> = empty
-        .columns()
-        .iter()
-        .map(|column| (&*column.name, column.kind))
-        .collect();
+    let columns = empty.columns();
     let header = csv_sample(file, CsvSeparator::Comma, 1, true).remove(0);
-    let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
+    let names: Vec<&str> = columns.iter().map(|column| &*column.name).collect();
     ImportPlan {
         schema: schema.into(),
         relation: relation.into(),
         columns: match_fields(Some(&header), header.width(), &names)
             .into_iter()
-            .zip(&columns)
-            .filter_map(|(field, &(name, kind))| {
+            .zip(columns.iter())
+            .filter_map(|(field, column)| {
                 Some(ImportColumn {
-                    name: name.into(),
-                    kind,
+                    name: column.name.clone(),
+                    kind: column.kind,
                     field: field?,
+                    limit: ValueLimit::of(&column.db_type, dialect),
                 })
             })
             .collect(),
@@ -246,7 +253,7 @@ pub async fn plan(
 }
 
 /// 머리글을 뺀 모든 줄의 묶음.
-fn batches(plan: &ImportPlan, file: &str) -> Vec<ImportBatch> {
+pub fn batches(plan: &ImportPlan, file: &str) -> Vec<ImportBatch> {
     let mut writer = ImportWriter::new(plan.clone());
     let mut batches: Vec<ImportBatch> = csv_sample(file, CsvSeparator::Comma, usize::MAX, true)
         .iter()

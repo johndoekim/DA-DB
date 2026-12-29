@@ -88,13 +88,13 @@ pub fn qualified_name(schema: &str, relation: &str, dialect: SqlDialect) -> Stri
     )
 }
 
-/// 객체 이름을 SQL에 넣을 글자. 스키마 안의 이름([`NameScope::Schema`])은 `스키마.이름`, 관계 안의 이름은
-/// 이름만이다. 둘 다 [`quote_identifier`]를 거친다.
+/// 객체 이름을 SQL에 넣을 글자. 스키마 안의 이름([`NameScope::Schema`])은 `스키마.이름`, 관계 안의 이름과 서버 전체의
+/// 이름은 이름만이다. 둘 다 [`quote_identifier`]를 거친다.
 #[must_use]
 pub fn scoped_name(scope: NameScope, schema: &str, name: &str, dialect: SqlDialect) -> String {
     match scope {
         NameScope::Schema => qualified_name(schema, name, dialect),
-        NameScope::Relation => quote_identifier(name, dialect).into_owned(),
+        NameScope::Relation | NameScope::Server => quote_identifier(name, dialect).into_owned(),
     }
 }
 

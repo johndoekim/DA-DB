@@ -19,6 +19,7 @@ use dadb_core::{
     SessionStop, SessionTools, SqlDialect, StatusGraph, StatusSample, StopOutcome, TableShape,
     TransactionStatus, TransactionWatch, Transport, Value, is_read_only_sql, tr,
 };
+use dadb_driver_net::Stream;
 use mysql_common::constants::{CapabilityFlags, StatusFlags};
 
 use crate::activity::{self, LockTables};
@@ -36,7 +37,6 @@ use crate::maintenance;
 use crate::outline::{self, Offered};
 use crate::packet::Packets;
 use crate::status;
-use crate::stream::Stream;
 
 /// 묶음 버퍼를 미리 잡을 때의 최대 행 수. 행 한도가 비정상적으로 커도 미리 잡는 메모리를 이만큼으로 막는다.
 /// 앱은 1,000행씩 부른다.
