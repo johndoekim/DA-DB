@@ -97,9 +97,9 @@ jobs:
           cache-on-failure: true
 
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # Windows 러너의 Docker는 Linux 이미지를 띄우지 못한다. 컨테이너를 쓰는 테스트(드라이버 셋과 ssh의 tests/, mysql의 lib)는
-      # Linux 작업이 돈다.
+      # Windows 러너의 Docker는 Linux 이미지를 띄우지 못한다. 컨테이너를 쓰는 테스트(드라이버 셋과 ssh의 tests/, mysql의 lib,
+      # dadb-drivers의 copy)는 Linux 작업이 돈다.
       - name: Docker 없이 도는 테스트
-        run: cargo test --locked -p dadb-core -p dadb-config -p dadb-app -p dadb-drivers -p dadb-driver-net -p dadb-driver-sqlite
-      - name: 컨테이너를 쓰는 크레이트의 단위 테스트
-        run: cargo test --locked --lib -p dadb-driver-postgres -p dadb-driver-sqlserver -p dadb-ssh
+        run: cargo test --locked -p dadb-core -p dadb-config -p dadb-app -p dadb-driver-net -p dadb-driver-sqlite
+      - name: 컨테이너를 쓰는 크레이트에서 Docker 없이 도는 테스트
+        run: cargo test --locked --lib --test login_methods -p dadb-drivers -p dadb-driver-postgres -p dadb-driver-sqlserver -p dadb-ssh
