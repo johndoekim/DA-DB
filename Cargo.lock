@@ -1878,6 +1878,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dadb-driver-duckdb"
+version = "0.1.0-beta.1"
+dependencies = [
+ "async-trait",
+ "dadb-core",
+ "libloading",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "dadb-driver-mysql"
 version = "0.1.0-beta.1"
 dependencies = [
