@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 use crate::cancel::{CancelMarks, StatementId};
 use crate::engine::{self, Answer, Fault, Returns, Session};
 use crate::error::{query_error, refused_sql};
+use crate::exit::Inside;
 use crate::kind::{Kind, Width};
 use crate::names::{self, Sources};
 use crate::vector::Column;
@@ -100,10 +101,27 @@ impl Drop for OpenResult {
     }
 }
 
+/// 요청을 받는 쪽. 기다리는 동안에는 엔진에서 나와 있는다([`crate::exit`]).
+pub(crate) struct Requests {
+    queue: Receiver<Request>,
+    inside: Inside,
+}
+
+impl Requests {
+    pub(crate) fn new(queue: Receiver<Request>, inside: Inside) -> Self {
+        Self { queue, inside }
+    }
+
+    /// 다음 요청. 보내는 쪽이 모두 사라지면 `None`이다.
+    fn next(&self) -> Option<Request> {
+        self.inside.outside(|| self.queue.recv()).ok()
+    }
+}
+
 /// 요청을 처리한다. 보내는 쪽이 모두 사라지면 돌아온다.
 pub(crate) fn serve(
     session: &Session,
-    requests: &Receiver<Request>,
+    requests: &Requests,
     marks: &CancelMarks,
     transaction: &TransactionWatch,
 ) {
@@ -116,7 +134,7 @@ pub(crate) fn serve(
             _ => None,
         });
     let mut pending = None;
-    while let Some(request) = pending.take().or_else(|| requests.recv().ok()) {
+    while let Some(request) = pending.take().or_else(|| requests.next()) {
         match request {
             Request::Execute {
                 id,
@@ -149,7 +167,7 @@ pub(crate) fn serve(
 /// 실행 중인 문장 하나.
 struct Running<'a> {
     session: &'a Session,
-    requests: &'a Receiver<Request>,
+    requests: &'a Requests,
     marks: &'a CancelMarks,
     transaction: &'a TransactionWatch,
     home: Option<&'a str>,
@@ -292,7 +310,7 @@ impl Running<'_> {
     /// 열린 결과가 닫힐 때까지 요청을 받는다. 결과를 끝낸 다음 요청을 돌려준다.
     fn stream(&self, mut source: Source<'_>) -> Option<Request> {
         loop {
-            match self.requests.recv().ok()? {
+            match self.requests.next()? {
                 Request::NextChunk { id, limit, reply } if id == self.id => {
                     // 기다리던 쪽이 사라졌으면 행을 꺼내지 않고 다음 요청을 위해 둔다.
                     if reply.is_closed() {

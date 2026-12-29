@@ -185,6 +185,7 @@ last_verified: 2026-12-24
 - [#190](https://github.com/johndoekim/DA-DB/issues/190) macOS와 Linux 배포본
 - [#224](https://github.com/johndoekim/DA-DB/issues/224) 의존성 검사와 시험 제한 시간 고치기(끝. 목록에 없던 것이고 #183의 CI를 보다가 찾았다)
 - [#228](https://github.com/johndoekim/DA-DB/issues/228) 다른 스레드의 일을 기다리지 않는 창 시험 고치기(끝. 목록에 없던 것이고 #185를 머지한 뒤의 CI에서 찾았다)
+- [#234](https://github.com/johndoekim/DA-DB/issues/234) DuckDB 연결 스레드가 도는 중에 끝나는 프로세스가 죽는 문제 고치기(끝. 목록에 없던 것이고 #186을 머지한 뒤의 CI에서 찾았다)
 
 ## DBeaver와의 차이 배치 (2026-12)
 

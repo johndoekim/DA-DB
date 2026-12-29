@@ -9,7 +9,7 @@ use dadb_core::{
     RelationKind, TriggerEvent, TriggerTiming, Value,
 };
 
-use common::{Db, connect, run, run_all, single};
+use common::{Db, attach, connect, run, run_all, single};
 
 const SETUP: &str = r#"
 CREATE SCHEMA sales;
@@ -79,10 +79,7 @@ async fn the_tree_shows_the_open_file_only() {
     run(conn, "CREATE TEMP TABLE mine(a INTEGER)")
         .await
         .unwrap();
-    let path = other.path.display().to_string();
-    run(conn, &format!("ATTACH '{path}' AS other"))
-        .await
-        .unwrap();
+    attach(conn, &other, "other").await;
 
     let schemas = conn.schemas().await.unwrap();
     let schemas: Vec<&str> = schemas.iter().map(|schema| &*schema.name).collect();

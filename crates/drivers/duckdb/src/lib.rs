@@ -13,6 +13,7 @@ mod create;
 mod ddl;
 mod engine;
 mod error;
+mod exit;
 mod ffi;
 mod kind;
 mod library;
@@ -41,6 +42,8 @@ pub use engine::ENGINE_VERSION;
 use crate::cancel::{CancelMarks, DuckDbCancelHandle};
 use crate::connection::DuckDbConnection;
 use crate::engine::Engine;
+use crate::exit::Inside;
+use crate::worker::Requests;
 
 /// 연결 시간 제한. 다른 드라이버와 같다. 응답하지 않는 네트워크 드라이브의 파일에서 걸린다.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,15 +109,19 @@ impl Driver for DuckDbDriver {
         thread::Builder::new()
             .name(THREAD_NAME.into())
             .stack_size(THREAD_STACK_BYTES)
-            .spawn(move || match open::open(&path, access) {
-                Ok(session) => {
-                    // 기다리던 쪽이 사라졌으면(시간 초과) 여기서 연결을 닫는다.
-                    if opened.send(Ok(session.interrupter())).is_ok() {
-                        worker::serve(&session, &queue, &thread_marks, &thread_transaction);
+            .spawn(move || {
+                // 연결보다 늦게 버린다. 연결을 닫는 일도 엔진 안에서 한다.
+                let queue = Requests::new(queue, Inside::enter());
+                match open::open(&path, access) {
+                    Ok(session) => {
+                        // 기다리던 쪽이 사라졌으면(시간 초과) 여기서 연결을 닫는다.
+                        if opened.send(Ok(session.interrupter())).is_ok() {
+                            worker::serve(&session, &queue, &thread_marks, &thread_transaction);
+                        }
                     }
-                }
-                Err(err) => {
-                    let _ = opened.send(Err(err));
+                    Err(err) => {
+                        let _ = opened.send(Err(err));
+                    }
                 }
             })
             .map_err(unreachable)?;
@@ -152,6 +159,7 @@ impl Driver for DuckDbDriver {
         thread::Builder::new()
             .name(CREATE_THREAD_NAME.into())
             .spawn(move || {
+                let _inside = Inside::enter();
                 let _ = done.send(create::create(&path));
             })
             .map_err(|err| CreateFileError::Io(Box::new(err)))?;

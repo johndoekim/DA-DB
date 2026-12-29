@@ -13,7 +13,7 @@ use dadb_core::{
     Value, edit_relation, edit_target, row_keys, sameness,
 };
 
-use common::{CHUNK, Db, all_rows, command, connect, run, run_all};
+use common::{CHUNK, Db, all_rows, attach, command, connect, run, run_all};
 
 const DIALECT: SqlDialect = SqlDialect::DuckDb;
 const ZONE: FixedOffset = FixedOffset::UTC;
@@ -152,8 +152,7 @@ async fn names_follow_the_connection() {
     run(conn, "DROP TABLE u").await.unwrap();
     assert_eq!(shown(conn, "SELECT id FROM u").await, ["main.u.id"]);
 
-    let path = other.path.display().to_string();
-    run(conn, &format!("ATTACH '{path}' AS s")).await.unwrap();
+    attach(conn, &other, "s").await;
     for sql in ["SELECT id FROM s.main.t", "SELECT id FROM s.s.t"] {
         assert_eq!(shown(conn, sql).await, ["-"], "{sql}");
     }
