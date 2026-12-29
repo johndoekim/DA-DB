@@ -127,6 +127,24 @@ pub(crate) fn create_table_items(sql: &str, dialect: SqlDialect) -> Option<Vec<V
     Some(items.into_iter().map(<[Token]>::to_vec).collect())
 }
 
+/// `CREATE TABLE` 글의 열 정의와 테이블 제약을 한 줄에 하나씩 놓은 글(#186). DDL을 한 줄로 알려 주는 DB(`DuckDB`)에 쓴다. 다른
+/// 문장이거나 괄호가 닫히지 않은 글은 `None`이다.
+#[must_use]
+pub fn create_table_by_line(sql: &str, dialect: SqlDialect) -> Option<String> {
+    let items = create_table_items(sql, dialect)?;
+    let span = |item: &[Token]| Some(item.first()?.span.start..item.last()?.span.end);
+    let first = span(items.first()?)?;
+    let last = span(items.last()?)?;
+    let mut out = sql.get(..first.start)?.trim_end().to_owned();
+    for (at, item) in items.iter().enumerate() {
+        out.push_str(if at == 0 { "\n    " } else { ",\n    " });
+        out.push_str(sql.get(span(item)?)?);
+    }
+    out.push('\n');
+    out.push_str(sql.get(last.end..)?.trim_start());
+    Some(out)
+}
+
 /// `CREATE [TEMP] [VIRTUAL] <kind> [IF NOT EXISTS] [스키마.]이름` 바로 뒤 토큰의 번호. 모양이 다르면 `None`이다.
 fn after_name(sql: &str, tokens: &[Token], kind: &str) -> Option<usize> {
     let word = |index: usize, word: &str| tokens.get(index).is_some_and(|t| t.is_word(sql, word));
@@ -351,7 +369,8 @@ fn index_term<'a>(sql: &'a str, mut tokens: &[Token]) -> Option<&'a str> {
 mod tests {
     use super::{
         ColumnClauses, TableClauses, create_index_condition, create_index_terms,
-        create_table_clauses, create_table_columns, create_trigger_shape, created_body,
+        create_table_by_line, create_table_clauses, create_table_columns, create_trigger_shape,
+        created_body,
     };
     use crate::catalog::{TriggerEvent, TriggerTiming};
     use crate::sql_check::SqlDialect;
@@ -517,6 +536,30 @@ mod tests {
         assert_eq!(read("CREATE TABLE t (a)"), Some(TableClauses::default()));
         for other in ["CREATE TABLE t (a", "CREATE VIEW v AS SELECT 1", ""] {
             assert_eq!(read(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn columns_are_put_on_their_own_lines() {
+        let by_line = |sql| create_table_by_line(sql, SqlDialect::DuckDb);
+        assert_eq!(
+            by_line(
+                "CREATE TABLE s.\"a(b\"(id INTEGER DEFAULT(1), s STRUCT(a INTEGER, \"b c\" VARCHAR), \
+                 PRIMARY KEY(id, s), CHECK((s != ', ')));"
+            )
+            .as_deref(),
+            Some(
+                "CREATE TABLE s.\"a(b\"(\n    id INTEGER DEFAULT(1),\n    \
+                 s STRUCT(a INTEGER, \"b c\" VARCHAR),\n    PRIMARY KEY(id, s),\n    \
+                 CHECK((s != ', '))\n);"
+            )
+        );
+        for other in [
+            "CREATE TABLE t (a",
+            "CREATE VIEW v AS SELECT 1",
+            "CREATE TABLE t ()",
+        ] {
+            assert_eq!(by_line(other), None, "{other}");
         }
     }
 

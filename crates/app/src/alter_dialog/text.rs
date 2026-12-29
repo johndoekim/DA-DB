@@ -94,6 +94,12 @@ fn failure_text(failure: &AlterFailure) -> String {
             "Not started because the transaction is in a failed state. Roll back first"
         )
         .into(),
+        AlterFailure::Transaction(SaveFailure::NoSavepoint) => tr!(
+            "열린 트랜잭션이 있어 시작하지 않았습니다. 이 데이터베이스는 트랜잭션의 일부만 되돌릴 수 없으므로 먼저 커밋하거나 롤백하세요",
+            "Not started because a transaction is open. This database cannot undo part of a \
+             transaction, so commit or roll back first"
+        )
+        .into(),
         AlterFailure::Transaction(SaveFailure::CommitRolledBack) => {
             COMMIT_ROLLED_BACK_TEXT.get().into()
         }

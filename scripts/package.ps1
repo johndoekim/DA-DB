@@ -4,7 +4,8 @@
 Windows 배포 파일(설치 파일, 압축 파일, SHA-256 목록)을 만든다(mydocs/manual/windows_package.md).
 
 .DESCRIPTION
-release 빌드를 만들고, 실행 파일이 Windows에 든 DLL만 부르는지 확인한 뒤 묶는다. Inno Setup 6이 필요하다.
+release 빌드를 만들고, 실행 파일과 DuckDB 엔진이 Windows에 든 DLL만 부르는지 확인한 뒤 묶는다. Inno Setup 6이 필요하다.
+DuckDB 엔진(duckdb.dll)은 fetch_duckdb.ps1이 공식 릴리스에서 받아 해시를 확인한 것이다. 실행 파일 옆에 넣는다.
 만든 파일은 target/package/에 둔다. 바깥에 올리지 않는다.
 
 오류 기록에서 함수 이름을 찾을 때 쓸 심볼 묶음은 배포하지 않으므로 target/package-symbols/에 따로 둔다(resolve_crash.ps1).
@@ -59,7 +60,7 @@ function Get-ImportedDll([string]$path) {
 # api-ms-win-crt-*(C 런타임)는 일부러 뺐다. 실행 파일에 넣어 두므로 나오면 설정(.cargo/config.toml)이 빠진 것이다.
 $SystemDlls = @(
   'advapi32', 'bcrypt', 'bcryptprimitives', 'combase', 'comctl32', 'crypt32', 'd3d11', 'dcomp', 'dwmapi', 'dwrite', 'dxgi',
-  'gdi32', 'gdiplus', 'icuuc', 'imm32', 'kernel32', 'ntdll', 'ole32', 'oleaut32', 'shell32', 'uiautomationcore', 'user32',
+  'gdi32', 'gdiplus', 'icuuc', 'imm32', 'kernel32', 'ntdll', 'ole32', 'oleaut32', 'rstrtmgr', 'secur32', 'shell32', 'uiautomationcore', 'user32',
   'userenv', 'winhttp', 'winmm', 'ws2_32'
 )
 
@@ -115,8 +116,13 @@ if ($built) {
 }
 $Exe = (Resolve-Path $Exe).Path
 
-$unexpected = Get-UnexpectedDll (Get-ImportedDll $Exe) $SystemDlls
-if ($unexpected) { throw "Windows에 들어 있지 않을 수 있는 DLL을 부른다: $($unexpected -join ', ')" }
+$duckdb = & (Join-Path $PSScriptRoot 'fetch_duckdb.ps1') -Platform windows-amd64
+if (-not $duckdb -or -not (Test-Path $duckdb -PathType Leaf)) { throw 'DuckDB 엔진을 받지 못했다' }
+
+foreach ($file in $Exe, $duckdb) {
+  $unexpected = Get-UnexpectedDll (Get-ImportedDll $file) $SystemDlls
+  if ($unexpected) { throw "$(Split-Path $file -Leaf)이(가) Windows에 들어 있지 않을 수 있는 DLL을 부른다: $($unexpected -join ', ')" }
+}
 
 $info = (Get-Item $Exe).VersionInfo
 $version = $info.ProductVersion
@@ -129,7 +135,7 @@ $OutDir = (Resolve-Path $OutDir).Path
 $setup = "DA-DB-$version-windows-x64-setup"
 $zip = Join-Path $OutDir "DA-DB-$version-windows-x64.zip"
 
-& $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumbers=$numbers" "/DExeFile=$Exe" "/DOutDir=$OutDir" "/DOutName=$setup" `
+& $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumbers=$numbers" "/DExeFile=$Exe" "/DDuckDbFile=$duckdb" "/DOutDir=$OutDir" "/DOutName=$setup" `
   "/DIconFile=$(Join-Path $root 'crates/app/resources/windows/dadb.ico')" "/DTextDir=$(Join-Path $root 'packaging')" (Join-Path $root 'packaging/windows/dadb.iss')
 if ($LASTEXITCODE -ne 0) { throw '설치 파일을 만들지 못했다' }
 
@@ -137,6 +143,7 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) "dadb-package-$([guid]::NewGuid().
 New-Item -ItemType Directory $stage | Out-Null
 try {
   Copy-Item $Exe (Join-Path $stage 'DA-DB.exe')
+  Copy-Item $duckdb $stage
   Copy-Item $texts $stage
   Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal -Force
 } finally {

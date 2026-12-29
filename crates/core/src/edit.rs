@@ -134,7 +134,10 @@ impl EditTarget {
     pub fn needs_column_sources(dialect: SqlDialect) -> bool {
         match dialect {
             SqlDialect::MySql | SqlDialect::SqlServer => true,
-            SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::ClickHouse => false,
+            SqlDialect::Postgres
+            | SqlDialect::Sqlite
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb => false,
         }
     }
 

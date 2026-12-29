@@ -24,7 +24,7 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 | 파일 | 내용 |
 |---|---|
 | `DA-DB-<버전>-windows-x64-setup.exe` | 설치 파일 |
-| `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe`, `LICENSE.txt`(이용 조건), `THIRD-PARTY-NOTICES.txt`(제3자 고지)가 들어 있다 |
+| `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe`, `duckdb.dll`(DuckDB 엔진), `LICENSE.txt`(이용 조건), `THIRD-PARTY-NOTICES.txt`(제3자 고지)가 들어 있다 |
 | `SHA256SUMS` | 두 파일의 SHA-256. `sha256sum -c`로도 확인할 수 있다 |
 
 오류 기록을 읽을 때 쓸 **심볼 묶음**(`DA-DB-<버전>-windows-x64-symbols.zip`)은 `target/package-symbols/`에 따로 만든다. 배포하지 않는다([9절](#9-받은-오류-기록-읽기)). `-Exe`로 준 실행 파일 옆에 같은 빌드의 `dadb_app.pdb`가 없으면 만들지 않고 알린다.
@@ -52,7 +52,8 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 ## 3. 다른 PC에서도 뜨게 하는 것
 
 - C 런타임을 실행 파일에 넣는다(`.cargo/config.toml`의 `+crt-static`). 넣지 않으면 Visual C++ 재배포 패키지가 없는 PC에서 뜨지 않는다. 환경 변수 `RUSTFLAGS`를 주면 이 설정이 무시되므로 배포 빌드에서는 쓰지 않는다.
-- `package.ps1`은 실행 파일이 부르는 DLL을 읽어 `$SystemDlls`에 없는 이름이 있으면 멈춘다. 의존성을 바꾼 뒤 새 이름이 나오면, Windows에 들어 있는 DLL인지 확인하고 목록에 더한다.
+- DuckDB 엔진(`duckdb.dll`)은 `fetch_duckdb.ps1`이 공식 릴리스에서 받아 SHA-256을 확인한 것을 실행 파일 옆에 넣는다. 처음 만들 때는 인터넷이 필요하다. 이 파일이 없어도 앱은 뜨고, DuckDB에 연결할 때만 알린다(#186).
+- `package.ps1`은 실행 파일과 `duckdb.dll`이 부르는 DLL을 읽어 `$SystemDlls`에 없는 이름이 있으면 멈춘다. 의존성을 바꾼 뒤 새 이름이 나오면, Windows에 들어 있는 DLL인지 확인하고 목록에 더한다.
 
 ## 4. 아이콘
 
@@ -70,6 +71,7 @@ pwsh scripts/tests/test_notices.ps1           # 스크립트의 시험
 
 - 크레이트 안에 든 라이선스 파일을 고치지 않고 모은다. MIT를 고를 수 있으면 MIT의 글만 넣는다.
 - **"라이선스 글이 없다"며 멈추면**: 그 프로젝트의 저장소에서 크레이트를 낸 커밋의 라이선스 파일을 가져와 `packaging/licenses/`에 두고 스크립트의 `$MissingTexts`에 적는다. 처음 보는 라이선스면 `$Phrases`에도 그 글에만 있는 구절을 더한다. 받아들일 라이선스인지는 `deny.toml`이 정한다.
+- DuckDB 엔진과 그 안에 든 소프트웨어의 글은 `packaging/licenses/duckdb.txt`에 있다. 엔진의 버전을 올리면 그 태그의 `LICENSE`와 `third_party/*/LICENSE`로 다시 만들고, 스크립트의 `$DuckDb`도 고친다.
 - 이용 조건(`packaging/LICENSE.txt`)은 임시 글이다([#119](../plans/task_119.md) 3.1절).
 
 ## 6. 설치 확인

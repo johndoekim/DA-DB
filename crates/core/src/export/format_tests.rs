@@ -251,6 +251,28 @@ fn clickhouse_literals() {
     );
 }
 
+/// DuckDB 리터럴(#186). 백슬래시는 보통 글자이고, 기원전은 연도 바로 뒤가 아니라 날짜 뒤에 적는다.
+#[test]
+fn duckdb_literals() {
+    let duck = |value: &Value| sql(value, SqlDialect::DuckDb);
+    assert_eq!(duck(&Value::Null), "NULL");
+    assert_eq!(duck(&Value::Bool(true)), "TRUE");
+    assert_eq!(duck(&Value::Float(0.1)), "0.1");
+    assert_eq!(duck(&text("it's\\\n")), "'it''s\\\n'");
+    assert_eq!(duck(&Value::Bytes(Box::new([1, 255]))), "X'01ff'");
+    assert_eq!(duck(&Value::Bytes(Box::new([]))), "X''");
+    assert_eq!(duck(&Value::Date(date(2026, 12, 13))), "'2026-12-13'");
+    let local = Timestamp::new(date(2026, 12, 13), time(1, 5)).unwrap();
+    assert_eq!(duck(&Value::Timestamp(local)), "'2026-12-13 01:05:00'");
+    let utc = TimestampTz::from_utc(date(2026, 12, 13), time(1, 0)).unwrap();
+    assert_eq!(duck(&Value::TimestampTz(utc)), "'2026-12-13 10:00:00+09'");
+    // 기원전 44년은 -43년이다.
+    let ides = date(-43, 3, 15);
+    assert_eq!(duck(&Value::Date(ides)), "'0044-03-15 (BC)'");
+    let at = Timestamp::new(ides, time(10, 0)).unwrap();
+    assert_eq!(duck(&Value::Timestamp(at)), "'0044-03-15 (BC) 10:00:00'");
+}
+
 /// `MySQL`의 `TIMESTAMP`에는 세션의 시간대와 상관없이 같은 시점이 들어가야 한다.
 #[test]
 fn mysql_instants_do_not_depend_on_the_session() {

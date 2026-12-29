@@ -18,13 +18,14 @@ crates/
   config/       # dadb-config. 연결 목록 파일(connections.toml)과 OS 키체인, SSH 호스트 키 파일(known_hosts), 연결 입력값 검증, 에디터 작업 공간(editor/, #50), 앱 설정(settings.toml, #84), DBeaver 가져오기(dbeaver/, #74), 화면 배치(layout.toml, #85)
   ssh/          # dadb-ssh. SSH 터널(#29)과 SOCKS5 프록시(#184). 드라이버는 이 크레이트를 모르고 core의 Tunnel만 안다
   drivers/
-    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite, sqlserver, clickhouse)
+    registry/   # dadb-drivers. 켜진 드라이버 목록. 드라이버를 Cargo feature로 켜고 끈다(기본: postgres, mysql, sqlite, sqlserver, clickhouse, duckdb)
     net/        # dadb-driver-net. 네트워크 드라이버가 함께 쓰는 연결 맺기(TCP, SSH 터널)와 TLS 설정·인증서 실패 분류(#27, #29)
     postgres/   # dadb-driver-postgres
     mysql/      # dadb-driver-mysql. MySQL과 MariaDB(#27)
     sqlite/     # dadb-driver-sqlite. SQLite 파일(#28)
     sqlserver/  # dadb-driver-sqlserver. SQL Server(#76)
     clickhouse/ # dadb-driver-clickhouse. ClickHouse(#185)
+    duckdb/     # dadb-driver-duckdb. DuckDB 파일(#186). 엔진은 실행 파일 옆의 라이브러리를 부른다
     ...         # DB별 구현(dadb-driver-*)
 ```
 
@@ -114,7 +115,7 @@ pub trait CancelHandle: Send + Sync {
 ```
 
 - **취소 핸들은 연결과 따로 있다.** 결과 스트림이 연결을 `&mut`로 빌리는 동안에도 다른 작업(화면이 보낸 취소)이 불러야 하기 때문이다. 실행하기 전에 받아 둔다.
-- **빈 DB 파일 만들기**(#85, `create_file`): 파일 DB 드라이버만 구현한다(지금은 SQLite). 기본값 `CreateFileError::Unsupported`라 네트워크 드라이버는 고치지 않는다. 이미 있는 파일은 `Exists`로 거절하고 건드리지 않는다. 에러 글에 경로를 넣지 않는다. 파일 형식은 드라이버만 알아, 파일 DB를 더해도 app을 고치지 않는다(아래 "연결 패널 편의").
+- **빈 DB 파일 만들기**(#85, `create_file`): 파일 DB 드라이버만 구현한다(SQLite, DuckDB). 기본값 `CreateFileError::Unsupported`라 네트워크 드라이버는 고치지 않는다. 이미 있는 파일은 `Exists`로 거절하고 건드리지 않는다. 에러 글에 경로를 넣지 않는다. 파일 형식은 드라이버만 알아, 파일 DB를 더해도 app을 고치지 않는다(아래 "연결 패널 편의").
 - **트랜잭션 상태 칸**(#35, `core/src/transaction.rs`): `TransactionStatus`는 `Idle`(트랜잭션 밖), `InTransaction`, `Failed`(PostgreSQL의 실패한 트랜잭션)다. `TransactionWatch`는 원자 값 하나인 칸이다. 연결할 때 만들고, 취소 핸들처럼 연결과 따로 있어 화면이 다른 스레드에서 언제든 읽는다.
   - 드라이버는 `execute`·`next_chunk`가 돌아오기 전에(에러를 돌려줄 때도) 칸을 그 응답까지의 상태로 맞춘다. 다 받지 않은 결과를 버린 뒤 드라이버가 뒤에서 남은 응답을 받으면, 그 응답의 상태는 나중에 맞춰질 수 있다.
   - 서버가 알려 준 값을 쓴다. 쿼리를 더 보내지 않는다. PostgreSQL은 `ReadyForQuery`의 상태 바이트, MySQL은 OK·EOF 패킷의 `SERVER_STATUS_IN_TRANS`, SQLite는 `sqlite3_get_autocommit`, SQL Server는 트랜잭션 시작·끝 알림(`ENVCHANGE`)이다(아래 드라이버 절).
@@ -190,7 +191,7 @@ pub struct NetworkDefaults { pub port: u16, pub user: &'static str, pub database
 - 드라이버는 자기 모양이 아닌 대상을 받으면 `ConnectError::UnsupportedTarget`으로 실패한다. app은 연결하기 전에 프로필 모양과 드라이버 모양을 맞춰 보므로 보통은 닿지 않는다(아래 "연결 저장"의 모양 불일치).
 - 네트워크를 거치지 않는 연결(파일)의 `Connection::transport`는 `Transport::Local`이다. 상태 줄은 암호화 표시 없이 `연결됨: 이름`이다.
 - `NetworkDefaults`는 새 연결 대화상자의 처음 값이다. PostgreSQL은 `5432`, `postgres`, `postgres`, MySQL/MariaDB는 `3306`, `root`, 빈 DB, SQL Server는 `1433`, `sa`, 빈 DB(그 로그인의 기본 DB)다. `logins`가 둘 이상이면 대화상자에 `인증` 상자가 나오고, `host`가 `AddressOrInstance`면 `서버\이름`을 쓸 때 포트 칸이 꺼진다. app은 어느 DB인지 보지 않는다.
-- 파일 모양 드라이버는 SQLite다(#28). app의 화면 시험은 가짜 파일 드라이버로 한다.
+- 파일 모양 드라이버는 SQLite(#28)와 DuckDB(#186)다. app의 화면 시험은 가짜 파일 드라이버로 한다.
 
 **TLS**(#19, [Task #19 수행계획서](../plans/task_19.md) 3절): `TlsMode`는 libpq의 `sslmode`와 이름과 뜻이 같다. 네트워크가 없는 드라이버는 쓰지 않는다.
 
@@ -852,7 +853,7 @@ SQL에 `:이름`, PostgreSQL `$1`, 그 밖의 DB의 `?`가 있으면 실행하�
 - **app `copy_dialog.rs`**: 창의 내용(`CopyForm`). 받을 연결, 스키마, 테이블을 차례로 고른다. 목록은 받는 쪽의 트리 연결에 묻고, 앞의 것을 바꾸면 뒤의 조회를 거둔다. 이름이 같으면 저절로 고르고 잇는다. 받을 수 있는 연결이 여럿이면 저절로 고르지 않는다.
 - **app `main_view/copy.rs`**: 두 연결을 모두 검사하고 같은 실행 번호로 두 세션을 시작한다. 보내는 연결에 열린 트랜잭션이 있으면 시작하지 않는다. 읽기가 실패하거나 취소되면 PostgreSQL이 트랜잭션을 실패로 돌려 사용자의 변경을 잃기 때문이다. 두 연결은 저마다 끝날 때까지 바쁘다. 다 읽은 보내는 연결은 넣기가 끝나기 전에 풀린다. 창의 결과는 받는 세션이 알린다.
 - **실행 기록**은 연결마다 하나씩 남는다. 보내는 쪽은 읽은 문장과 행 수, 받는 쪽은 `INSERT INTO 테이블 (열) VALUES (…)`와 행 수다. 비밀번호 이름의 매개변수가 든 쿼리는 값을 뺀 글로 남긴다.
-- 드라이버 시험 `crates/drivers/registry/tests/copy.rs`가 여섯 서버의 모든 짝을 실제로 옮겨 견준다. MySQL과 MariaDB의 세션 시간대를 다르게 두고 시점이 같은지도 본다.
+- 드라이버 시험 `crates/drivers/registry/tests/copy.rs`가 일곱 DB의 모든 짝을 실제로 옮겨 견준다. MySQL과 MariaDB의 세션 시간대를 다르게 두고 시점이 같은지도 본다.
 
 ## 백업과 복원
 
@@ -2067,3 +2068,28 @@ SQLite는 값마다 타입이 있고 열의 선언 타입은 권장일 뿐이다
 | `Array`, `Map`, `Tuple`, 도형 | 서버가 쓰는 글자의 `Other` |
 | `Variant`, `Dynamic` | 값마다 든 타입의 것 |
 | `AggregateFunction` 등 | 읽지 않는다. 열 이름과 바꿔 조회하는 방법을 알린다 |
+
+## DuckDB 드라이버
+
+#186에서 정했다. 정한 이유와 검토한 안은 [Task #186 수행계획서](../plans/task_186.md)에 있다. 엔진은 v2.0.1 하나로 고정한다.
+
+- **엔진은 실행 파일에 넣지 않는다**(`library.rs`, `engine.rs`): 공식 라이브러리(`duckdb.dll`, 62 MB)를 실행 파일 옆에 두고 DuckDB에 처음 연결할 때 부른다. 쓰지 않는 사람의 시작 시간과 메모리는 그대로다. 절대 경로로만 부른다. 이름으로 찾으면 작업 폴더나 `PATH`에 남이 둔 파일이 앱 안에서 실행된다. 개발 빌드는 `scripts/fetch_duckdb.ps1`이 받아 둔 `target/duckdb/`도 본다. 버전이 다르면 쓰지 않는다. 없어질 예정인 함수를 쓰고, 선언을 그 버전의 헤더에서 옮겼기 때문이다.
+- **연결마다 스레드 하나**(`worker.rs`): 엔진은 동기 라이브러리다. 결과가 열려 있는 동안 같은 연결의 다른 문장을 받지 않으므로, 다음 요청이 오면 결과를 먼저 닫는다. `unsafe`는 `ffi.rs`, `engine.rs`, `kind.rs`, `vector.rs`에만 있다.
+- **같은 파일의 연결들은 인스턴스 하나를 나눠 쓴다**: 엔진의 인스턴스 캐시로 연다. 읽기 전용은 인스턴스의 설정이라 읽기·쓰기와 함께 열 수 없다. 방금 끊은 연결이 파일을 놓기를 1초까지 기다린다(`open.rs`).
+- **여는 설정**: 확장을 저절로 내려받지 않는다(`autoinstall_known_extensions=false`). `https://` 파일을 읽는 문장 하나가 바깥으로 연결을 만들기 때문이다. 오류는 JSON으로 받아(`errors_as_json`) 난 자리를 안다.
+- **취소**(`cancel.rs`): `duckdb_interrupt`는 도는 문장만 멈추고 쉬는 연결에는 아무 일도 하지 않아, 늦은 취소가 다음 문장에 걸리지 않는다. 시작하기 전의 취소는 표시로 남겨 문장을 시작한 뒤에 한 번 더 본다.
+- **트랜잭션**: 상태를 물을 곳이 없어 문장의 종류와 결과로 안다. 트랜잭션 안의 오류는 구문 오류와 취소를 포함해 모두 트랜잭션을 못 쓰게 한다. 그 뒤의 `COMMIT`은 엔진이 성공이라고 답하면서 되돌리므로 `CommitRolledBack`으로 알린다. 저장점이 없어 열린 트랜잭션에서는 셀을 저장하지 않는다(`SqlDialect::has_savepoints`).
+- **결과 열의 출처**(`names.rs`): 엔진이 알려 주지 않는다. 테이블 하나만 읽는 문장이면 실행하기 전에 `json_serialize_sql`로 구문 나무를 받아 고른 것이 열 그대로인지 본다. 이름이 임시 테이블이나 붙인 DB와 겹치거나 `USE`로 DB를 바꿨으면 출처를 주지 않는다.
+- **카탈로그**(`catalog.rs`, `ddl.rs`, `outline.rs`): 표 함수(`duckdb_tables()` 등)를 읽고 늘 지금 DB로 거른다. 외래 키가 가리키는 테이블은 만들 때 적은 글자로 와서 실제 이름으로 맞춘다. 제약에 붙인 이름은 엔진이 저장하지 않는다.
+
+| DuckDB 타입 | `Value` |
+|---|---|
+| `BOOLEAN`, `TINYINT`~`BIGINT`, `UTINYINT`~`UINTEGER` | `Bool`, `Int` |
+| `UBIGINT`, `HUGEINT`, `UHUGEINT`, `BIGNUM`, `DECIMAL` | `Decimal` |
+| `FLOAT`, `DOUBLE` | `Float` |
+| `VARCHAR`, `ENUM` | `Text`. UTF-8이 아니면 `Bytes`다 |
+| `BLOB`, `UUID`, `JSON` | `Bytes`, `Uuid`, `Json` |
+| `DATE`, `TIME`, `TIMESTAMP`(초~나노초) | `Date`, `Time`, `Timestamp`. `infinity`는 `Other` |
+| `TIMESTAMPTZ`, `TIMETZ` | `TimestampTz`(PC 시간대로 보인다), `TimeTz` |
+| `INTERVAL`, `BIT` | `Interval`, `Other` |
+| 목록, 배열, 구조체, 맵, 공용체 | 엔진이 `VARCHAR`로 바꾼 것과 같은 글자의 `Other`(`text.rs`). 다시 그 타입으로 읽힌다 |

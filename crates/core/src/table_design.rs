@@ -5,6 +5,7 @@
 //!
 //! 타입, 기본값, 검사 조건은 사용자가 쓴 SQL 조각 그대로 쓴다. 뒤의 글까지 바꾸는 조각은 [`DraftProblem`]으로 거절한다.
 
+mod duckdb;
 mod fragment;
 mod mysql;
 mod objects;
@@ -492,6 +493,8 @@ impl ReferentialAction {
                 Self::SetNull,
                 Self::SetDefault,
             ],
+            // 가리키는 행이 바뀔 때 함께 바꾸는 것이 없다.
+            SqlDialect::DuckDb => &[Self::NoAction, Self::Restrict],
             // 외래 키가 없다.
             SqlDialect::ClickHouse => &[],
         }
@@ -644,6 +647,8 @@ pub enum DesignFeature {
     Cascade,
     /// 여러 문장을 트랜잭션으로 묶어 되돌리기. 없으면 문장마다 바로 저장된다.
     Transaction,
+    /// 넣을 때마다 서버가 번호를 매기는 열.
+    AutoNumber,
 }
 
 /// `dialect`에서 `feature`가 되는지.
@@ -651,13 +656,19 @@ pub enum DesignFeature {
 pub const fn supports(dialect: SqlDialect, feature: DesignFeature) -> bool {
     match feature {
         DesignFeature::Tables => !matches!(dialect, SqlDialect::ClickHouse),
-        DesignFeature::ChangeColumn
-        | DesignFeature::ChangeConstraints
-        | DesignFeature::Comments => {
+        DesignFeature::ChangeColumn | DesignFeature::Comments => {
             !matches!(dialect, SqlDialect::Sqlite | SqlDialect::ClickHouse)
         }
-        DesignFeature::Conversion | DesignFeature::Cascade => {
-            matches!(dialect, SqlDialect::Postgres)
+        // DuckDB는 이미 있는 테이블의 제약을 지울 수 없고, 외래 키와 검사 제약을 더할 수도 없다.
+        DesignFeature::ChangeConstraints => !matches!(
+            dialect,
+            SqlDialect::Sqlite | SqlDialect::ClickHouse | SqlDialect::DuckDb
+        ),
+        DesignFeature::Conversion => matches!(dialect, SqlDialect::Postgres | SqlDialect::DuckDb),
+        DesignFeature::Cascade => matches!(dialect, SqlDialect::Postgres),
+        // DuckDB에서는 시퀀스를 만들어 기본값에 `nextval('…')`을 적는다.
+        DesignFeature::AutoNumber => {
+            !matches!(dialect, SqlDialect::ClickHouse | SqlDialect::DuckDb)
         }
         DesignFeature::Transaction => {
             !matches!(dialect, SqlDialect::MySql) && dialect.has_transactions()
@@ -714,6 +725,21 @@ pub const fn common_types(dialect: SqlDialect) -> &'static [&'static str] {
             "uniqueidentifier",
             "varbinary(max)",
         ],
+        SqlDialect::DuckDb => &[
+            "INTEGER",
+            "BIGINT",
+            "DECIMAL(12, 2)",
+            "DOUBLE",
+            "BOOLEAN",
+            "VARCHAR",
+            "DATE",
+            "TIMESTAMP",
+            "TIMESTAMP WITH TIME ZONE",
+            "UUID",
+            "JSON",
+            "BLOB",
+            "INTEGER[]",
+        ],
         // 화면에서 테이블을 만들지 않는다([`DesignFeature::Tables`]).
         SqlDialect::ClickHouse => &[],
     }
@@ -748,6 +774,7 @@ pub fn create_table_sql(
         SqlDialect::MySql => mysql::create(schema, draft),
         SqlDialect::Sqlite => sqlite::create(schema, draft),
         SqlDialect::SqlServer => sqlserver::create(schema, draft),
+        SqlDialect::DuckDb => duckdb::create(schema, draft),
         SqlDialect::ClickHouse => return Err(DraftProblem::Unsupported),
     };
     Ok(TableChange {
@@ -773,6 +800,7 @@ pub fn alter_table_sql(
         SqlDialect::MySql => mysql::alter(&changes),
         SqlDialect::Sqlite => sqlite::alter(&changes),
         SqlDialect::SqlServer => sqlserver::alter(&changes),
+        SqlDialect::DuckDb => duckdb::alter(&changes),
         SqlDialect::ClickHouse => return Err(DraftProblem::Unsupported),
     };
     let names = |objects: &[&ObjectInfo]| -> Vec<String> {

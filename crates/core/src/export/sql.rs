@@ -98,7 +98,10 @@ pub(crate) fn write_literal(
             SqlDialect::Sqlite if value.is_nan() => out.push_str("NULL"),
             SqlDialect::Sqlite if *value > 0.0 => out.push_str("9e999"),
             SqlDialect::Sqlite => out.push_str("-9e999"),
-            SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::SqlServer => {
+            SqlDialect::Postgres
+            | SqlDialect::MySql
+            | SqlDialect::SqlServer
+            | SqlDialect::DuckDb => {
                 write_text_literal(out, &display_float(*value), dialect, escapes);
             }
             SqlDialect::ClickHouse if value.is_nan() => out.push_str("nan"),
@@ -110,7 +113,9 @@ pub(crate) fn write_literal(
             match (dialect, escapes) {
                 (SqlDialect::Postgres, Escapes::Export) => out.push_str("'\\x"),
                 (SqlDialect::Postgres, Escapes::ModeIndependent) => out.push_str("E'\\\\x"),
-                (SqlDialect::MySql | SqlDialect::Sqlite, _) => out.push_str("X'"),
+                (SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::DuckDb, _) => {
+                    out.push_str("X'");
+                }
                 (SqlDialect::SqlServer, _) => out.push_str("0x"),
                 (SqlDialect::ClickHouse, _) => out.push_str("x'"),
             }
@@ -143,12 +148,17 @@ pub(crate) fn write_literal(
             let start = out.len();
             other.write_plain(out, zone);
             let plain = out.split_off(start);
-            match mysql_year_zero(&plain) {
-                Some(year_zero) if dialect == SqlDialect::MySql => {
-                    write_text_literal(out, &year_zero, dialect, escapes);
-                }
-                _ => write_text_literal(out, &plain, dialect, escapes),
-            }
+            let rewritten = match dialect {
+                SqlDialect::MySql => mysql_year_zero(&plain),
+                SqlDialect::DuckDb => duckdb_before_christ(&plain),
+                _ => None,
+            };
+            write_text_literal(
+                out,
+                rewritten.as_deref().unwrap_or(&plain),
+                dialect,
+                escapes,
+            );
         }
     }
 }
@@ -176,6 +186,14 @@ fn write_clickhouse_instant(out: &mut String, at: TimestampTz, zone: &dyn UtcOff
 fn mysql_year_zero(plain: &str) -> Option<String> {
     let rest = plain.strip_prefix("0001-")?.strip_suffix(" BC")?;
     Some(format!("0000-{rest}"))
+}
+
+/// 기원전의 날짜·시각 글자(`0044-03-15 10:00:00 BC`)를 `DuckDB`가 읽는 꼴(`0044-03-15 (BC) 10:00:00`)로 바꾼 것. 그 밖은
+/// `None`이다.
+fn duckdb_before_christ(plain: &str) -> Option<String> {
+    let rest = plain.strip_suffix(" BC")?;
+    let date = rest.find(' ').unwrap_or(rest.len());
+    Some(format!("{} (BC){}", &rest[..date], &rest[date..]))
 }
 
 /// 날짜·시각 글자(`2026-12-19 01:02:03+09`)를 ISO 8601로 바꾼 것(`2026-12-19T01:02:03+09:00`). SQL Server는 이 꼴을 언어
@@ -253,6 +271,7 @@ pub(crate) fn write_text_literal(
             ('\\', SqlDialect::MySql | SqlDialect::ClickHouse) => out.push_str("\\\\"),
             ('\0', SqlDialect::MySql | SqlDialect::ClickHouse) => out.push_str("\\0"),
             ('\0', SqlDialect::Sqlite) => out.push_str("' || char(0) || '"),
+            ('\0', SqlDialect::DuckDb) => out.push_str("' || chr(0) || '"),
             (ch, _) => out.push(ch),
         }
     }

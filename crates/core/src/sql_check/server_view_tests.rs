@@ -15,6 +15,7 @@ const MY: SqlDialect = SqlDialect::MySql;
 const LITE: SqlDialect = SqlDialect::Sqlite;
 const MS: SqlDialect = SqlDialect::SqlServer;
 const CH: SqlDialect = SqlDialect::ClickHouse;
+const DUCK: SqlDialect = SqlDialect::DuckDb;
 
 const SEOUL: FixedOffset = FixedOffset::from_seconds(9 * 3600);
 
@@ -802,5 +803,74 @@ fn clickhouse_filters() {
     assert_eq!(
         condition(2, Op::Equal, "b"),
         ok("toString(dadb_result.e) = 'b'", Same)
+    );
+}
+
+/// `DuckDB`는 `FROM`과 `PIVOT`으로 시작하는 문장도 괄호 안에 들어가고, 겹친 이름에 번호를 붙여 준다.
+#[test]
+fn duckdb_reads_are_wrapped() {
+    let two = columns(&["a", "a"]);
+    for sql in [
+        "SELECT 1 a, 2 a",
+        "FROM t",
+        "WITH x AS (SELECT 1) FROM x",
+        "PIVOT t ON b USING sum(c)",
+        "TABLE t",
+        "VALUES (1, 2)",
+    ] {
+        assert!(can_query_on_server(sql, DUCK, &two), "{sql}");
+    }
+    for sql in [
+        "INSERT INTO t VALUES (1, 2) RETURNING *",
+        "PRAGMA table_info('t')",
+        "EXPLAIN SELECT 1",
+        "COPY t TO 'a.csv'",
+    ] {
+        assert!(!can_query_on_server(sql, DUCK, &two), "{sql}");
+    }
+    assert_eq!(
+        sorted("FROM t", DUCK, &two, 1, SortDirection::Descending).as_deref(),
+        Some("SELECT * FROM (\nFROM t\n) AS dadb_result ORDER BY 2 DESC")
+    );
+    assert_eq!(
+        server_count_sql("FROM t", DUCK, &two, &[], &SEOUL).as_deref(),
+        Ok("SELECT COUNT(*) FROM (\nFROM t\n) AS dadb_result")
+    );
+}
+
+#[test]
+fn duckdb_filters() {
+    let columns = [
+        ColumnInfo::new("n", "BIGINT", K::Int),
+        ColumnInfo::new("s", "VARCHAR", K::Text),
+        ColumnInfo::new("l", "INTEGER[]", K::Other),
+        ColumnInfo::new("b", "BLOB", K::Bytes),
+    ];
+    let condition = |col: usize, op, text: &str| {
+        let view = ServerView {
+            filters: vec![filter(col, op, text, &columns[col])],
+            ..ServerView::default()
+        };
+        server_view_sql("FROM t", DUCK, &columns, &view, &SEOUL).map(|server| {
+            let (_, condition) = server.sql.split_once(" WHERE ").expect("조건이 있다");
+            (condition.to_owned(), server.matching)
+        })
+    };
+    let ok = |text: &str, matching| Ok((text.to_owned(), matching));
+    assert_eq!(condition(0, Op::Equal, "3"), ok("dadb_result.n = 3", Same));
+    assert_eq!(
+        condition(1, Op::Contains, "a'b"),
+        ok(
+            "STRPOS(LOWER(dadb_result.s), LOWER('a''b')) > 0",
+            DatabaseRules
+        )
+    );
+    assert_eq!(
+        condition(2, Op::Equal, "[1, 2]"),
+        ok("CAST(dadb_result.l AS VARCHAR) = '[1, 2]'", DatabaseRules)
+    );
+    assert_eq!(
+        condition(3, Op::Equal, "\\x41"),
+        ok("dadb_result.b = X'41'", Same)
     );
 }

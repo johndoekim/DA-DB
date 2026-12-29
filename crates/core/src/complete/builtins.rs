@@ -11,15 +11,18 @@
 //!   `SELECT 이름()`의 에러가 "없는 함수"(195)가 아닌지 확인한다. `FROM`에만 쓰는 함수(`STRING_SPLIT`, `OPENJSON`)는
 //!   `OPENXML`처럼 키워드 목록에 둔다.
 //! - ClickHouse: `clickhouse` 모듈. 이름의 대소문자를 가려 아래 규칙을 따르지 않는다.
+//! - DuckDB: `duckdb` 모듈.
 //!
 //! 이름은 대문자이고 바이트 순서로 정렬되어 있다. 넣을 때 키워드처럼 키워드 대소문자를 따른다. 키워드로 더 자주
 //! 쓰는 이름의 함수(MySQL `INSERT`, SQLite `LIKE`·`GLOB`)는 문장 첫머리 후보를 흐리므로 넣지 않았다.
 
 mod clickhouse;
+mod duckdb;
 
 use super::{BuiltinFunction, FunctionKind};
 
 pub(super) use clickhouse::{CLICKHOUSE_FUNCTION_KEYWORDS, CLICKHOUSE_FUNCTIONS, CLICKHOUSE_TYPES};
+pub(super) use duckdb::{DUCKDB_FUNCTION_KEYWORDS, DUCKDB_FUNCTIONS, DUCKDB_TYPES};
 
 const fn scalar(name: &'static str) -> BuiltinFunction {
     BuiltinFunction {

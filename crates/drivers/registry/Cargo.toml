@@ -9,12 +9,13 @@ workspace = true
 
 [features]
 # 기본 빌드에 들어가는 드라이버. DB를 더할 때는 여기와 lib.rs의 목록만 고친다(app은 고치지 않는다).
-default = ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"]
+default = ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse", "duckdb"]
 postgres = ["dep:dadb-driver-postgres"]
 mysql = ["dep:dadb-driver-mysql"]
 sqlite = ["dep:dadb-driver-sqlite"]
 sqlserver = ["dep:dadb-driver-sqlserver"]
 clickhouse = ["dep:dadb-driver-clickhouse"]
+duckdb = ["dep:dadb-driver-duckdb"]
 
 [dependencies]
 dadb-core = { path = "../../core" }
@@ -23,9 +24,10 @@ dadb-driver-mysql = { path = "../mysql", optional = true }
 dadb-driver-sqlite = { path = "../sqlite", optional = true }
 dadb-driver-sqlserver = { path = "../sqlserver", optional = true }
 dadb-driver-clickhouse = { path = "../clickhouse", optional = true }
+dadb-driver-duckdb = { path = "../duckdb", optional = true }
 
 [dev-dependencies]
-# DB 간 복사 시험(tests/copy.rs)이 다섯 DB를 함께 띄운다.
+# DB 간 복사 시험(tests/copy.rs)이 여섯 DB를 함께 띄운다.
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
 testcontainers-modules = { workspace = true, features = ["mysql", "mariadb"] }
 rusqlite.workspace = true

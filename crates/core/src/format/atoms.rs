@@ -112,7 +112,7 @@ fn merge(sql: &str, tokens: &[Token], comments: &[Range<usize>], dialect: SqlDia
 fn brackets(dialect: SqlDialect) -> (&'static [&'static str], &'static [&'static str]) {
     match dialect {
         SqlDialect::Postgres => (&["["], &["]"]),
-        SqlDialect::ClickHouse => (&["[", "{"], &["]", "}"]),
+        SqlDialect::ClickHouse | SqlDialect::DuckDb => (&["[", "{"], &["]", "}"]),
         SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => (&[], &[]),
     }
 }
@@ -127,7 +127,7 @@ fn kind_of(text: &str, kind: &TokenKind, dialect: SqlDialect) -> Kind {
         TokenKind::Comma => Kind::Comma,
         TokenKind::Dot => Kind::Dot,
         TokenKind::Semicolon => Kind::Semicolon,
-        // 배열과 첨자, ClickHouse의 맵(`{'a': 1}`)과 매개변수. 안의 쉼표가 바깥 목록을 가르지 않게 괄호로 본다.
+        // 배열과 첨자, ClickHouse의 맵과 DuckDB의 구조체(`{'a': 1}`), ClickHouse의 매개변수. 안의 쉼표가 바깥 목록을 가르지 않게 괄호로 본다.
         TokenKind::Other if brackets(dialect).0.contains(&text) => Kind::Open,
         TokenKind::Other if brackets(dialect).1.contains(&text) => Kind::Close,
         TokenKind::Other

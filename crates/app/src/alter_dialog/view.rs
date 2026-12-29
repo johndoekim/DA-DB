@@ -179,6 +179,10 @@ pub fn rename_warning(dialect: SqlDialect) -> Option<&'static str> {
             "뷰와 딕셔너리에 적힌 이름은 바뀌지 않습니다",
             "The name is not updated inside views and dictionaries"
         )),
+        SqlDialect::DuckDb => Some(tr!(
+            "뷰와 매크로에 적힌 이름은 바뀌지 않습니다",
+            "The name is not updated inside views and macros"
+        )),
         SqlDialect::Sqlite => None,
     }
 }

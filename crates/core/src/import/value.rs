@@ -44,9 +44,10 @@ pub fn read_import_value(
             }
         }),
         ColumnKind::Bytes => read(&loose_bytes(trimmed)),
-        // PostgreSQL의 `infinity` 날짜는 종류가 없는 값으로 다룬다.
+        // PostgreSQL과 DuckDB의 `infinity` 날짜는 종류가 없는 값으로 다룬다.
         ColumnKind::Date | ColumnKind::Timestamp | ColumnKind::TimestampTz
-            if dialect == SqlDialect::Postgres && is_infinity(trimmed) =>
+            if matches!(dialect, SqlDialect::Postgres | SqlDialect::DuckDb)
+                && is_infinity(trimmed) =>
         {
             Ok(Value::Other(trimmed.into()))
         }

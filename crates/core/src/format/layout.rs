@@ -295,7 +295,8 @@ impl Layout<'_> {
         ];
         let known = self.is_any(0, &first)
             || (self.is_open(0) && self.starts_query(all.clone()))
-            || (self.dialect == SqlDialect::ClickHouse && self.is(0, "FROM"));
+            || (matches!(self.dialect, SqlDialect::ClickHouse | SqlDialect::DuckDb)
+                && self.is(0, "FROM"));
         (known && !self.carries_data()).then(|| self.block(all, Scope::Statement))
     }
 
@@ -428,7 +429,10 @@ impl Layout<'_> {
             "FROM" if after(&["FILL"]) && index >= 2 && self.is(index - 2, "WITH") => None,
             "FROM" if !after(&["DISTINCT"]) => at(next, Shape::Tables, Tag::Rest),
             "WHERE" | "HAVING" => at(next, Shape::Conditions, Tag::Rest),
-            "PREWHERE" | "QUALIFY" if clickhouse => at(next, Shape::Conditions, Tag::Rest),
+            "PREWHERE" if clickhouse => at(next, Shape::Conditions, Tag::Rest),
+            "QUALIFY" if clickhouse || self.dialect == SqlDialect::DuckDb => {
+                at(next, Shape::Conditions, Tag::Rest)
+            }
             "SETTINGS" if clickhouse && self.is_symbol(next + 1, "=") => {
                 at(next, Shape::List, Tag::Rest)
             }

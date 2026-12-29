@@ -32,8 +32,11 @@ pub async fn templates(conn: &mut dyn Connection, dialect: SqlDialect, schema: &
     };
     for (id, name, price) in [("1", "'a'", "1.5"), ("2", "'b'", "2.5")] {
         let mut values = vec![(":이름", name), (":unit_price", price)];
-        // SQLite의 자동 번호는 값을 줄 수도 있는 열이라 틀에 있다. ClickHouse에는 자동 번호가 없다.
-        if matches!(dialect, SqlDialect::Sqlite | SqlDialect::ClickHouse) {
+        // SQLite의 자동 번호는 값을 줄 수도 있는 열이라 틀에 있다. ClickHouse와 DuckDB에는 자동 번호가 없다.
+        if matches!(
+            dialect,
+            SqlDialect::Sqlite | SqlDialect::ClickHouse | SqlDialect::DuckDb
+        ) {
             values.push((":id", id));
         }
         command(conn, &sql(StatementKind::Insert, &values)).await;

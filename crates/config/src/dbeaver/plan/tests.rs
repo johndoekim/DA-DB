@@ -45,6 +45,7 @@ fn drivers() -> Vec<(&'static str, TargetForm)> {
         ("sqlite", TargetForm::File),
         ("sqlserver", sqlserver(HostForm::AddressOrInstance, WINDOWS)),
         ("clickhouse", network(8123)),
+        ("duckdb", TargetForm::File),
     ]
 }
 
@@ -169,11 +170,58 @@ fn maps_supported_drivers() {
     assert!(plan.items.iter().all(|item| item.state == ItemState::Ready));
 }
 
+/// 파일은 `database`나 JDBC 주소에 있다. 파일이 아닌 `DuckDB`는 옮기지 않고, 주소에 든 토큰을 보이지 않는다.
+#[test]
+fn duckdb_files_are_mapped() {
+    let duck = |name: &str, configuration: &str| {
+        format!(
+            r#"{{"provider": "generic", "driver": "duckdb_jdbc", "name": "{name}", "configuration": {{{configuration}}}}}"#
+        )
+    };
+    let plan = plan(
+        &source(&[
+            ("a", &duck("파일", r#""database": "/data/a.duckdb""#)),
+            ("b", &duck("주소", r#""url": "jdbc:duckdb:/data/b.db""#)),
+            ("c", &duck("메모리", r#""url": "jdbc:duckdb::memory:""#)),
+            (
+                "d",
+                &duck("원격", r#""database": "md:shop?motherduck_token=t0ken""#),
+            ),
+            ("e", &duck("빈 것", r#""url": "jdbc:duckdb:""#)),
+        ]),
+        None,
+    );
+
+    for (name, path) in [("파일", "/data/a.duckdb"), ("주소", "/data/b.db")] {
+        let profile = profile(&plan, name);
+        assert_eq!(profile.driver, "duckdb");
+        assert_eq!(
+            profile.target,
+            ProfileTarget::File {
+                path: PathBuf::from(path)
+            }
+        );
+    }
+    for name in ["메모리", "원격"] {
+        let reason = blocked(&plan, name);
+        assert!(reason.contains("파일이 아닌"), "{reason}");
+        assert!(!reason.contains("t0ken"), "{reason}");
+    }
+    assert_ne!(blocked(&plan, "빈 것"), "");
+}
+
 #[test]
 fn table_ids_are_listed() {
     assert_eq!(
         dbeaver_driver_ids().collect::<Vec<_>>(),
-        ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"]
+        [
+            "postgres",
+            "mysql",
+            "sqlite",
+            "sqlserver",
+            "clickhouse",
+            "duckdb"
+        ]
     );
 }
 

@@ -464,6 +464,69 @@ fn sqlite_rows_follow_their_parent() {
     assert_eq!(plan.nodes[0].share, None);
 }
 
+/// 실행한 계획의 시간은 단계만의 초이고, 재느라 덧붙은 단계는 보이지 않는다(#186).
+#[test]
+fn duckdb_plans_are_read() {
+    let answer = |kind: &str, text: &str| {
+        let plan = rows(
+            &["explain_key", "explain_value"],
+            vec![Value::Text(kind.into()), Value::Text(text.into())],
+        );
+        QueryPlan::read(&plan, SqlDialect::DuckDb)
+    };
+    let plan = answer(
+        "physical_plan",
+        r#"[{"name": "HASH_JOIN", "children": [
+            {"name": "SEQ_SCAN", "children": [], "extra_info": {"Table": "shop.main.o", "Projections": ["cid", "amt"], "Filters": "(amt > 10)", "Estimated Cardinality": "1000"}},
+            {"name": "SEQ_SCAN", "children": [], "extra_info": {"Table": "shop.main.c", "Estimated Cardinality": "100"}}],
+            "extra_info": {"Join Type": "INNER", "Estimated Cardinality": "1020"}}]"#,
+    )
+    .expect("읽어야 한다");
+    assert_eq!(
+        steps(&plan),
+        [
+            "0 HASH_JOIN",
+            "1 SEQ_SCAN [shop.main.o]",
+            "1 SEQ_SCAN [shop.main.c]"
+        ]
+    );
+    assert_eq!(plan.nodes[1].rows, Some(1000.0));
+    assert_eq!(plan.nodes[1].actual_rows, None);
+    assert_eq!(detail(&plan.nodes[1], "Projections"), Some("cid, amt"));
+    assert_eq!(detail(&plan.nodes[1], "Table"), None, "대상으로 보인다");
+    assert_eq!(plan.share_of, None);
+
+    let plan = answer(
+        "analyzed_plan",
+        r#"{"io": {"total_bytes_read": 0}, "operator": [{"extra_info": {}, "intermediate_rows": 0, "name": "RESULT_COLLECTOR", "timing": 0.0, "children": [
+            {"extra_info": {}, "intermediate_rows": 0, "name": "EXECUTE", "timing": 0.0, "children": [
+            {"extra_info": {}, "intermediate_rows": 0, "name": "EXPLAIN_ANALYZE", "timing": 2e-7, "children": [
+            {"extra_info": {"Estimated Cardinality": "5"}, "intermediate_rows": 5, "name": "TOP_N", "timing": 0.001, "children": [
+            {"extra_info": {"Table": "shop.main.o"}, "intermediate_rows": 4989, "name": "SEQ_SCAN", "timing": 0.003, "children": []}]}]}]}]}],
+            "query": {"cpu_time": 0.004, "total_time": 0.0105, "total_rows_scanned": 5000}}"#,
+    )
+    .expect("읽어야 한다");
+    assert_eq!(steps(&plan), ["0 TOP_N", "1 SEQ_SCAN [shop.main.o]"]);
+    assert_eq!(plan.nodes[1].actual_rows, Some(4989.0));
+    assert_eq!(percents(&plan), [25, 75]);
+    let facts: Vec<(&str, &str)> = plan
+        .facts
+        .iter()
+        .map(|fact| (&*fact.name, &*fact.value))
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            ("Total Time", "10.500 ms"),
+            ("CPU Time", "4.000 ms"),
+            ("Rows Scanned", "5000"),
+        ]
+    );
+    for broken in ["", "3", "{}", r#"{"operator": 1}"#, "상자 그림"] {
+        assert!(answer("physical_plan", broken).is_none(), "{broken}");
+    }
+}
+
 /// SQL Server의 행. 쓰지 않는 열은 뺐다.
 fn sqlserver() -> ResultRows {
     let int = Value::Int;
@@ -716,6 +779,16 @@ fn gaps_say_why_a_plan_cannot_be_asked() {
         ("select 1", pg, Measure, None),
         ("with a as (select 1) select * from a", pg, Measure, None),
         ("select 1", SqlDialect::Sqlite, Estimate, None),
+        ("from t", SqlDialect::DuckDb, Measure, None),
+        ("pivot t on a", SqlDialect::DuckDb, Estimate, None),
+        ("delete from t", SqlDialect::DuckDb, Estimate, None),
+        (
+            "delete from t",
+            SqlDialect::DuckDb,
+            Measure,
+            Some(PlanGap::Writes),
+        ),
+        ("from t", pg, Estimate, Some(PlanGap::NoPlan)),
         // ClickHouse는 조회의 계획만 준다.
         ("from t select a", SqlDialect::ClickHouse, Estimate, None),
         ("select 1", SqlDialect::ClickHouse, Measure, None),

@@ -39,6 +39,8 @@ pub enum DraftProblem {
     AutoNumberKey(String),
     /// 자동 번호 열에 기본값이 있다.
     AutoNumberDefault(String),
+    /// 자동 번호가 없는 DB다.
+    NoAutoNumber,
     /// 이 DB의 이미 있는 테이블에서는 할 수 없다.
     Unsupported,
 }
@@ -119,6 +121,11 @@ impl DraftProblem {
                 "자동 번호 열에는 기본값을 쓸 수 없습니다: {name}",
                 "An auto-numbered column cannot have a default value: {name}"
             ),
+            Self::NoAutoNumber => tr!(
+                "이 데이터베이스에는 자동 번호가 없습니다",
+                "This database has no auto-numbering"
+            )
+            .into(),
             Self::Unsupported => tr!(
                 "이 데이터베이스에서는 이미 있는 테이블을 그렇게 바꿀 수 없습니다",
                 "This database cannot change an existing table that way"
@@ -222,7 +229,7 @@ fn check_names(draft: &TableDraft, dialect: SqlDialect) -> Result<(), DraftProbl
             SqlDialect::Postgres | SqlDialect::SqlServer | SqlDialect::ClickHouse => {
                 name.to_owned()
             }
-            SqlDialect::MySql | SqlDialect::Sqlite => name.to_lowercase(),
+            SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::DuckDb => name.to_lowercase(),
         };
         if !seen.insert(key) {
             return Err(DraftProblem::DuplicateColumn(name.to_owned()));
@@ -239,6 +246,9 @@ fn check_new_column(
     let column = &draft.columns[ix];
     if column.numbering == Numbering::None {
         return Ok(());
+    }
+    if !supports(dialect, DesignFeature::AutoNumber) {
+        return Err(DraftProblem::NoAutoNumber);
     }
     let name = column.name.trim().to_owned();
     if !column.default.trim().is_empty() {

@@ -65,7 +65,8 @@ impl ValueSearch {
             SqlDialect::Postgres
             | SqlDialect::MySql
             | SqlDialect::Sqlite
-            | SqlDialect::ClickHouse => (String::new(), format!(" LIMIT {VALUE_ROWS}")),
+            | SqlDialect::ClickHouse
+            | SqlDialect::DuckDb => (String::new(), format!(" LIMIT {VALUE_ROWS}")),
         };
         let mut sql = "SELECT COUNT(*)".to_owned();
         for (_, condition) in &self.columns {

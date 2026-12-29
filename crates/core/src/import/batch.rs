@@ -226,7 +226,9 @@ fn batch_rows(dialect: SqlDialect, columns: usize) -> usize {
     match dialect {
         SqlDialect::SqlServer => (SQL_SERVER_VALUES / columns.max(1)).clamp(1, BATCH_ROWS),
         SqlDialect::ClickHouse => CLICKHOUSE_ROWS,
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => BATCH_ROWS,
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::DuckDb => {
+            BATCH_ROWS
+        }
     }
 }
 

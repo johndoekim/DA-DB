@@ -109,15 +109,17 @@ fn drop_object(scope: ObjectScope<'_>, object: &ObjectInfo, dialect: SqlDialect)
                     )
                 }
                 (SqlDialect::Sqlite, _) if name.starts_with("sqlite_autoindex_") => return None,
-                // 기본 키는 테이블의 정렬 순서라 지울 수 없다.
-                (SqlDialect::ClickHouse, IndexKey::Primary) => return None,
+                // ClickHouse의 기본 키는 테이블의 정렬 순서이고, DuckDB는 제약을 지우지 못한다.
+                (SqlDialect::ClickHouse | SqlDialect::DuckDb, IndexKey::Primary) => return None,
                 (SqlDialect::ClickHouse, _) => {
                     format!("ALTER TABLE {table} DROP INDEX {}", ident(name, dialect))
                 }
                 (SqlDialect::MySql | SqlDialect::SqlServer, _) => {
                     format!("DROP INDEX {} ON {table}", ident(name, dialect))
                 }
-                (SqlDialect::Postgres | SqlDialect::Sqlite, _) => format!("DROP INDEX {full_name}"),
+                (SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::DuckDb, _) => {
+                    format!("DROP INDEX {full_name}")
+                }
             }
         }
         ObjectDetail::Constraint { .. } => {
@@ -129,11 +131,11 @@ fn drop_object(scope: ObjectScope<'_>, object: &ObjectInfo, dialect: SqlDialect)
                     ident(name, dialect)
                 ),
                 // 제약은 테이블 정의의 일부다.
-                SqlDialect::Sqlite => return None,
+                SqlDialect::Sqlite | SqlDialect::DuckDb => return None,
             }
         }
         ObjectDetail::Trigger { .. } => match dialect {
-            SqlDialect::Postgres => {
+            SqlDialect::Postgres | SqlDialect::DuckDb => {
                 format!("DROP TRIGGER {} ON {}", ident(name, dialect), table?)
             }
             SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::SqlServer => {
@@ -159,7 +161,7 @@ pub fn rename_relation_sql(
     let new_name = ident(new, dialect);
     let is_table = matches!(kind, RelationKind::Table | RelationKind::PartitionedTable);
     match dialect {
-        SqlDialect::Postgres => Some(format!(
+        SqlDialect::Postgres | SqlDialect::DuckDb => Some(format!(
             "ALTER {} {old} RENAME TO {new_name}",
             relation_word(kind, dialect)
         )),

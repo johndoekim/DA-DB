@@ -54,7 +54,7 @@ fn schema_of(dialect: SqlDialect) -> &'static str {
     match dialect {
         Postgres => "app",
         MySql => "db",
-        Sqlite => "main",
+        Sqlite | SqlDialect::DuckDb => "main",
         SqlDialect::SqlServer => "dbo",
         SqlDialect::ClickHouse => "default",
     }
@@ -122,6 +122,27 @@ fn current_values_are_read_with_the_lock_of_the_change() {
             Ok(expected)
         );
     }
+}
+
+/// `DuckDB`는 이름의 규칙이 `PostgreSQL`과 비슷하고, 지금 값을 읽을 때 행을 잠그는 말이 없다(#186).
+#[test]
+fn duckdb_changes() {
+    const DUCK: SqlDialect = SqlDialect::DuckDb;
+    let name = text("O'Brien");
+    assert_eq!(
+        update(DUCK, &[(1, &name)]).as_deref(),
+        Ok("UPDATE main.t SET name = 'O''Brien' WHERE id = 1")
+    );
+    assert_eq!(
+        target("main")
+            .current_sql(&row(), &[1, 3], RowChange::Update, DUCK, &SEOUL)
+            .as_deref(),
+        Ok("SELECT name, \"Mixed Case\" FROM main.t WHERE id = 1")
+    );
+    assert_eq!(
+        super::default_row_sql("main.t", DUCK),
+        "INSERT INTO main.t DEFAULT VALUES"
+    );
 }
 
 #[test]

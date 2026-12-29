@@ -2,12 +2,13 @@ use super::{FormatEdit, FormatGap, FormatOutcome, format_sql};
 use crate::complete::KeywordCase;
 use crate::sql_check::SqlDialect;
 
-const ALL: [SqlDialect; 5] = [
+const ALL: [SqlDialect; 6] = [
     SqlDialect::Postgres,
     SqlDialect::MySql,
     SqlDialect::Sqlite,
     SqlDialect::SqlServer,
     SqlDialect::ClickHouse,
+    SqlDialect::DuckDb,
 ];
 
 /// 글 전체를 골라 정리한 글. 바꿀 것이 없으면 그대로다.
@@ -831,5 +832,33 @@ fn clickhouse_inline_data_is_left_alone() {
             SqlDialect::ClickHouse
         ),
         "insert into t (a, b)\nselect a, b\nfrom u"
+    );
+}
+
+/// `DuckDB`의 절과, 떼면 뜻이 달라지는 연산자.
+#[test]
+fn duckdb_clauses() {
+    let check = |before, after| check_in(SqlDialect::DuckDb, before, after);
+    check(
+        "from t select a,b::int where a=1",
+        "
+from t
+select a, b::int
+where a = 1",
+    );
+    check(
+        "select *,row_number() over(partition by a order by b) r from t where a>1 qualify r=1 order by b",
+        "
+select *, row_number() over(partition by a order by b) r
+from t
+where a > 1
+qualify r = 1
+order by b",
+    );
+    check(
+        "select a.b[1], {'x':1}, [1,2], x->'$.a' from t",
+        "
+select a.b[1], {'x':1}, [1, 2], x->'$.a'
+from t",
     );
 }

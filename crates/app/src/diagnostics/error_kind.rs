@@ -215,6 +215,7 @@ impl ErrorKind {
             | SaveFailure::Statement { error, .. }
             | SaveFailure::Commit(error) => Self::of_query(error),
             SaveFailure::TransactionFailed => Self::named("transaction-failed"),
+            SaveFailure::NoSavepoint => Self::named("no-savepoint"),
             SaveFailure::Cancelled => Self::named("cancelled"),
             SaveFailure::Conflict(_) => Self::named("conflict"),
             SaveFailure::RowsAffected { .. } => Self::named("rows-affected"),

@@ -295,7 +295,7 @@ fn read_time(text: &str, dialect: SqlDialect) -> Option<Time> {
     let max_digits = match dialect {
         SqlDialect::ClickHouse => NANO_DIGITS,
         SqlDialect::SqlServer => 7,
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite => 6,
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::DuckDb => 6,
     };
     let (clock, fraction) = match text.split_once('.') {
         Some((clock, fraction)) => (clock, Some(fraction)),

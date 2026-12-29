@@ -10,7 +10,8 @@ use std::borrow::Cow;
 use crate::catalog::NameScope;
 use crate::sql_check::SqlDialect;
 use keywords::{
-    CLICKHOUSE_RESERVED, MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED, SQLSERVER_RESERVED,
+    CLICKHOUSE_RESERVED, DUCKDB_RESERVED, MYSQL_RESERVED, QUOTED_KEYWORDS, SQLITE_RESERVED,
+    SQLSERVER_RESERVED,
 };
 
 /// `SELECT` 미리 보기가 가져오는 행 수.
@@ -32,6 +33,8 @@ pub const PREVIEW_ROWS: u32 = 200;
 /// `QUOTED_IDENTIFIER` 설정과 상관없다.
 ///
 /// ClickHouse 규칙: 그대로 쓰는 글자는 MySQL 규칙과 같고, 아니면 백틱으로 감싸고 안의 `\`와 백틱 앞에 `\`를 붙인다.
+///
+/// `DuckDB` 규칙: `SQLite`와 같다. 엔진은 이름의 대소문자를 가리지 않고 처음 쓴 꼴을 그대로 둔다.
 #[must_use]
 pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
     match dialect {
@@ -44,6 +47,13 @@ pub fn quote_identifier(name: &str, dialect: SqlDialect) -> Cow<'_, str> {
         }
         SqlDialect::Sqlite => {
             if is_bare_any_case(name, SQLITE_RESERVED) {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(double_quoted(name))
+            }
+        }
+        SqlDialect::DuckDb => {
+            if is_bare_any_case(name, DUCKDB_RESERVED) {
                 Cow::Borrowed(name)
             } else {
                 Cow::Owned(double_quoted(name))
@@ -102,12 +112,14 @@ pub fn scoped_name(scope: NameScope, schema: &str, name: &str, dialect: SqlDiale
 #[must_use]
 pub fn preview_select(schema: &str, relation: &str, dialect: SqlDialect) -> String {
     match dialect {
-        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::Sqlite | SqlDialect::ClickHouse => {
-            format!(
-                "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
-                qualified_name(schema, relation, dialect)
-            )
-        }
+        SqlDialect::Postgres
+        | SqlDialect::MySql
+        | SqlDialect::Sqlite
+        | SqlDialect::ClickHouse
+        | SqlDialect::DuckDb => format!(
+            "SELECT * FROM {} LIMIT {PREVIEW_ROWS};",
+            qualified_name(schema, relation, dialect)
+        ),
         SqlDialect::SqlServer => format!(
             "SELECT TOP ({PREVIEW_ROWS}) * FROM {};",
             qualified_name(schema, relation, dialect)
@@ -159,6 +171,7 @@ pub(crate) fn is_quoted_keyword(word: &str, dialect: SqlDialect) -> bool {
         SqlDialect::Sqlite => SQLITE_RESERVED.binary_search(&word).is_ok(),
         SqlDialect::SqlServer => SQLSERVER_RESERVED.binary_search(&word).is_ok(),
         SqlDialect::ClickHouse => CLICKHOUSE_RESERVED.binary_search(&word).is_ok(),
+        SqlDialect::DuckDb => DUCKDB_RESERVED.binary_search(&word).is_ok(),
     }
 }
 
@@ -448,6 +461,43 @@ mod tests {
                 .iter()
                 .all(|word| word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')),
             "소문자와 _만 있어야 한다"
+        );
+    }
+
+    /// 이름은 대소문자를 가리지 않고 처음 쓴 꼴을 보존한다. 예약어가 아닌 단어는 따옴표가 필요 없다.
+    #[test]
+    fn duckdb_names() {
+        const DUCK: SqlDialect = SqlDialect::DuckDb;
+        let cases = [
+            ("orders", "orders"),
+            ("a$b", "a$b"),
+            ("date", "date"),
+            ("select", "\"select\""),
+            ("Qualify", "\"Qualify\""),
+            ("1st", "\"1st\""),
+            ("a b", "\"a b\""),
+            ("a\"b", "\"a\"\"b\""),
+            ("a`b", "\"a`b\""),
+            ("", "\"\""),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(quote_identifier(name, DUCK), expected, "{name}");
+        }
+        assert_eq!(
+            preview_select("main", "my t", DUCK),
+            "SELECT * FROM main.\"my t\" LIMIT 200;"
+        );
+    }
+
+    #[test]
+    fn duckdb_reserved_list_is_sorted_lowercase() {
+        use super::keywords::DUCKDB_RESERVED;
+
+        assert!(DUCKDB_RESERVED.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            DUCKDB_RESERVED
+                .iter()
+                .all(|word| word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
         );
     }
 }

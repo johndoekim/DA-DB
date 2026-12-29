@@ -25,6 +25,8 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
     drivers.push(Box::new(dadb_driver_sqlserver::SqlServerDriver));
     #[cfg(feature = "clickhouse")]
     drivers.push(Box::new(dadb_driver_clickhouse::ClickHouseDriver));
+    #[cfg(feature = "duckdb")]
+    drivers.push(Box::new(dadb_driver_duckdb::DuckDbDriver));
     drivers
 }
 
@@ -34,7 +36,8 @@ pub fn drivers() -> Vec<Box<dyn Driver>> {
     feature = "mysql",
     feature = "sqlite",
     feature = "sqlserver",
-    feature = "clickhouse"
+    feature = "clickhouse",
+    feature = "duckdb"
 ))]
 mod tests {
     use super::drivers;
@@ -46,7 +49,14 @@ mod tests {
 
         assert_eq!(
             ids,
-            ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"]
+            [
+                "postgres",
+                "mysql",
+                "sqlite",
+                "sqlserver",
+                "clickhouse",
+                "duckdb"
+            ]
         );
         assert_eq!(
             names,
@@ -55,7 +65,8 @@ mod tests {
                 "MySQL/MariaDB",
                 "SQLite",
                 "SQL Server",
-                "ClickHouse"
+                "ClickHouse",
+                "DuckDB"
             ]
         );
     }

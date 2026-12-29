@@ -743,26 +743,27 @@ async fn saves_are_wrapped(both: &mut Connections) {
     assert_eq!(watch.get(), TransactionStatus::Idle);
 
     // 사용자가 연 트랜잭션 안에서는 저장점이다. 실패하면 거기까지만 되돌린다.
+    let savepoint = auto.savepoint.expect("저장점이 있는 DB다");
     both.setup(&[
         "BEGIN TRAN",
         "SET NOCOUNT ON",
         "UPDATE app.w SET v = 5 WHERE id = 2",
-        auto.savepoint,
+        savepoint.open,
     ])
     .await;
     assert_eq!(
         update(both, "UPDATE app.w SET v = 2 WHERE id = 1").await,
         Some(1)
     );
-    assert_eq!(auto.release, None);
-    both.setup(&[auto.savepoint, "UPDATE app.w SET v = 3 WHERE id = 1"])
+    assert_eq!(savepoint.release, None);
+    both.setup(&[savepoint.open, "UPDATE app.w SET v = 3 WHERE id = 1"])
         .await;
     assert!(
         all_results(both.editor.as_mut(), "UPDATE app.w SET id = 2 WHERE id = 1")
             .await
             .is_err()
     );
-    both.setup(&[auto.rollback_to]).await;
+    both.setup(&[savepoint.rollback]).await;
     assert_eq!(watch.get(), TransactionStatus::InTransaction);
     assert_eq!(rows(both.editor.as_mut(), values).await, expect(2, 5));
     both.setup(&["COMMIT"]).await;
@@ -815,7 +816,8 @@ async fn saves_are_wrapped(both: &mut Connections) {
 /// `XACT_ABORT`가 켜져 있으면 실패한 저장이 사용자의 트랜잭션까지 되돌린다. 화면이 그 사실을 알 수 있어야 한다.
 async fn failed_save_under_xact_abort(both: &mut Connections) {
     let auto = EditTransaction::new(MS, CommitMode::Auto).expect("트랜잭션이 있는 DB다");
-    both.setup(&["SET XACT_ABORT ON", "BEGIN TRAN", auto.savepoint])
+    let savepoint = auto.savepoint.expect("저장점이 있는 DB다");
+    both.setup(&["SET XACT_ABORT ON", "BEGIN TRAN", savepoint.open])
         .await;
     let failed = all_results(both.editor.as_mut(), "UPDATE app.w SET id = 2 WHERE id = 1").await;
     assert!(matches!(failed, Err(QueryError::Server(_))), "{failed:?}");

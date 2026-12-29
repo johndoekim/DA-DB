@@ -59,6 +59,11 @@ jobs:
           # 테스트가 실패해도 빌드 결과를 남긴다. 고쳐서 다시 돌릴 때 처음부터 빌드하지 않는다.
           cache-on-failure: true
 
+      # DuckDB 시험이 부르는 엔진. 버전과 해시를 고정해 공식 릴리스에서 받는다(#186).
+      - name: DuckDB 엔진
+        shell: pwsh
+        run: ./scripts/fetch_duckdb.ps1
+
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -96,10 +101,14 @@ jobs:
         with:
           cache-on-failure: true
 
+      - name: DuckDB 엔진
+        shell: pwsh
+        run: ./scripts/fetch_duckdb.ps1
+
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Windows 러너의 Docker는 Linux 이미지를 띄우지 못한다. 컨테이너를 쓰는 테스트(드라이버 넷과 ssh의 tests/, mysql의 lib,
       # dadb-drivers의 copy)는 Linux 작업이 돈다.
       - name: Docker 없이 도는 테스트
-        run: cargo test --locked -p dadb-core -p dadb-config -p dadb-app -p dadb-driver-net -p dadb-driver-sqlite
+        run: cargo test --locked -p dadb-core -p dadb-config -p dadb-app -p dadb-driver-net -p dadb-driver-sqlite -p dadb-driver-duckdb
       - name: 컨테이너를 쓰는 크레이트에서 Docker 없이 도는 테스트
         run: cargo test --locked --lib --test login_methods -p dadb-drivers -p dadb-driver-postgres -p dadb-driver-sqlserver -p dadb-driver-clickhouse -p dadb-ssh
