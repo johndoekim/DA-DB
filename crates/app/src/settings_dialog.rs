@@ -1,5 +1,5 @@
 //! 설정 창(#84). 왼쪽은 묶음 목록, 오른쪽은 고른 묶음의 항목이다. 묶음은 `일반`(#152),
-//! `자동완성`, `SQL 템플릿`(#178), `단축키`(#188), `정보`(#116)다. 묶음을 더하려면
+//! `화면`(#189), `자동완성`, `SQL 템플릿`(#178), `단축키`(#188), `정보`(#116)다. 묶음을 더하려면
 //! [`SettingsSection`]에 하나를 더하고 [`SettingsForm::render_section`]에 그 내용을 더한다.
 //!
 //! 창은 열 때의 설정을 처음 값으로 고친 것(`draft`)을 들고, [저장]을 누를 때만 전역 설정과 파일에 쓴다. [취소]와
@@ -30,13 +30,16 @@ use gpui_kit::{
 use crate::build_info;
 use crate::diagnostics::OsVersion;
 use crate::dialog_style::open_dialog;
+use crate::fonts::FontNames;
 use crate::language::width_by_language;
 use crate::settings::{AppSettings, SettingsFile};
 use crate::update::{NewVersion, Source};
 
+pub mod display;
 mod shortcuts;
 mod snippets;
 
+use display::DisplayForm;
 use shortcuts::ShortcutForm;
 use snippets::SnippetForm;
 
@@ -56,6 +59,7 @@ type LabelSelectEvent = SelectEvent<SearchableVec<&'static str>>;
 pub enum SettingsSection {
     #[default]
     General,
+    Display,
     Completion,
     Snippets,
     Shortcuts,
@@ -64,8 +68,9 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// 목록 순서.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
+        Self::Display,
         Self::Completion,
         Self::Snippets,
         Self::Shortcuts,
@@ -75,6 +80,7 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => tr!("일반", "General"),
+            Self::Display => tr!("화면", "Appearance"),
             Self::Completion => tr!("자동완성", "Autocomplete"),
             Self::Snippets => tr!("SQL 템플릿", "SQL snippets"),
             Self::Shortcuts => tr!("단축키", "Shortcuts"),
@@ -85,6 +91,7 @@ impl SettingsSection {
     const fn id(self) -> &'static str {
         match self {
             Self::General => "settings-section-general",
+            Self::Display => "settings-section-display",
             Self::Completion => "settings-section-completion",
             Self::Snippets => "settings-section-snippets",
             Self::Shortcuts => "settings-section-shortcuts",
@@ -331,6 +338,7 @@ pub struct SettingsForm {
     section: SettingsSection,
     keyword_case: Entity<LabelSelect>,
     language: Entity<LabelSelect>,
+    display: Entity<DisplayForm>,
     snippets: Entity<SnippetForm>,
     shortcuts: Entity<ShortcutForm>,
     /// 템플릿을 저장할 수 없는 이유. 다른 묶음을 보고 있어도 창 아래에 보인다.
@@ -404,6 +412,11 @@ impl SettingsForm {
                 }
             },
         );
+        let display = cx.new(|cx| DisplayForm::new(settings.display.clone(), window, cx));
+        let on_display = cx.observe(&display, |form, display, cx| {
+            form.draft.display.clone_from(display.read(cx).settings());
+            cx.notify();
+        });
         let snippets = cx.new(|cx| SnippetForm::new(settings.snippets.clone(), window, cx));
         let on_snippets = cx.observe(&snippets, |form, snippets, cx| {
             let snippets = snippets.read(cx);
@@ -431,6 +444,7 @@ impl SettingsForm {
             section: SettingsSection::default(),
             keyword_case,
             language,
+            display,
             snippets,
             shortcuts,
             snippet_problem,
@@ -440,6 +454,7 @@ impl SettingsForm {
             _subscriptions: vec![
                 on_case,
                 on_language,
+                on_display,
                 on_snippets,
                 on_shortcuts,
                 on_load,
@@ -465,6 +480,9 @@ impl SettingsForm {
         });
         self.language.update(cx, |select, cx| {
             select.set_selected_index(language_index(settings.language), window, cx);
+        });
+        self.display.update(cx, |form, cx| {
+            form.set(settings.display.clone(), window, cx);
         });
         self.snippets.update(cx, |form, cx| {
             form.set(settings.snippets.clone(), window, cx);
@@ -528,6 +546,19 @@ impl SettingsForm {
             select.set_selected_index(index.map(IndexPath::new), window, cx);
             cx.emit(SelectEvent::Confirm(Some(keyword_case_label(mode))));
         });
+    }
+
+    /// `화면`의 상자에서 `label`을 고른 것처럼 한다.
+    #[cfg(test)]
+    pub fn choose_display(
+        &mut self,
+        item: display::Item,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.display
+            .update(cx, |form, cx| form.choose(item, label, window, cx));
     }
 
     /// 언어 칸에서 `language`를 고른 것처럼 한다. [`Self::choose_keyword_case`]와 같은 길이다.
@@ -677,6 +708,7 @@ impl SettingsForm {
                         ),
                 )
                 .child(Label::new(LANGUAGE_HELP.get()).text_xs().text_color(muted)),
+            SettingsSection::Display => v_flex().child(self.display.clone()),
             SettingsSection::About => self.render_about(cx),
             SettingsSection::Snippets => v_flex().child(self.snippets.clone()),
             SettingsSection::Shortcuts => v_flex().child(self.shortcuts.clone()),
@@ -723,6 +755,9 @@ impl Render for SettingsForm {
                     .selected(section == self.section)
                     .on_click(cx.listener(move |form, _, _, cx| {
                         form.section = section;
+                        if section == SettingsSection::Display {
+                            FontNames::load(cx);
+                        }
                         cx.notify();
                     }))
             }),

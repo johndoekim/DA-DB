@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::settings::AppSettings;
-use crate::{main_view as view, result_panel as results, sql_editor as editor};
+use crate::{fonts, main_view as view, result_panel as results, sql_editor as editor};
 
 mod keys;
 
@@ -73,6 +73,9 @@ pub enum Command {
     RecordView,
     ConnectionPanel,
     Settings,
+    LargerText,
+    SmallerText,
+    ResetTextSize,
 }
 
 /// 설정 창에서 명령을 묶는 제목.
@@ -175,7 +178,7 @@ macro_rules! spec {
 ///
 /// 기본 키는 `DBeaver`를 따른다. 자동완성(Ctrl+Space)과 SQL 정리는 macOS에서도 Ctrl이다. Cmd+Space는 Spotlight,
 /// Cmd+Shift+F는 GPUI Kit의 바꾸기다. 탭 사이 이동도 다른 편집기처럼 모든 OS에서 Ctrl이다.
-pub const SPECS: [Spec; 35] = [
+pub const SPECS: [Spec; 38] = [
     spec!(NewTab, "tab.new", Files, Text::new("새 탭", "New tab"), ["secondary-n", "secondary-t"], [Window => view::NewSql]),
     spec!(OpenFile, "file.open", Files, Text::new("SQL 파일 열기", "Open SQL file"), ["secondary-o"], [Window => view::OpenSql]),
     spec!(SaveFile, "file.save", Files, Text::new("SQL 파일 저장", "Save SQL file"), ["secondary-s"], [Window => view::SaveSql]),
@@ -215,6 +218,19 @@ pub const SPECS: [Spec; 35] = [
     spec!(RecordView, "window.record_view", Window, Text::new("행 보기", "Record view"), ["shift-f7"], [Window => view::ToggleRecordView]),
     spec!(ConnectionPanel, "window.connections", Window, Text::new("연결 패널 접기와 펴기", "Collapse or expand connection panel"), ["secondary-b"], [Window => view::TogglePanel]),
     spec!(Settings, "window.settings", Window, Text::new("설정", "Settings"), ["secondary-,"], [Window => view::OpenSettings]),
+    // 포커스가 있는 쪽의 글자만 바꾼다.
+    spec!(LargerText, "view.larger", Window, Text::new("글자 크게", "Larger text"), ["secondary-="], [
+        Editor => fonts::EnlargeEditor,
+        Results => fonts::EnlargeResults,
+    ]),
+    spec!(SmallerText, "view.smaller", Window, Text::new("글자 작게", "Smaller text"), ["secondary--"], [
+        Editor => fonts::ShrinkEditor,
+        Results => fonts::ShrinkResults,
+    ]),
+    spec!(ResetTextSize, "view.reset_size", Window, Text::new("글자를 기본 크기로", "Default text size"), ["secondary-0"], [
+        Editor => fonts::ResetEditorSize,
+        Results => fonts::ResetResultsSize,
+    ]),
 ];
 
 impl Command {

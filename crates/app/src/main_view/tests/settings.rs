@@ -146,7 +146,7 @@ fn newer_settings_file_keeps_defaults(cx: &mut TestAppContext) {
 // ---- 설정 창
 
 /// 떠 있는 설정 창의 내용.
-fn form(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<SettingsForm> {
+pub(super) fn form(cx: &mut TestAppContext, view: &Entity<MainView>) -> Entity<SettingsForm> {
     cx.update(|cx| {
         view.read(cx)
             .settings_form

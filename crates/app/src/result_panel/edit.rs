@@ -513,7 +513,7 @@ impl ResultTableDelegate {
             .and_then(|col| self.new_cell(ix, col));
         match cell {
             Some(NewCell::Given(value)) => (
-                value.display_text(self.char_limit(col_ix), &self.zone),
+                value.display_with(self.char_limit(col_ix), &self.zone, self.format),
                 matches!(value, Value::Null),
             ),
             Some(NewCell::Default) => (DEFAULT_CELL_TEXT.get().to_owned(), true),
@@ -561,7 +561,9 @@ impl ResultTableDelegate {
             .key()
             .iter()
             .filter_map(|&col| {
-                let value = received.get(col)?.display_text(KEY_CHARS, &self.zone);
+                let value = received
+                    .get(col)?
+                    .display_with(KEY_CHARS, &self.zone, self.format);
                 Some(format!("{} = {value}", name(col)?))
             })
             .collect::<Vec<_>>()

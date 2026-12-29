@@ -36,6 +36,7 @@ use crate::local_zone::{PcTimeZone, pc_time_zone};
 use crate::panel_layout::{panel_width, saved_width};
 use crate::query_state::with_commas;
 use crate::result_panel::CELL_TEXT_MAX_CHARS;
+use crate::settings::AppSettings;
 use crate::tab_item::tab_item;
 
 /// 값 패널의 처음 너비. 표와의 경계를 끌어 바꾼다.
@@ -944,6 +945,7 @@ impl ValuePanel {
         let theme = cx.theme();
         let (muted, current_bg) = (theme.muted_foreground, theme.accent);
         let columns = record.rows.columns();
+        let format = AppSettings::display_format(cx);
         range
             .filter_map(|ix| {
                 let col = *record.cols.get(ix)?;
@@ -955,7 +957,7 @@ impl ValuePanel {
                     .map(|(_, value)| value)
                     .or_else(|| record.rows.cell(record.row, col))?;
                 let null = matches!(value, dadb_core::Value::Null);
-                let text = value.display_text(CELL_TEXT_MAX_CHARS, &self.zone);
+                let text = value.display_with(CELL_TEXT_MAX_CHARS, &self.zone, format);
                 Some(
                     h_flex()
                         .id(("record-row", ix))
