@@ -1347,13 +1347,14 @@ width = 500        # px. 없으면 처음 값(420)
 |---|---|
 | `dadb-config` `settings.rs` | 설정 타입(`Settings`, `CompletionSettings`, `ExportSettings`, `UpdateSettings`), 읽기(`read_settings`: 값과 쓰지 않는 까닭 `SettingsProblem`), 쓰기(`write_settings`: 임시 파일 뒤 이름 바꾸기). 막히는 호출을 그대로 내놓는다 |
 | app `settings.rs` | 앱 전역 값 `AppSettings`(설정과 파일 상태 `SettingsFile`), 읽기·저장 일을 `dadb-io`에 보내기(`load_settings`, `save_settings`) |
-| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `자동완성`, `SQL 템플릿`(#178, `settings_dialog/snippets.rs`), `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `settings_dialog.rs` | 설정 대화상자: 왼쪽 묶음 목록(`SettingsSection`: `일반`, `자동완성`, `SQL 템플릿`(#178, `settings_dialog/snippets.rs`), `단축키`(#188, `settings_dialog/shortcuts.rs`), `정보`), 오른쪽 그 묶음의 항목, [취소]·[저장] |
+| app `shortcuts.rs` | 바꿀 수 있는 명령의 표와 키 묶기(아래 "단축키") |
 | app `MainView` | 에디터 위 줄의 `설정` 단추와 Ctrl+,(macOS Cmd+,), 저장 결과에 따라 대화상자 닫기·알리기 |
 
-**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(6)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`, `[tool_folders]`), 템플릿마다 `[[snippets]]`다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가, 형식 4까지는 `[tool_folders]`가, 형식 5까지는 `[[snippets]]`가 없고 그대로 읽는다.
+**파일**: 설정 폴더 바로 아래 `settings.toml`. 형식 버전(7)과 묶음마다 표 하나(`[ui]`, `[completion]`, `[export]`, `[update]`, `[tool_folders]`, `[shortcuts]`), 템플릿마다 `[[snippets]]`다. 형식 1에는 `[export]`가, 형식 2까지는 `[update]`가, 형식 3까지는 `[ui]`가, 형식 4까지는 `[tool_folders]`가, 형식 5까지는 `[[snippets]]`가, 형식 6까지는 `[shortcuts]`가 없고 그대로 읽는다.
 
 ```toml
-version = 6
+version = 7
 
 [ui]
 language = "system"    # system, ko, en(#152). 바꾸면 다음에 켤 때 적용된다
@@ -1377,6 +1378,9 @@ check = true           # 켤 때 새 버전 확인(#116). 배포 위치가 없�
 [tool_folders]         # 백업 도구를 먼저 찾을 폴더(#171). 드라이버마다 하나. 백업 창에서 고르면 남는다
 postgres = 'C:\Program Files\PostgreSQL\16\bin'
 
+[shortcuts]            # 바꾼 단축키(#188). 바꾼 명령만 적는다. 빈 목록은 키를 지운 것이다
+"sql.run_all" = ["ctrl-shift-x"]
+
 [[snippets]]           # SQL 템플릿(#178). 기본 템플릿을 고치지 않았으면 적지 않는다. 고치면 목록 전체를 적는다
 name = "sf"
 about = "모든 열 조회"
@@ -1399,7 +1403,16 @@ body = "SELECT * FROM ${테이블};"
 - 설정 화면의 [저장]은 내보내기 값을, 내보내기 창은 자동완성 값을 건드리지 않는다. 처음 읽기가 끝나기 전에 고른 내보내기 값은 남기지 않는다. 파일의 다른 설정을 처음 값으로 덮지 않으려는 것이다(#123).
 - 자동완성은 부를 때마다 앱 전역 값을 읽는다. 값은 몇 바이트의 `Copy` 값이다.
 
-**설정 화면**: 켜고 끄기(`Checkbox`)와 고르기(`Select`)뿐이라 글을 치는 칸이 없다. 대화상자를 여는 동안 다른 대화상자가 떠 있으면 열지 않는다. 묶음을 더하려면 `SettingsSection`에 한 줄과 오른쪽 내용 하나를 더한다.
+**단축키**(#188, `shortcuts.rs`, `shortcuts/keys.rs`)
+- 명령 35개를 표(`SPECS`) 하나에 적는다. 파일에 적는 이름, 화면 이름, 기본 키, 듣는 자리(창 전체, 에디터, 결과 표), GPUI 액션이다. 도움말과 안내 글의 키도 이 표에서 읽는다(`with_key`). 새 단축키는 여기에 한 줄을 더한다.
+- 고정한 키는 화면마다 묶는다. 화살표, Enter, Esc, Tab, 복사와 붙여넣기, 결과 표의 첫 행과 마지막 행, 트리의 Alt+Enter다. 바꾸면 목록과 창을 다루지 못하게 되거나 다른 앱과 어긋난다.
+- 여기서 묶는 키에는 표시(`KeyBindingMetaIndex`)를 단다. 설정이 바뀌면 키맵에서 표시가 있는 것만 빼고 다시 넣는다. GPUI Kit의 키와 고정한 키는 그대로다.
+- 실행 키는 에디터에서 GPUI Kit의 제출 액션(`Enter { secondary: true }`)에 묶는다. 한글 조합을 확정한 뒤 실행하는 길이 하나로 남는다. `Ctrl+Enter`를 뺐으면 그 키를 `NoAction`으로 막는다.
+- 받지 않는 키: 글자를 넣거나 커서를 옮기는 키, 한글 입력기의 Shift+Space, OS의 키(Alt+F4 등), 앱과 GPUI Kit이 고정해 쓰는 키. 마지막 것은 목록을 따로 두지 않고 키맵에서 표시가 없는 키를 찾아 가린다.
+- 같은 자리에서 듣는 두 명령은 한 키를 함께 쓸 수 없어 먼저 쓰던 명령에서 뺀다. 창 전체와 안쪽 자리(에디터, 결과 표)는 함께 쓸 수 있고 안쪽이 먼저다. `Ctrl+S`(파일 저장, 변경 저장)가 그렇다.
+- 모르는 명령 이름은 그대로 두고, 읽을 수 없는 키만 있으면 기본 키를 쓴다. 파일을 손으로 고치다 틀려도 명령을 못 쓰게 되지 않는다.
+
+**설정 화면**: 켜고 끄기(`Checkbox`)와 고르기(`Select`)가 많고, 글을 치는 칸은 `SQL 템플릿`과 `단축키`의 찾기 칸뿐이다. 대화상자를 여는 동안 다른 대화상자가 떠 있으면 열지 않는다. 묶음을 더하려면 `SettingsSection`에 한 줄과 오른쪽 내용 하나를 더한다.
 
 ## 저장한 작업
 
