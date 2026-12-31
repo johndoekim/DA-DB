@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/ui_copy.md
-last_verified: 2026-12-25
+last_verified: 2026-12-31
 ---
 
 # 화면 문구 쓰기
@@ -60,7 +60,7 @@ last_verified: 2026-12-25
 - 같은 문구를 견주는 시험을 함께 고친다. 동작을 보는 부분은 건드리지 않는다.
 - 문구의 일부만 견주는 시험(`contains`, `starts_with`)도 찾는다. "이 글이 없어야 한다"는 시험은 옛 문구를 그대로 두어도 통과하므로 눈으로 본다.
 - 단추와 입력란의 접근성 이름을 바꾸면 `scripts/check_ime.ps1`과 `scripts/capture_app.ps1`이 그 이름으로 요소를 찾는지 본다.
-- 사용자 `README.md`가 화면의 이름을 적은 곳도 맞춘다.
+- 사용자 문서(`README.md`, `mydocs/user/`)가 화면의 이름을 적은 곳도 맞춘다.
 - 자리 표시자 뒤의 조사는 값에 따라 달라지지 않게 쓴다: `{name}을(를)` 대신 `{name} 탭이`처럼 받는 말을 둔다.
 - 긴 문구는 너비 900px 창에서 잘리지 않는지 찍어 본다. 도움말의 마지막 한두 글자만 다음 줄로 넘어가면 줄여 쓴다.
 

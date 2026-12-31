@@ -118,7 +118,10 @@ try {
 
   $code = Invoke-Program $Setup $install
   Assert-That ($code -eq 0 -and (Test-Path $exe)) '설치한다(관리자 권한 없이, 한글과 빈칸이 든 폴더)' "종료 코드 $code"
-  Assert-That ((Test-Path (Join-Path $dir 'LICENSE.txt')) -and (Get-FileHash (Join-Path $dir 'THIRD-PARTY-NOTICES.txt')).Hash -eq (Get-FileHash (Join-Path $root 'packaging/THIRD-PARTY-NOTICES.txt')).Hash) '이용 조건과 제3자 고지가 함께 설치된다'
+  foreach ($text in @('LICENSE.txt', 'LICENSE', '라이선스'), @('THIRD-PARTY-NOTICES.txt', 'packaging/THIRD-PARTY-NOTICES.txt', '제3자 고지')) {
+    $installed = Get-FileHash (Join-Path $dir $text[0]) -ErrorAction SilentlyContinue
+    Assert-That (${installed}?.Hash -eq (Get-FileHash (Join-Path $root $text[1])).Hash) "$($text[2])가 저장소의 것과 같게 설치된다"
+  }
   $duckdb = & (Join-Path $PSScriptRoot 'fetch_duckdb.ps1') -Platform windows-amd64
   Assert-That ((Get-FileHash (Join-Path $dir 'duckdb.dll') -ErrorAction SilentlyContinue)?.Hash -eq (Get-FileHash $duckdb).Hash) 'DuckDB 엔진이 실행 파일 옆에 설치된다'
   $entry = Get-ItemProperty $UninstallKey -ErrorAction SilentlyContinue

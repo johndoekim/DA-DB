@@ -97,7 +97,8 @@ function Test-SymbolFile([string]$exe, [string]$pdb) {
 
 $iscc = Find-InnoSetup $InnoSetup
 # 배포본에 함께 넣는 글. 고지가 지금 의존성과 다르면 만들지 않는다.
-$texts = 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt' | ForEach-Object { Join-Path $root "packaging/$_" }
+$license = Join-Path $root 'LICENSE'
+$notices = Join-Path $root 'packaging/THIRD-PARTY-NOTICES.txt'
 & (Join-Path $PSScriptRoot 'third_party_notices.ps1') -Check
 if ($LASTEXITCODE -ne 0) { throw '제3자 고지가 의존성과 다르다' }
 $built = -not $Exe
@@ -136,7 +137,7 @@ $setup = "DA-DB-$version-windows-x64-setup"
 $zip = Join-Path $OutDir "DA-DB-$version-windows-x64.zip"
 
 & $iscc /Qp "/DAppVersion=$version" "/DAppVersionNumbers=$numbers" "/DExeFile=$Exe" "/DDuckDbFile=$duckdb" "/DOutDir=$OutDir" "/DOutName=$setup" `
-  "/DIconFile=$(Join-Path $root 'crates/app/resources/windows/dadb.ico')" "/DTextDir=$(Join-Path $root 'packaging')" (Join-Path $root 'packaging/windows/dadb.iss')
+  "/DIconFile=$(Join-Path $root 'crates/app/resources/windows/dadb.ico')" "/DLicenseFile=$license" "/DNoticesFile=$notices" (Join-Path $root 'packaging/windows/dadb.iss')
 if ($LASTEXITCODE -ne 0) { throw '설치 파일을 만들지 못했다' }
 
 $stage = Join-Path ([IO.Path]::GetTempPath()) "dadb-package-$([guid]::NewGuid().ToString('N'))"
@@ -144,7 +145,9 @@ New-Item -ItemType Directory $stage | Out-Null
 try {
   Copy-Item $Exe (Join-Path $stage 'DA-DB.exe')
   Copy-Item $duckdb $stage
-  Copy-Item $texts $stage
+  # 저장소의 LICENSE는 확장자가 없다. Windows에서 두 번 눌러 열리게 .txt를 붙인다.
+  Copy-Item $license (Join-Path $stage 'LICENSE.txt')
+  Copy-Item $notices $stage
   Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal -Force
 } finally {
   Remove-Item -Recurse -Force $stage
