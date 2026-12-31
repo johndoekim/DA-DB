@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/windows_package.md
-last_verified: 2026-12-25
+last_verified: 2026-12-31
 ---
 
 # Windows 배포 파일 만들기
@@ -24,7 +24,7 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 | 파일 | 내용 |
 |---|---|
 | `DA-DB-<버전>-windows-x64-setup.exe` | 설치 파일 |
-| `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe`, `duckdb.dll`(DuckDB 엔진), `LICENSE.txt`(이용 조건), `THIRD-PARTY-NOTICES.txt`(제3자 고지)가 들어 있다 |
+| `DA-DB-<버전>-windows-x64.zip` | 무설치. `DA-DB.exe`, `duckdb.dll`(DuckDB 엔진), `LICENSE.txt`(저장소의 `LICENSE`, MIT), `THIRD-PARTY-NOTICES.txt`(제3자 고지)가 들어 있다 |
 | `SHA256SUMS` | 두 파일의 SHA-256. `sha256sum -c`로도 확인할 수 있다 |
 
 오류 기록을 읽을 때 쓸 **심볼 묶음**(`DA-DB-<버전>-windows-x64-symbols.zip`)은 `target/package-symbols/`에 따로 만든다. 배포하지 않는다([9절](#9-받은-오류-기록-읽기)). `-Exe`로 준 실행 파일 옆에 같은 빌드의 `dadb_app.pdb`가 없으면 만들지 않고 알린다.
@@ -72,7 +72,7 @@ pwsh scripts/tests/test_notices.ps1           # 스크립트의 시험
 - 크레이트 안에 든 라이선스 파일을 고치지 않고 모은다. MIT를 고를 수 있으면 MIT의 글만 넣는다.
 - **"라이선스 글이 없다"며 멈추면**: 그 프로젝트의 저장소에서 크레이트를 낸 커밋의 라이선스 파일을 가져와 `packaging/licenses/`에 두고 스크립트의 `$MissingTexts`에 적는다. 처음 보는 라이선스면 `$Phrases`에도 그 글에만 있는 구절을 더한다. 받아들일 라이선스인지는 `deny.toml`이 정한다.
 - DuckDB 엔진과 그 안에 든 소프트웨어의 글은 `packaging/licenses/duckdb.txt`에 있다. 엔진의 버전을 올리면 그 태그의 `LICENSE`와 `third_party/*/LICENSE`로 다시 만들고, 스크립트의 `$DuckDb`도 고친다.
-- 이용 조건(`packaging/LICENSE.txt`)은 임시 글이다([#119](../plans/task_119.md) 3.1절).
+- 이 앱의 라이선스는 저장소 맨 위의 `LICENSE` 하나다(MIT, #238). 설치 폴더와 압축 파일에는 `LICENSE.txt`로 들어간다.
 
 ## 6. 설치 확인
 

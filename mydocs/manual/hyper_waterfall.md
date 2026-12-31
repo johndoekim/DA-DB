@@ -2,7 +2,7 @@
 kind: canonical
 status: active
 canonical: mydocs/manual/hyper_waterfall.md
-last_verified: 2026-12-02
+last_verified: 2026-12-31
 ---
 
 # Hyper-Waterfall 작업 절차
@@ -97,6 +97,7 @@ mydocs/
   troubleshootings/ 다시 겪을 수 있는 문제의 원인과 해결 기록 (IME, GPUI API 변경 등)
   tech/             기술 조사, 스펙 메모
   manual/           작업 방식 안내서, 문서 템플릿(templates/)
+  user/             앱을 쓰는 사람이 읽는 문서(사용법, 알려진 한계). 저장소 맨 위의 README에서 이어진다
 ```
 
 - 파일 이름의 번호는 **이슈 번호**를 쓴다. 이슈와 PR이 같은 번호 체계를 공유하므로 PR 번호와 헷갈리지 않게 한다.
@@ -106,7 +107,7 @@ mydocs/
 
 ### front matter 규칙
 
-`mydocs/README.md`와 `mydocs/manual`, `mydocs/tech`, `mydocs/troubleshootings` 아래 모든 `.md` 문서는 맨 위에 front matter를 둔다. `mydocs/manual/templates/`는 복사해서 쓰는 틀이므로 제외한다. plans, working, report 문서는 front matter 대신 맨 위 표를 쓴다.
+`mydocs/README.md`와 `mydocs/manual`, `mydocs/tech`, `mydocs/troubleshootings` 아래 모든 `.md` 문서는 맨 위에 front matter를 둔다. `mydocs/manual/templates/`는 복사해서 쓰는 틀이므로 제외한다. `mydocs/user`는 앱을 쓰는 사람에게 보이는 글이라 front matter를 두지 않는다. plans, working, report 문서는 front matter 대신 맨 위 표를 쓴다.
 
 ```yaml
 ---
@@ -141,7 +142,7 @@ front matter가 있는 문서는 모두 [mydocs/README.md](../README.md)의 문�
 
 ## 7. GitHub 설정
 
-- 저장소: `johndoekim/DA-DB`, 비공개. 어느 정도 안정되면 공개한다.
+- 저장소: `johndoekim/DA-DB`, 공개. 라이선스는 MIT(`LICENSE`)다(#238).
 - 마일스톤: Phase 단위로 둔다. `P0 스파이크`, `P1 MVP`, `P2`, `P3`. 각 Phase의 범위는 [로드맵](../tech/roadmap.md)에 있다.
 - 이슈는 [작업 템플릿](../../.github/ISSUE_TEMPLATE/task.md)으로 만든다.
 
