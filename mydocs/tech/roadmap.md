@@ -141,6 +141,7 @@ last_verified: 2026-12-31
 | 22 | [#210](https://github.com/johndoekim/DA-DB/issues/210) | Phase 3-17: 모아서 본 화면에서 찾은 것 고치기 | #173 | 끝 |
 | 23 | [#217](https://github.com/johndoekim/DA-DB/issues/217) | Phase 3-18: SQL Server 암호화 연결에서 긴 SQL을 실행하면 끊기는 문제 | - | 끝 |
 | 24 | [#238](https://github.com/johndoekim/DA-DB/issues/238) | README를 베타 출시에 맞게 고치기 | - | 끝 |
+| 25 | [#242](https://github.com/johndoekim/DA-DB/issues/242) | ClickHouse의 평문 포트에 연결할 때 가끔 시간 초과로 실패하는 문제 | - | 끝 |
 
 - **소스 공개**: 저장소를 공개했고 라이선스는 MIT다. 문제는 GitHub Issues로 받는다(2026-12-31 작업지시자 결정, #238).
 - **작업지시자의 답을 기다리는 것**: 코드 서명에 비용을 들일지, 베타 대상을 Windows로 할지. 답이 올 때까지는 지금 상태를 유지하는 쪽(서명 없음, Windows 64비트)으로 준비한다. 릴리스를 올리는 일은 답을 받은 뒤에 한다.
