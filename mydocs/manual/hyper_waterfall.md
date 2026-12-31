@@ -144,7 +144,7 @@ front matter가 있는 문서는 모두 [mydocs/README.md](../README.md)의 문�
 
 - 저장소: `johndoekim/DA-DB`, 공개. 라이선스는 MIT(`LICENSE`)다(#238).
 - 마일스톤: Phase 단위로 둔다. `P0 스파이크`, `P1 MVP`, `P2`, `P3`. 각 Phase의 범위는 [로드맵](../tech/roadmap.md)에 있다.
-- 이슈는 [작업 템플릿](../../.github/ISSUE_TEMPLATE/task.md)으로 만든다.
+- 이슈는 [작업 템플릿](../../.github/ISSUE_TEMPLATE/task.md)으로 만든다. 사용자는 버그 신고 양식(`bug.yml`, 영어는 `bug_en.yml`)을 쓴다(#243). 앱의 이름표(설정 → `정보` → `복사`)나 기록 파일의 이름을 바꾸면 양식도 고친다.
 
 ## 8. superpowers 스킬과의 관계
 

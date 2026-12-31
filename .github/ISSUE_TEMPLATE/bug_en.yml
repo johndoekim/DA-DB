@@ -1,0 +1,32 @@
+name: Bug report
+description: Something in the app went wrong or it closed unexpectedly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Please leave out passwords, server addresses, and real data.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Tell us what you did, what you expected, and what happened instead. If there was an error message, copy it here.
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: App version
+      description: In the app, open Settings → `About` → `Copy`, then paste here. If the app does not start, give the name of the installer file.
+    validations:
+      required: true
+  - type: input
+    id: database
+    attributes:
+      label: Database and version
+      description: Leave this empty if the problem has nothing to do with a connection.
+      placeholder: PostgreSQL 17.2
+  - type: textarea
+    id: logs
+    attributes:
+      label: Crash report
+      description: If the app closed unexpectedly, drag `crash-….txt` and `dadb.log` from `%APPDATA%\DA-DB\logs` into this box.

@@ -1,0 +1,32 @@
+name: 버그 신고
+description: 앱이 잘못 동작하거나 꺼졌을 때
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: 이슈는 누구나 볼 수 있습니다. 비밀번호, 서버 주소, 실제 데이터는 가려 주세요.
+  - type: textarea
+    id: what
+    attributes:
+      label: 무슨 일이 있었나요?
+      description: 무엇을 했을 때, 무엇을 기대했고, 실제로는 어떻게 되었는지 적어 주세요. 오류 메시지가 나왔다면 그대로 옮겨 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: 앱 버전
+      description: 앱의 설정 → `정보` → `복사`로 복사한 것을 붙여 넣어 주세요. 앱이 뜨지 않으면 설치 파일의 이름을 적어 주세요.
+    validations:
+      required: true
+  - type: input
+    id: database
+    attributes:
+      label: 데이터베이스의 종류와 버전
+      description: 연결과 상관없는 문제라면 비워 두세요.
+      placeholder: PostgreSQL 17.2
+  - type: textarea
+    id: logs
+    attributes:
+      label: 오류 기록
+      description: 앱이 갑자기 꺼졌다면 `%APPDATA%\DA-DB\logs`의 `crash-….txt`와 `dadb.log`를 끌어다 놓아 주세요.

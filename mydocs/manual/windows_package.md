@@ -38,7 +38,7 @@ pwsh scripts/tests/test_package.ps1                   # 스크립트의 시험. 
 | `DADB_BUILD_COMMIT` | 설정 창의 `정보`와 기록에 보일 커밋. `package.ps1`이 넣는다 | `개발 빌드`로 보인다 |
 | `DADB_REPOSITORY` | 배포 위치(`주인/이름`). 새 버전 확인, 내려받는 곳, 문제를 알리는 곳이 모두 여기서 정해진다 | 새 버전을 확인하지 않고 링크도 보이지 않는다 |
 
-**`DADB_REPOSITORY`는 아직 넣지 않는다.** 배포 위치가 정해지지 않았다([#112](../plans/task_112.md) 3.1절). 정해지면 `release.yml`의 "패키지 만들기"에 `env`로 넣는다. 누구나 볼 수 있는 저장소여야 한다.
+`DADB_REPOSITORY`는 `release.yml`이 그 워크플로가 도는 저장소로 넣는다(#243). 이 PC에서 `package.ps1`로 만든 것에는 들어가지 않는다. 배포본과 같게 만들어 보려면 환경 변수를 주고 돌린다: `$env:DADB_REPOSITORY = 'johndoekim/DA-DB'`. 누구나 볼 수 있는 저장소여야 한다.
 
 ## 2. 설치 파일이 하는 일
 

@@ -78,14 +78,7 @@ DB별, 기능별 자세한 목록은 [알려진 한계](mydocs/user/limits.md)�
 
 ## 문제 알리기
 
-[GitHub Issues](https://github.com/johndoekim/DA-DB/issues)에 남겨 주세요. 다음 내용을 함께 적어 주시면 원인을 빨리 찾을 수 있습니다.
-
-- 앱 버전: 설정 → `정보` → `복사`
-- 데이터베이스의 종류와 버전
-- 무엇을 했을 때 어떤 결과를 기대했고 실제로는 어떻게 되었는지
-- 앱이 갑자기 꺼졌다면 `%APPDATA%\DA-DB\logs`의 `crash-….txt`와 `dadb.log`
-
-이슈는 누구나 볼 수 있으니 화면을 찍어 올릴 때는 실제 데이터와 서버 주소를 가려 주세요.
+[GitHub Issues](https://github.com/johndoekim/DA-DB/issues/new/choose)에서 `버그 신고`를 골라 적어 주세요. 이슈는 누구나 볼 수 있으니 화면을 찍어 올릴 때는 실제 데이터와 서버 주소를 가려 주세요.
 
 ## 라이선스
 
