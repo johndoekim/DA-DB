@@ -2,7 +2,7 @@
 kind: decision
 status: active
 canonical: mydocs/tech/tech_stack.md
-last_verified: 2026-12-23
+last_verified: 2026-12-31
 ---
 
 # 기술 스택
@@ -49,6 +49,8 @@ UI 프레임워크로 GPUI를 고른 이유는 [배경 조사](background_resear
 | 라이선스(`licenses`) | 실행 파일로 배포할 수 있는지, 고지할 것이 있는지 보고 허용 목록에 더한다. GPL처럼 앱의 소스 공개를 요구하는 것은 넣기 전에 작업지시자에게 묻는다 |
 | 쓰지 않는 라이선스(`license-not-encountered`) | 허용 목록에서 지운다 |
 | 출처(`sources`) | crates.io의 크레이트로 바꾼다. git 의존성은 쓰지 않는다 |
+
+**Linux 전용 크레이트만 올려도 Windows 쪽이 바뀔 수 있다**(#240). `cargo update`가 버전 범위가 넓은 크레이트(`winapi-util`, `dirs-sys` 등)의 `windows-sys` 연결을 다른 버전으로 옮긴다. 올린 뒤 `third_party_notices.ps1 -Check`가 다르다고 하면 `Cargo.lock`의 `diff`에서 `windows-sys` 줄을 찾아 원래 버전으로 되돌리고, `cargo metadata --locked`로 맞는지 본다.
 
 **제3자 고지**: 의존성을 바꾸면 `pwsh scripts/third_party_notices.ps1`로 `packaging/THIRD-PARTY-NOTICES.txt`를 다시 만들어 함께 커밋한다(#119). 같은 워크플로가 의존성과 맞는지 본다. 방법은 [Windows 배포 파일 만들기](../manual/windows_package.md) 5절에 있다.
 
