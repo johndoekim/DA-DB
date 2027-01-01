@@ -1,6 +1,6 @@
 ---
 name: 작업 (Hyper-Waterfall)
-about: 게이트를 거치는 작업 하나
+about: 이 저장소의 개발 작업을 기록할 때 (for maintainers)
 title: ""
 labels: []
 ---
