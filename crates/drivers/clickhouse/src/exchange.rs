@@ -25,14 +25,15 @@ const PIECE: usize = 64 * 1024;
 /// 받아 두고 앱이 가져가지 않은 것이 이만큼이면 읽기를 쉰다.
 const ENOUGH: usize = 1024 * 1024;
 
-/// 쉬는 동안 이만큼 지날 때마다 [`SIP`]만큼 더 받는다. 서버의 제한(30초)보다 넉넉히 짧다.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// 쉬는 동안 이만큼 지날 때마다 [`SIP`]만큼 더 받는다.
+const PATIENCE: Duration = Duration::from_secs(5);
 
-/// 쉬는 동안 한 번에 더 받는 크기. 서버는 소켓의 보내기 버퍼(Linux에서 최대 4 MB)가 3분의 1쯤 비어야 다시 보내므로, 30초 안에
-/// 그보다 많이 받아야 한다. 10초마다 512 `KiB`는 가끔 끊겼고 1 `MiB`는 끊기지 않았다.
-const SIP: usize = 1024 * 1024;
+/// 쉬는 동안 한 번에 더 받는 크기. 서버는 소켓의 보내기 버퍼(Linux에서 최대 4 MB)가 3분의 1쯤 비어야 다시 보낸다. SSH 터널에서는
+/// 창이 1 `MiB`씩 열려 더 걸린다. 서버가 다시 보낼 때까지 받아야 한 것은 재 보니 많아야 2.15 `MiB`였다(#246). 25초 안에
+/// 3.75 `MiB`를 받는다. 10초마다 1 `MiB`는 터널에서 가끔 끊겼다.
+const SIP: usize = 768 * 1024;
 
-/// 쉬는 동안 받아 두는 상한. 앱이 결과를 열어 두는 5분 동안은 30 MB쯤이다.
+/// 쉬는 동안 받아 두는 상한. 앱이 결과를 열어 두는 5분 동안은 50 `MiB`쯤이다.
 const HOARD: usize = 64 * 1024 * 1024;
 
 /// 응답이 끝난 모양.
@@ -320,7 +321,7 @@ mod tests {
     use dadb_driver_net::{NetStream, Stream};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
-    use super::{ENOUGH, End, Exchange, SIP};
+    use super::{ENOUGH, End, Exchange, PATIENCE, SIP};
     use crate::http::BadResponse;
 
     /// 보낸 요청과 서버 쪽 끝.
@@ -444,7 +445,7 @@ mod tests {
         assert!(matches!(exchange.end(), Some(End::Whole)));
     }
 
-    /// 앱이 당기지 않으면 다 받지 않지만, 서버가 끊지 않을 만큼은 계속 받는다.
+    /// 앱이 당기지 않으면 다 받지 않고, 쉬는 동안 정해진 만큼씩만 더 받는다.
     #[tokio::test(start_paused = true)]
     async fn paused_result_is_sipped() {
         let (exchange, mut far) = exchange(b"");
@@ -460,10 +461,10 @@ mod tests {
         // 한 번에 읽는 크기와 파이프만큼은 더 받을 수 있다.
         let about = |bytes: usize| bytes..bytes + 3 * 64 * 1024;
 
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(PATIENCE / 2).await;
         let first = sent.load(Ordering::SeqCst);
         assert!(about(ENOUGH).contains(&first), "{first}");
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(3 * PATIENCE).await;
         let later = sent.load(Ordering::SeqCst);
         assert!(about(ENOUGH + 3 * SIP).contains(&later), "{later}");
 
@@ -474,5 +475,26 @@ mod tests {
             assert!(piece.iter().all(|byte| *byte == 7));
             read += piece.len();
         }
+    }
+
+    /// 서버는 보내기 버퍼가 꽤 비어야 다시 보내고, 30초 동안 보내지 못하면 끊는다. 앱이 결과를 열어 두는 5분 동안 끊기지 않는다.
+    #[tokio::test(start_paused = true)]
+    async fn paused_result_outlives_the_send_timeout() {
+        // 진짜 서버에서 잰 최대는 SSH 터널의 2.15 MiB다.
+        const ROOM: usize = 7 * 1024 * 1024 / 2;
+        let (exchange, mut far) = exchange(b"");
+        answer(&mut far, "HTTP/1.1 200 OK\r\n\r\n").await;
+        tokio::spawn(async move {
+            let block = vec![7; ROOM];
+            let limit = Duration::from_secs(30);
+            while matches!(
+                tokio::time::timeout(limit, far.write_all(&block)).await,
+                Ok(Ok(()))
+            ) {}
+        });
+        exchange.head().await.unwrap();
+
+        tokio::time::sleep(Duration::from_mins(5)).await;
+        assert!(!exchange.ended());
     }
 }
