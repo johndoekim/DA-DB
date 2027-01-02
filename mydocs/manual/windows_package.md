@@ -2,7 +2,7 @@
 kind: guide
 status: active
 canonical: mydocs/manual/windows_package.md
-last_verified: 2026-12-31
+last_verified: 2027-01-02
 ---
 
 # Windows 배포 파일 만들기
@@ -85,7 +85,7 @@ pwsh scripts/run_in_child.ps1 scripts/check_package.ps1
 - 한글과 빈칸이 든 임시 폴더에 설치하고, 앱은 빈 임시 설정 폴더로 띄운다. 사용자의 설정 폴더와 저장한 비밀번호는 앞뒤가 같은지만 본다.
 - DA-DB가 이미 설치되어 있으면 시작하지 않는다.
 - 설치 창과 "앱이 떠 있다"는 안내를 `target/screen/<시각>/`에 찍는다. 문구와 아이콘은 이 그림으로 본다.
-- Visual C++ 재배포 패키지가 없는 PC에서 뜨는지는 볼 수 없다. 이 확인은 깨끗한 Windows에서 따로 한다.
+- Visual C++ 재배포 패키지가 없는 PC에서 뜨는지는 볼 수 없다. 이 확인은 깨끗한 Windows에서 따로 한다. 마지막으로 2027-01-02에 새로 설치한 Windows 10 가상 머신에서 통과했다([#120 4단계 보고서](../working/task_120_stage4.md)).
 
 ## 7. 코드 서명
 
