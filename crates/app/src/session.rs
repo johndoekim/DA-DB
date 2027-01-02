@@ -2648,9 +2648,10 @@ mod tests {
 
     #[tokio::test]
     async fn close_releases_stream_and_next_execute_runs() {
-        let (session, mut events, _) = connected().await;
+        let (session, mut events, state) = connected().await;
         let handle = session.handle();
-        handle.execute(RUN, vec!["fake rows 5000".into()], CHUNK, EARLIER_TABS);
+        // 남은 묶음을 붙잡아, 다음 실행이 늦게 닿아도 아직 버리는 중이게 한다.
+        handle.execute(RUN, vec!["fake held rows 2000".into()], CHUNK, EARLIER_TABS);
         next_event(&mut events).await;
         next_event(&mut events).await;
 
@@ -2666,6 +2667,7 @@ mod tests {
             next_event(&mut events).await,
             SessionEvent::Queued { run: RunId(2) }
         ));
+        state.release.notify_one();
         assert!(matches!(
             next_event(&mut events).await,
             SessionEvent::Command { run: RunId(2), .. }
@@ -3062,18 +3064,19 @@ mod tests {
         let handle = session.handle();
         handle.execute(
             RUN,
-            sqls(&["fake slow rows 2500", "fake update"]),
+            sqls(&["fake held rows 3000", "fake update"]),
             CHUNK,
             EARLIER_TABS,
         );
         assert!(is_statement(&next_any_event(&mut events).await, 0, 2));
-        // 첫 문장의 행을 받아서 버리는 동안 취소한다. 가짜 스트림은 취소에 멈추지 않으므로 첫 문장은 끝난다.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        handle.cancel(RUN);
-
+        // 세션은 앞 결과에 행이 더 있는지 한 묶음을 더 받아 본다. 그 묶음만 내보내고, 버릴 묶음은 취소할 때까지 붙잡는다.
+        state.release.notify_one();
         // 첫 문장의 첫 묶음은 앞 결과로 온다.
         assert!(earlier(&next_any_event(&mut events).await).is_some());
+        // 첫 문장의 남은 행을 받아서 버리는 동안 취소한다. 가짜 스트림은 취소에 멈추지 않으므로 첫 문장은 끝난다.
+        handle.cancel(RUN);
+        state.release.notify_one();
+
         assert!(is_statement(&next_any_event(&mut events).await, 1, 2));
         assert!(matches!(
             next_any_event(&mut events).await,
@@ -3082,7 +3085,7 @@ mod tests {
                 error: QueryError::Cancelled
             }
         ));
-        assert_eq!(*state.executed.lock().unwrap(), ["fake slow rows 2500"]);
+        assert_eq!(*state.executed.lock().unwrap(), ["fake held rows 3000"]);
     }
 
     #[tokio::test]
@@ -3111,9 +3114,11 @@ mod tests {
         let (session, mut events, state) =
             connected_with(idle_after(Duration::from_millis(200))).await;
         let handle = session.handle();
-        handle.execute(RUN, vec!["fake slow rows 5000".into()], CHUNK, EARLIER_TABS);
+        handle.execute(RUN, vec!["fake held rows 3000".into()], CHUNK, EARLIER_TABS);
         next_event(&mut events).await;
         next_event(&mut events).await;
+        // 세션은 닫기 전에 한 묶음을 더 받아 본다. 그 묶음만 내보내고, 버릴 묶음은 다음 실행이 닿을 때까지 붙잡는다.
+        state.release.notify_one();
         assert!(matches!(
             next_event(&mut events).await,
             SessionEvent::IdleClosed {
@@ -3128,12 +3133,13 @@ mod tests {
             next_event(&mut events).await,
             SessionEvent::Queued { run: RunId(2) }
         ));
+        state.release.notify_one();
         assert!(matches!(
             next_event(&mut events).await,
             SessionEvent::Command { run: RunId(2), .. }
         ));
         assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
-        assert_eq!(state.read_rows.load(Ordering::SeqCst), 5_000);
+        assert_eq!(state.read_rows.load(Ordering::SeqCst), 3_000);
     }
 
     /// 트랜잭션 안의 읽기를 닫을 때 드라이버가 읽기 취소에도 트랜잭션이 남는다고 하면 취소하고, 아니면(PostgreSQL)
@@ -3155,7 +3161,7 @@ mod tests {
             next_event(&mut events).await;
             handle.execute(
                 RunId(2),
-                vec!["select fake slow rows 5000".into()],
+                vec!["select fake held rows 2000".into()],
                 CHUNK,
                 EARLIER_TABS,
             );
@@ -3173,13 +3179,16 @@ mod tests {
             if keeps {
                 assert!(!matches!(next, SessionEvent::Queued { .. }), "{next:?}");
                 assert!(state.cancels.load(Ordering::SeqCst) >= 1);
-                assert!(state.read_rows.load(Ordering::SeqCst) < 5_000);
+                assert!(state.read_rows.load(Ordering::SeqCst) < 2_000);
             } else {
                 assert!(
                     matches!(next, SessionEvent::Queued { run: RunId(3) }),
                     "{next:?}"
                 );
+                state.release.notify_one();
+                assert_eq!(next_event(&mut events).await.run(), RunId(3));
                 assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
+                assert_eq!(state.read_rows.load(Ordering::SeqCst), 2_000);
             }
         }
     }
@@ -4060,16 +4069,19 @@ mod tests {
         let handle = session.handle();
         handle.execute(
             RUN,
-            sqls(&["fake slow rows 5000", "fake rows 1"]),
+            sqls(&["fake held rows 3000", "fake rows 1"]),
             CHUNK,
             EARLIER_TABS,
         );
+        // 세션은 앞 결과에 행이 더 있는지 한 묶음을 더 받아 본다. 그 묶음만 내보내고, 버릴 묶음은 취소할 때까지 붙잡는다.
+        state.release.notify_one();
         assert_eq!(
             earlier(&next_event(&mut events).await),
             Some((0, Some((1_000, true))))
         );
 
         handle.cancel(RUN);
+        state.release.notify_one();
 
         loop {
             match next_event(&mut events).await {
@@ -4081,7 +4093,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(*state.executed.lock().unwrap(), ["fake slow rows 5000"]);
+        assert_eq!(*state.executed.lock().unwrap(), ["fake held rows 3000"]);
     }
 
     #[tokio::test]

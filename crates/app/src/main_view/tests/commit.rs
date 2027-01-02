@@ -105,14 +105,21 @@ fn auto_profile_does_not_open_transaction(cx: &mut TestAppContext) {
 fn rerun_in_transaction_drains_open_result(cx: &mut TestAppContext) {
     let (handle, view, state, _fx) = connected(cx);
     run_sql(cx, handle, &view, "begin");
-    // 묶음마다 늦게 와서 남은 행을 버리는 동안 다음 실행이 닿는다. 빨리 다 버렸으면 기다린 일이 없어 알리지 않는다.
-    run_sql(cx, handle, &view, "select fake slow rows 5000");
+    // 남은 묶음을 붙잡아, 다음 실행이 닿을 때 아직 버리는 중이게 한다. 다 버린 뒤에 닿으면 기다린 일이 없어 알리지 않는다.
+    run_sql(cx, handle, &view, "select fake held rows 2000");
     assert!(matches!(
         query_state(cx, &view),
         QueryState::Streaming { more: true, .. }
     ));
 
-    run_sql(cx, handle, &view, "select fake rows 10");
+    super::type_and_run(cx, handle, &view, "select fake rows 10");
+    settle(cx, |cx| {
+        notice(cx, handle).as_deref() == Some(QUEUED_TEXT.get())
+    });
+    state.release.notify_one();
+    settle(cx, |cx| {
+        matches!(query_state(cx, &view), QueryState::Done { .. })
+    });
 
     assert_eq!(query_state(cx, &view), QueryState::Done { rows: 10 });
     assert_eq!(
@@ -120,7 +127,7 @@ fn rerun_in_transaction_drains_open_result(cx: &mut TestAppContext) {
         Some(QUEUED_TEXT.get())
     );
     assert_eq!(state.cancels.load(Ordering::SeqCst), 0);
-    assert_eq!(state.read_rows.load(Ordering::SeqCst), 5_010);
+    assert_eq!(state.read_rows.load(Ordering::SeqCst), 2_010);
     let status = shown(cx, handle, "conn-status").unwrap_or_default();
     assert!(status.ends_with(" · 트랜잭션 안"), "{status}");
 }
