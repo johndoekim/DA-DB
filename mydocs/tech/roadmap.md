@@ -129,7 +129,7 @@ last_verified: 2026-12-31
 | 10 | [#113](https://github.com/johndoekim/DA-DB/issues/113) | Phase 3-1: Windows 배포 패키지 | #112 | 끝 |
 | 11 | [#116](https://github.com/johndoekim/DA-DB/issues/116) | Phase 3-4: 버전 표시와 업데이트 알림 | #114 | 끝 |
 | 12 | [#119](https://github.com/johndoekim/DA-DB/issues/119) | Phase 3-7: 공개 문서와 라이선스 | #113, #115, #116 | 끝 |
-| 13 | [#120](https://github.com/johndoekim/DA-DB/issues/120) | Phase 3-8: 베타 출시 판정 | 위 모두 | 성능 지표 넷과 이 PC에서의 배포본 확인은 통과. 깨끗한 Windows 확인이 남았다([보고서](../report/task_120_report.md)) |
+| 13 | [#120](https://github.com/johndoekim/DA-DB/issues/120) | Phase 3-8: 베타 출시 판정 | 위 모두 | 끝. 아홉 항목 모두 통과([보고서](../report/task_120_report.md)). 출시는 작업지시자가 정한다 |
 | 14 | [#146](https://github.com/johndoekim/DA-DB/issues/146) | Phase 3-13: 처음 쓰는 사람이 막히는 화면 고치기 | - | 끝 |
 | 15 | [#147](https://github.com/johndoekim/DA-DB/issues/147) | Phase 3-14: 화면 배치와 크기 다듬기 | #146 | 끝 |
 | 16 | [#148](https://github.com/johndoekim/DA-DB/issues/148) | Phase 3-15: 화면 문구 다듬기 | #147 | 끝 |
@@ -146,7 +146,7 @@ last_verified: 2026-12-31
 
 - **소스 공개**: 저장소를 공개했고 라이선스는 MIT다. 문제는 GitHub Issues로 받는다(2026-12-31 작업지시자 결정, #238). 버그 신고 양식을 두었고, 릴리스 워크플로가 만드는 배포본은 이 저장소에서 새 버전을 확인한다(#243).
 - **작업지시자의 답을 기다리는 것**: 코드 서명에 비용을 들일지, 베타 대상을 Windows로 할지. 답이 올 때까지는 지금 상태를 유지하는 쪽(서명 없음, Windows 64비트)으로 준비한다. 릴리스를 올리는 일은 답을 받은 뒤에 한다.
-- #146~#148은 베타 출시 앞의 디자인 검토(2026-12-25)에서 나왔다. #120의 깨끗한 Windows 확인은 이 셋과 #152가 든 배포본으로 한다.
+- #146~#148은 베타 출시 앞의 디자인 검토(2026-12-25)에서 나왔다. #120의 깨끗한 Windows 확인은 이 셋과 #152가 든 배포본으로 했다(2027-01-02).
 - 제목의 `Phase 3-N`은 등록할 때의 순서다.
 - #154~#157은 DBeaver 25.3.2와 다시 견줘 나온 차이 가운데 매일 쓰는 흐름에 드는 것이라 P3에서 한다(2026-12-26). 제목의 `Phase 4-N`은 등록할 때의 이름이다.
 

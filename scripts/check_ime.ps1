@@ -581,6 +581,9 @@ function Invoke-DialogEnterCase([string]$target) {
   $deadline = (Get-Date).AddSeconds(3)
   while ((Measure-Saved $key $saved) -le $before -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
   $ok = (Measure-Saved $key $saved) -gt $before
+  # 앱은 파일에 저장한 뒤에 대화상자를 닫는다. 닫히기 전에 다시 열려고 하면 곧 사라질 대화상자를 쓰게 된다(#120).
+  $deadline = (Get-Date).AddSeconds(3)
+  while ($ok -and (Find-Named $target) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
   $line = "{0} C3: {1} (Enter로 저장, {2} = '{3}')" -f $target, $(if ($ok) { '통과' } else { '실패' }), $key, $saved
   $line | Out-Host
   $script:report += $line
